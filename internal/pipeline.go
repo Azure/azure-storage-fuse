@@ -99,6 +99,7 @@ func (p *Pipeline) Start(ctx context.Context) (err error) {
 
 	for i := len(p.components) - 1; i >= 0; i-- {
 		if err = p.components[i].Start(ctx); err != nil {
+			telemetry.PipelineStartFailed()
 			errs = append(errs, err)
 			// Stop already-started downstream components in forward order and abort startup
 			// rather than continuing up the pipeline (which would mount libfuse over a broken stack).
