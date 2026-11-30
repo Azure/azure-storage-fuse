@@ -19,6 +19,11 @@ parameters:
     type: boolean
     default: false
 
+  - name: publish_container
+    displayName: 'Publish Container Images to ACR'
+    type: boolean
+    default: false
+
   - name: draft
     displayName: 'Post as Draft Release'
     type: boolean
@@ -750,20 +755,6 @@ stages:
               temp_dir: $(temp_dir)
               container: $(container)
               
-          # Create container for blobfuse and publish it
-          - script: |
-              if [ $(AgentName) == "blobfuse-ubuntu22" ]; then
-                sudo apt-get install $(tags) $(fuselib) -y
-                chmod 777 *.sh
-                ./dockerinstall.sh
-                ./buildcontainer.sh Dockerfile x86_64
-                ./publishcontainer.sh $(AZTEST_DOCKER_REG_USER)  $(AZTEST_DOCKER_REG_PWD) x86_64
-                ./buildcontainer.sh DockerfileMariner mariner-x86_64
-                ./publishcontainer.sh $(AZTEST_DOCKER_REG_USER)  $(AZTEST_DOCKER_REG_PWD) mariner-x86_64
-              fi
-            displayName: "Create and publish container"
-            workingDirectory: $(work_dir)/docker
-
           # publishing the artifacts generated
           - task: PublishBuildArtifacts@1
             inputs:
@@ -860,16 +851,6 @@ stages:
               mount_dir: $(mount_dir)
               temp_dir: $(temp_dir)
               container: $(container)
-
-          # Create container for blobfuse and publish it
-          - script: |
-              sudo apt-get install $(tags) $(fuselib) -y
-              chmod 777 *.sh
-              ./dockerinstall.sh
-              ./buildcontainer.sh DockerfileARM arm64
-              ./publishcontainer.sh $(AZTEST_DOCKER_REG_USER)  $(AZTEST_DOCKER_REG_PWD) arm64
-            displayName: "Create and publish ARM container"
-            workingDirectory: $(work_dir)/docker
 
           # publishing the artifacts generated
           - task: PublishBuildArtifacts@1
@@ -1877,6 +1858,73 @@ stages:
                   isDraft: ${{ parameters.draft }}
                   isPreRelease: ${{ parameters.prerelease }}
                   assetUploadMode: replace
+
+  # Runs after every test has passed, so a release that fails its tests publishes no image.
+  - ${{ if eq(parameters.publish_container, true) }}:
+    - stage: PublishContainers
+      dependsOn: ReleaseArtifacts
+      condition: succeeded('ReleaseArtifacts')
+      jobs:
+        - job: PublishContainers
+          timeoutInMinutes: 60
+          pool:
+            vmImage: 'ubuntu-22.04'
+          variables:
+            - group: NightlyBlobFuse
+            - name: root_dir
+              value: '$(System.DefaultWorkingDirectory)'
+            - name: work_dir
+              value: '$(System.DefaultWorkingDirectory)/azure-storage-fuse'
+
+          steps:
+            - checkout: none
+
+            - script: |
+                git clone https://github.com/Azure/azure-storage-fuse
+              displayName: 'Checkout Code'
+              workingDirectory: $(root_dir)
+
+            - script: |
+                git checkout `echo $(Build.SourceBranch) | cut -d "/" -f 1,2 --complement`
+              displayName: 'Checkout Branch'
+              workingDirectory: $(work_dir)
+
+            # The images run the signed Ubuntu 22.04 packages that this run tested.
+            - task: DownloadBuildArtifacts@0
+              displayName: 'Download Signed Packages'
+              inputs:
+                artifactName: 'blobfuse2-signed'
+                downloadPath: $(root_dir)
+                itemPattern: |
+                  blobfuse2-signed/blobfuse2*fuse3.x86_64.deb
+                  blobfuse2-signed/blobfuse2*fuse3.arm64.deb
+
+            # Microsoft-hosted agents are x86_64, so the arm64 image is built and checked under QEMU.
+            - script: |
+                set -euo pipefail
+                sudo apt-get update
+                sudo apt-get install -y qemu-user-static
+              displayName: 'Install arm64 Emulation'
+
+            - script: ./docker/release-image.sh build x86_64 $(root_dir)/blobfuse2-signed/blobfuse2*fuse3.x86_64.deb
+              displayName: 'Build x86_64 Image'
+              workingDirectory: $(work_dir)
+
+            - script: ./docker/release-image.sh build arm64 $(root_dir)/blobfuse2-signed/blobfuse2*fuse3.arm64.deb
+              displayName: 'Build arm64 Image'
+              workingDirectory: $(work_dir)
+
+            # Nothing is pushed unless both images built and passed their checks.
+            - script: |
+                set -euo pipefail
+                ./docker/release-image.sh push x86_64 $(root_dir)/blobfuse2-signed/blobfuse2*fuse3.x86_64.deb
+                ./docker/release-image.sh push arm64 $(root_dir)/blobfuse2-signed/blobfuse2*fuse3.arm64.deb
+              displayName: 'Push Images to blobfuse2containers.azurecr.io'
+              workingDirectory: $(work_dir)
+              # Secrets of the NightlyBlobFuse variable group.
+              env:
+                REGISTRY_USERNAME: $(AZTEST_DOCKER_REG_USER)
+                REGISTRY_PASSWORD: $(AZTEST_DOCKER_REG_PWD)
 
   - ${{ if eq(parameters.publish_artifacts, true) }}:
     - stage: PublishArtifacts
