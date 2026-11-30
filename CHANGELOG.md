@@ -1,4 +1,4 @@
-## 2.5.7-preview.1 (2026-11-30)
+## 2.5.7-preview.1 (2026-12-01)
 **Breaking Changes**
 - Remove obsolete Azure Data Lake Storage Gen1 support: the `mountgen1` command and the `mountv1 --enable-gen1` and `--required-free-space-mb` options. Azure Blob Storage and ADLS Gen2 mounts and v1 configuration conversion remain supported.
 
