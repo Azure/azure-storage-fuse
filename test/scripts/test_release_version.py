@@ -110,6 +110,8 @@ class ReleaseImageVersionTest(unittest.TestCase):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(content, encoding="utf-8")
             (package_root / "usr/bin/blobfuse2").chmod(0o755)
+            # dpkg-deb rejects a control directory outside 0755-0775, which the umask can cause.
+            (package_root / "DEBIAN").chmod(0o755)
             package = root / "blobfuse2.deb"
             subprocess.run(
                 ["dpkg-deb", "--build", str(package_root), str(package)],
@@ -156,7 +158,9 @@ class ReleaseImageVersionTest(unittest.TestCase):
         ):
             with self.subTest(binary_version=binary_version):
                 result, commands = self.build(package_version, binary_version)
-                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(
+                    result.returncode, 0, result.stdout + result.stderr
+                )
                 self.assertIn(
                     f"--tag blobfuse2containers.azurecr.io/"
                     f"azure-blobfuse2-x86_64.{image_version}:latest",
@@ -166,8 +170,10 @@ class ReleaseImageVersionTest(unittest.TestCase):
     def test_rejects_a_binary_from_a_different_release(self):
         result, _ = self.build("2.5.7~preview.1", "2.5.7-preview.2")
         self.assertNotEqual(result.returncode, 0)
+        # Under Azure Pipelines (TF_BUILD=True) release-image.sh reports failures on stdout.
         self.assertIn(
-            "instead of 'blobfuse2 version 2.5.7-preview.1'", result.stderr
+            "instead of 'blobfuse2 version 2.5.7-preview.1'",
+            result.stdout + result.stderr,
         )
 
 
