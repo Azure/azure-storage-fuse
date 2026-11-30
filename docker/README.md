@@ -34,7 +34,7 @@ docker pull blobfuse2containers.azurecr.io/azure-blobfuse2-x86_64.2.5.7
 docker pull blobfuse2containers.azurecr.io/azure-blobfuse2-arm64.2.5.7
 ```
 
-For a preview release, use `-` instead of the `~` in its version, such as `azure-blobfuse2-x86_64.2.5.7-preview.1`.
+Preview releases have repositories too, such as `azure-blobfuse2-x86_64.2.5.7-preview.1`.
 
 ACR has x86_64 images from release 2.1.1 and arm64 images from release 2.2.0, except for releases 2.3.x and 2.5.4 to 2.5.6. The `azure-blobfuse2-mariner-x86_64.<version>` (CBL-Mariner 2.0, up to 2.5.3) and `azure-blobfuse2.<version>` (2.0.0 to 2.1.0) repositories are no longer updated.
 
