@@ -63,8 +63,8 @@ fmt: $(GOLANGCI_LINT) ## Format Go files in place (gofmt -s and goimports)
 	$(GOLANGCI_LINT) fmt
 
 .PHONY: fmt-check
-fmt-check: ## Fail if any Go file is not gofmt -s formatted
-	@out=$$(gofmt -s -l .); if [ -n "$$out" ]; then echo "Not gofmt -s formatted (run make fmt):"; echo "$$out"; exit 1; fi
+fmt-check: ## Fail if any Go file is not gofmt -s formatted, or gofmt fails on a file
+	@out=$$(gofmt -s -l .); rc=$$?; if [ -n "$$out" ]; then echo "Not gofmt -s formatted (run make fmt):"; echo "$$out"; exit 1; fi; exit $$rc
 
 .PHONY: lint
 lint: $(GOLANGCI_LINT) ## Run the pinned golangci-lint with .golangci.yml
