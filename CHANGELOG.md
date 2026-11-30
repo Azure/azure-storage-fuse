@@ -20,6 +20,7 @@
 - Test helpers of libfuse are no longer compiled into the blobfuse2 binary. ([PR #2447](https://github.com/Azure/azure-storage-fuse/pull/2447))
 - Publish stable releases to Azure Linux 4 production repositories for x86_64 and aarch64. Preview releases skip these production targets and retain existing distribution publishing. ([PR #2443](https://github.com/Azure/azure-storage-fuse/pull/2443))
 - Build with `golang.org/x/crypto` 0.59.0, `golang.org/x/net` 0.63.0, and `github.com/klauspost/compress` 1.20.4 to fix CVE-2026-116591 in the `zstd` decoder of `github.com/klauspost/compress` and to clear reports of GO-2026-5932 in `golang.org/x/crypto`, whose affected `openpgp` packages blobfuse2 doesn't use. ([PR #2485](https://github.com/Azure/azure-storage-fuse/pull/2485))
+- Publish the `azure-blobfuse2-x86_64` and `azure-blobfuse2-arm64` container images to `blobfuse2containers.azurecr.io` again. They now contain the signed blobfuse2 binary of the release instead of a separate build. The CBL-Mariner 2.0 image (`azure-blobfuse2-mariner-x86_64`) is no longer published.
 
 ## 2.5.6 (2026-10-23)
 **Breaking Changes**
