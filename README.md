@@ -16,6 +16,9 @@ You can install BlobFuse from Microsoft repositories for Linux by using simple c
 ## Mount BlobFuse
 You can mount a container by using the `mount` command. You can either include your desired configuration settings as command line parameters or provide a configuration file that contains your settings. Refer the [page](https://learn.microsoft.com/azure/storage/blobs/blobfuse2-install) for details.
 
+## Run BlobFuse in a container
+Container images with BlobFuse are published for x86_64 and arm64 to the GitHub Container Registry and Azure Container Registry. Refer to the [instructions](docker/README.md) to pull, run, or build an image.
+
 ## BlobFuse Logging
 By default, BlobFuse logs warnings to the system log. However, you can route logs to a local directory, change which types of information appear in logs, or disable logs entirely by changing the default configuration. Refer the [page](https://learn.microsoft.com/azure/storage/blobs/blobfuse2-enable-logs) for details.
 
