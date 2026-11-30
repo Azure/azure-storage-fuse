@@ -11,6 +11,12 @@ parameters:
     default: "null"
   - name: container
     type: string
+  - name: release_tag
+    type: string
+    default: 'blobfuse2-'
+  - name: post_release
+    type: boolean
+    default: false
 
 steps:
   # Installing Go tool
@@ -61,11 +67,23 @@ steps:
 
   # Verifying whether built binary is correct
   - script: |
+      set -euo pipefail
       sudo chmod +x ./blobfuse2
-      ./blobfuse2 --version
+      reported=$(./blobfuse2 --version)
+      echo "$reported"
+      version=${reported#blobfuse2 version }
+      if [ "$RELEASE_TAG" = "blobfuse2-" ] && [[ "$POST_RELEASE" != [Tt]rue ]]; then
+        package_version=$(bash tools/package-version.sh "$version")
+      else
+        package_version=$(bash tools/package-version.sh "$version" "$RELEASE_TAG")
+      fi
+      echo "##vso[task.setvariable variable=package_version]$package_version"
     workingDirectory: ${{ parameters.work_dir }}
-    displayName: "Test Binary built"
+    displayName: "Validate application and package versions"
     continueOnError: false
+    env:
+      RELEASE_TAG: ${{ parameters.release_tag }}
+      POST_RELEASE: '${{ parameters.post_release }}'
 
   # Build the health-monitor binary
   - script: |

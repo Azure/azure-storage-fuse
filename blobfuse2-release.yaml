@@ -112,6 +112,8 @@ stages:
               unit_test: ${{ parameters.unit_test }}
               tags: $(tags)
               container: $(container)
+              release_tag: ${{ parameters.tag }}
+              post_release: ${{ parameters.post_release }}
 
           # place the generated binary files & any additional files in appropriate locations
           - script: |
@@ -132,31 +134,33 @@ stages:
           # using fpm tool for packaging of our binary & performing post-install operations
           # for additional information about fpm refer https://fpm.readthedocs.io/en/v1.13.1/
           - script: |
+              set -euo pipefail
               packageName="blobfuse2"
               # If the version string has preview in it then packageName shall be "blobfuse2-preview"
               if [[ `./pkgDir/usr/bin/blobfuse2 --version` == *"preview"* ]]; then
                 echo "Preview binary package created"
                 packageName="blobfuse2-preview"
               fi
-              fpm -s dir -t deb -n $packageName -C pkgDir/ -v `./pkgDir/usr/bin/blobfuse2 --version | cut -d " " -f 3` -d $(depends) \
+              fpm -s dir -t deb -n $packageName -C pkgDir/ -v "$(package_version)" -d $(depends) \
               --maintainer "Blobfuse v-Team <blobfusevteam@microsoft.com>" --url "https://github.com/Azure/azure-storage-fuse" \
               --description "A user-space filesystem for interacting with Azure Storage"
-              mv ./blobfuse2*.deb ./blobfuse2-`./pkgDir/usr/bin/blobfuse2 --version | cut -d " " -f 3`-$(tags).x86_64.deb
+              mv ./blobfuse2*.deb "./blobfuse2-$(package_version)-$(tags).x86_64.deb"
               cp ./blobfuse2*.deb $(Build.ArtifactStagingDirectory)
             workingDirectory: $(root_dir)
             displayName: 'Make deb Package'
 
           - script: |
+              set -euo pipefail
               packageName="blobfuse2"
               # If the version string has preview in it then packageName shall be "blobfuse2-preview"
               if [[ `./pkgDir/usr/bin/blobfuse2 --version` == *"preview"* ]]; then
                 echo "Preview binary package created"
                 packageName="blobfuse2-preview"
               fi
-              fpm -s dir -t rpm -n $packageName --rpm-digest sha256 -C pkgDir/ -v `./pkgDir/usr/bin/blobfuse2 --version | cut -d " " -f 3` -d $(depends) \
+              fpm -s dir -t rpm -n $packageName --rpm-digest sha256 -C pkgDir/ -v "$(package_version)" -d $(depends) \
               --maintainer "Blobfuse v-Team <blobfusevteam@microsoft.com>" --url "https://github.com/Azure/azure-storage-fuse" \
               --description "A user-space filesystem for interacting with Azure Storage"
-              mv ./blobfuse2*.rpm ./blobfuse2-`./pkgDir/usr/bin/blobfuse2 --version | cut -d " " -f 3`-$(tags).x86_64.rpm
+              mv ./blobfuse2*.rpm "./blobfuse2-$(package_version)-$(tags).x86_64.rpm"
               cp ./blobfuse2*.rpm $(Build.ArtifactStagingDirectory)
             workingDirectory: $(root_dir)
             displayName: 'Make rpm Package'
@@ -224,6 +228,8 @@ stages:
               unit_test: ${{ parameters.unit_test }}
               tags: $(tags)
               container: $(container)
+              release_tag: ${{ parameters.tag }}
+              post_release: ${{ parameters.post_release }}
 
           # place the generated binary files & any additional files in appropriate locations
           - script: |
@@ -244,31 +250,33 @@ stages:
           # using fpm tool for packaging of our binary & performing post-install operations
           # for additional information about fpm refer https://fpm.readthedocs.io/en/v1.13.1/
           - script: |
+              set -euo pipefail
               packageName="blobfuse2"
               # If the version string has preview in it then packageName shall be "blobfuse2-preview"
               if [[ `./pkgDir/usr/bin/blobfuse2 --version` == *"preview"* ]]; then
                 echo "Preview binary package created"
                 packageName="blobfuse2-preview"
               fi
-              fpm -s dir -t deb -n $packageName -C pkgDir/ -v `./pkgDir/usr/bin/blobfuse2 --version | cut -d " " -f 3` -d $(depends) \
+              fpm -s dir -t deb -n $packageName -C pkgDir/ -v "$(package_version)" -d $(depends) \
               --maintainer "Blobfuse v-Team <blobfusevteam@microsoft.com>" --url "https://github.com/Azure/azure-storage-fuse" \
               --description "A user-space filesystem for interacting with Azure Storage"
-              mv ./blobfuse2*.deb ./blobfuse2-`./pkgDir/usr/bin/blobfuse2 --version | cut -d " " -f 3`-$(tags).arm64.deb
+              mv ./blobfuse2*.deb "./blobfuse2-$(package_version)-$(tags).arm64.deb"
               cp ./blobfuse2*.deb $(Build.ArtifactStagingDirectory)
             workingDirectory: $(root_dir)
             displayName: 'Make deb Package'
 
           - script: |
+              set -euo pipefail
               packageName="blobfuse2"
               # If the version string has preview in it then packageName shall be "blobfuse2-preview"
               if [[ `./pkgDir/usr/bin/blobfuse2 --version` == *"preview"* ]]; then
                 echo "Preview binary package created"
                 packageName="blobfuse2-preview"
               fi
-              fpm -s dir -t rpm -n $packageName --rpm-digest sha256 -C pkgDir/ -v `./pkgDir/usr/bin/blobfuse2 --version | cut -d " " -f 3` -d $(depends) \
+              fpm -s dir -t rpm -n $packageName --rpm-digest sha256 -C pkgDir/ -v "$(package_version)" -d $(depends) \
               --maintainer "Blobfuse v-Team <blobfusevteam@microsoft.com>" --url "https://github.com/Azure/azure-storage-fuse" \
               --description "A user-space filesystem for interacting with Azure Storage" 
-              mv ./blobfuse2*.rpm ./blobfuse2-`./pkgDir/usr/bin/blobfuse2 --version | cut -d " " -f 3`-$(tags).aarch64.rpm
+              mv ./blobfuse2*.rpm "./blobfuse2-$(package_version)-$(tags).aarch64.rpm"
               cp ./blobfuse2*.rpm $(Build.ArtifactStagingDirectory)
             workingDirectory: $(root_dir)
             displayName: 'Make rpm Package'
@@ -342,6 +350,8 @@ stages:
               unit_test: ${{ parameters.unit_test }}
               tags: $(tags)
               container: $(container)
+              release_tag: ${{ parameters.tag }}
+              post_release: ${{ parameters.post_release }}
 
           # verify the binary links libfuse3.so.4 (Ubuntu 26 / libfuse 3.17+)
           - script: |
@@ -370,16 +380,17 @@ stages:
 
           # package the fuse3-4 (libfuse3.so.4) deb built natively on Ubuntu 26
           - script: |
+              set -euo pipefail
               packageName="blobfuse2"
               # If the version string has preview in it then packageName shall be "blobfuse2-preview"
               if [[ `./pkgDir/usr/bin/blobfuse2 --version` == *"preview"* ]]; then
                 echo "Preview binary package created"
                 packageName="blobfuse2-preview"
               fi
-              fpm -s dir -t deb -n $packageName -C pkgDir/ -v `./pkgDir/usr/bin/blobfuse2 --version | cut -d " " -f 3` -d $(depends) \
+              fpm -s dir -t deb -n $packageName -C pkgDir/ -v "$(package_version)" -d $(depends) \
               --maintainer "Blobfuse v-Team <blobfusevteam@microsoft.com>" --url "https://github.com/Azure/azure-storage-fuse" \
               --description "A user-space filesystem for interacting with Azure Storage"
-              mv ./blobfuse2*.deb ./blobfuse2-`./pkgDir/usr/bin/blobfuse2 --version | cut -d " " -f 3`-fuse3-4.x86_64.deb
+              mv ./blobfuse2*.deb "./blobfuse2-$(package_version)-fuse3-4.x86_64.deb"
               cp ./blobfuse2*.deb $(Build.ArtifactStagingDirectory)
             workingDirectory: $(root_dir)
             displayName: 'Make deb Package'
@@ -448,6 +459,8 @@ stages:
               unit_test: ${{ parameters.unit_test }}
               tags: $(tags)
               container: $(container)
+              release_tag: ${{ parameters.tag }}
+              post_release: ${{ parameters.post_release }}
 
           # verify the binary links libfuse3.so.4 (Ubuntu 26 / libfuse 3.17+)
           - script: |
@@ -476,16 +489,17 @@ stages:
 
           # package the fuse3-4 (libfuse3.so.4) deb built natively on Ubuntu 26 ARM64
           - script: |
+              set -euo pipefail
               packageName="blobfuse2"
               # If the version string has preview in it then packageName shall be "blobfuse2-preview"
               if [[ `./pkgDir/usr/bin/blobfuse2 --version` == *"preview"* ]]; then
                 echo "Preview binary package created"
                 packageName="blobfuse2-preview"
               fi
-              fpm -s dir -t deb -n $packageName -C pkgDir/ -v `./pkgDir/usr/bin/blobfuse2 --version | cut -d " " -f 3` -d $(depends) \
+              fpm -s dir -t deb -n $packageName -C pkgDir/ -v "$(package_version)" -d $(depends) \
               --maintainer "Blobfuse v-Team <blobfusevteam@microsoft.com>" --url "https://github.com/Azure/azure-storage-fuse" \
               --description "A user-space filesystem for interacting with Azure Storage"
-              mv ./blobfuse2*.deb ./blobfuse2-`./pkgDir/usr/bin/blobfuse2 --version | cut -d " " -f 3`-fuse3-4.arm64.deb
+              mv ./blobfuse2*.deb "./blobfuse2-$(package_version)-fuse3-4.arm64.deb"
               cp ./blobfuse2*.deb $(Build.ArtifactStagingDirectory)
             workingDirectory: $(root_dir)
             displayName: 'Make deb Package'
