@@ -1,8 +1,6 @@
-## 2.5.7 (Unreleased)
+## 2.5.7-preview.1 (2026-11-30)
 **Breaking Changes**
 - Remove obsolete Azure Data Lake Storage Gen1 support: the `mountgen1` command and the `mountv1 --enable-gen1` and `--required-free-space-mb` options. Azure Blob Storage and ADLS Gen2 mounts and v1 configuration conversion remain supported.
-
-**Features**
 
 **Bug Fixes**
 - Fix xload/preload writing outside its local path. Remote files and directories whose names contain `.` or `..` segments, repeated slashes or a leading `/` are now skipped, and all files are created, written and removed through a handle on the configured `xload.path` so that symlinks in it cannot redirect them elsewhere. ([PR #2480](https://github.com/Azure/azure-storage-fuse/pull/2480))
