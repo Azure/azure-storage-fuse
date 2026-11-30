@@ -1,82 +1,52 @@
-# To pull the latest image from GitHub Container Registry, use the following command:
-# docker pull ghcr.io/azure/azure-storage-fuse:latest
+# Publishes the container image of each blobfuse2 release to the GitHub Container Registry:
+#
+#   docker pull ghcr.io/azure/blobfuse2:latest
+#
+# The release pipeline (blobfuse2-release.yaml) builds the x86_64 and arm64 images from the signed
+# packages of the release and pushes them to blobfuse2containers.azurecr.io. This workflow copies them
+# with docker/publish-ghcr.sh, so that both registries serve the same images.
 
-name: Build and Publish Container Image
+name: Publish Container Image
 
 on:
   push:
     tags:
-      - 'v*'
       - 'blobfuse2-*'
+  # Publishes a release again, for example if its images reached ACR after this workflow stopped waiting.
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag, such as blobfuse2-2.5.7'
+        required: true
+        type: string
 
 permissions:
   contents: read
   packages: write
 
-env:
-  REGISTRY: ghcr.io
-  IMAGE_NAME: azure/blobfuse2
+concurrency:
+  group: publish-container-${{ inputs.tag || github.ref_name }}
 
 jobs:
-  build-and-push:
+  publish:
     runs-on: ubuntu-latest
+    # publish-ghcr.sh waits up to two hours for the release pipeline to push the images to ACR.
+    timeout-minutes: 150
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Set up Go
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version-file: go.mod
-
-      - name: Install FUSE dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libfuse3-dev fuse3
-
-      - name: Build blobfuse2 binary
-        run: ./build.sh
-
-      - name: Prepare Docker build context
-        run: |
-          cp blobfuse2 docker/
-          cp setup/11-blobfuse2.conf docker/
-          cp setup/blobfuse2-logrotate docker/
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+          persist-credentials: false
 
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
-          registry: ${{ env.REGISTRY }}
+          registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Extract metadata (tags, labels)
-        id: meta
-        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
-        with:
-          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
-          tags: |
-            type=semver,pattern={{version}},value={{tag}},prefix=v
-            type=semver,pattern={{major}}.{{minor}},value={{tag}},prefix=v
-            type=semver,pattern={{version}},value={{tag}},prefix=blobfuse-
-            type=semver,pattern={{major}}.{{minor}},value={{tag}},prefix=blobfuse-
-            type=ref,event=tag
-
-      - name: Build and push Docker image
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: docker
-          file: docker/Dockerfile
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-
-      - name: Clean up build artifacts
-        run: |
-          rm -f docker/blobfuse2
-          rm -f docker/11-blobfuse2.conf
-          rm -f docker/blobfuse2-logrotate
+      - name: Copy the release images from ACR to GHCR
+        run: ./docker/publish-ghcr.sh "$RELEASE_TAG"
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
