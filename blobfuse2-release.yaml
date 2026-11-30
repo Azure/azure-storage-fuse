@@ -1884,9 +1884,13 @@ stages:
               displayName: 'Checkout Code'
               workingDirectory: $(root_dir)
 
+            # Check out the commit the run was queued for, not the branch's current tip. The branch can move during
+            # the run, and the Dockerfile and the script that receives the registry credentials must come from that commit.
             - script: |
-                git checkout `echo $(Build.SourceBranch) | cut -d "/" -f 1,2 --complement`
-              displayName: 'Checkout Branch'
+                set -euo pipefail
+                git checkout --detach $(Build.SourceVersion)
+                git --no-pager log -1 --format='%H %s'
+              displayName: 'Checkout Release Commit'
               workingDirectory: $(work_dir)
 
             # The images run the signed Ubuntu 22.04 packages that this run tested.
