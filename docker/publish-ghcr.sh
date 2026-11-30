@@ -52,22 +52,6 @@ version=${tag#blobfuse2-}
 git ls-remote --exit-code --tags --refs "$repo_url" "refs/tags/$tag" >/dev/null ||
     fail "Couldn't find the tag $tag in $repo_url"
 
-tags=("$version")
-if [ -z "$preview" ]; then
-    # Versions of the releases that aren't previews, oldest first.
-    releases=$(git ls-remote --tags --refs "$repo_url" 'blobfuse2-*' |
-        sed -n 's|^.*refs/tags/blobfuse2-\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)$|\1|p' | sort -V)
-    # Only the newest release of a line moves <major>.<minor>, and only the newest release moves latest,
-    # so that publishing an older release again doesn't move them back.
-    newest_in_line=$(awk -F. -v major="$major" -v minor="$minor" '$1 == major && $2 == minor' <<< "$releases" | tail -n 1)
-    if [ "$version" = "$newest_in_line" ]; then
-        tags+=("$major.$minor")
-    fi
-    if [ "$version" = "$(tail -n 1 <<< "$releases")" ]; then
-        tags+=(latest)
-    fi
-fi
-
 deadline=$((SECONDS + wait_minutes * 60))
 error_file=$(mktemp)
 trap 'rm -f "$error_file"' EXIT
@@ -86,6 +70,23 @@ for arch in x86_64 arm64; do
     # Use the digest, so that the image that's checked below is the image that's published.
     sources+=("$source@$digest")
 done
+
+# Choose the tags after waiting, so that a newer release that was published in the meantime keeps them.
+tags=("$version")
+if [ -z "$preview" ]; then
+    # Versions of the releases that aren't previews, oldest first.
+    releases=$(git ls-remote --tags --refs "$repo_url" 'blobfuse2-*' |
+        sed -n 's|^.*refs/tags/blobfuse2-\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)$|\1|p' | sort -V)
+    # Only the newest release of a line moves <major>.<minor>, and only the newest release moves latest,
+    # so that publishing an older release again doesn't move them back.
+    newest_in_line=$(awk -F. -v major="$major" -v minor="$minor" '$1 == major && $2 == minor' <<< "$releases" | tail -n 1)
+    if [ "$version" = "$newest_in_line" ]; then
+        tags+=("$major.$minor")
+    fi
+    if [ "$version" = "$(tail -n 1 <<< "$releases")" ]; then
+        tags+=(latest)
+    fi
+fi
 
 index=$(docker buildx imagetools create --dry-run "${sources[@]}")
 platforms=$(jq -r '[.manifests[]
