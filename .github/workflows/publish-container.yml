@@ -24,8 +24,12 @@ permissions:
   contents: read
   packages: write
 
+# Publish one release at a time, in the order the runs were queued, so that an older release can't move
+# latest or <major>.<minor> back after a newer release took them. With queue: max, waiting runs queue up
+# instead of GitHub canceling all but the newest.
 concurrency:
-  group: publish-container-${{ inputs.tag || github.ref_name }}
+  group: publish-container
+  queue: max
 
 jobs:
   publish:

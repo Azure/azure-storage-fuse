@@ -71,7 +71,7 @@ for arch in x86_64 arm64; do
     sources+=("$source@$digest")
 done
 
-# Choose the tags after waiting, so that a newer release that was published in the meantime keeps them.
+# Choose the tags after waiting, so that they account for releases that were tagged in the meantime.
 tags=("$version")
 if [ -z "$preview" ]; then
     # Versions of the releases that aren't previews, oldest first.
