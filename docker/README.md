@@ -2,7 +2,7 @@
 
 The BlobFuse2 container image runs Ubuntu 22.04 with BlobFuse2 and `fuse3`. When the container starts, it mounts an Azure Storage container at `/mnt/blobfuse_mnt`, with the settings in [config.yaml](config.yaml) and the storage account that you pass in environment variables.
 
-Each release is published for x86_64 and arm64 to the GitHub Container Registry (GHCR) and to Azure Container Registry (ACR). From release 2.5.7, both registries serve the same images, built from the signed release packages. You don't need to sign in to pull them.
+Releases after 2.5.6 are published for x86_64 and arm64 to the GitHub Container Registry (GHCR) and to Azure Container Registry (ACR). Both registries serve the same images, built from the signed release packages. Images of older releases differ by registry, as described below. You don't need to sign in to pull images.
 
 ## Pull an image
 
@@ -11,17 +11,17 @@ Each release is published for x86_64 and arm64 to the GitHub Container Registry 
 GHCR is the simplest choice: one image name works on x86_64 and arm64 hosts, and Docker pulls the image for your host.
 
 ```bash
-docker pull ghcr.io/azure/blobfuse2:2.5.7
+docker pull ghcr.io/azure/blobfuse2:latest
 ```
 
 | Tag | Image |
 | --- | --- |
-| `<version>`, such as `2.5.7` | That release. |
-| `<major>.<minor>`, such as `2.5` | The newest release of that line. |
 | `latest` | The newest release. |
-| `<version>-preview.<number>`, such as `2.5.7-preview.1` | A preview release. Previews don't move the `<major>.<minor>` and `latest` tags. |
+| `<major>.<minor>`, such as `2.5` | The newest release of that line. |
+| `<version>` | That release. |
+| `<version>-preview.<number>` | A preview release. Previews don't move the `latest` and `<major>.<minor>` tags. |
 
-The [package page](https://github.com/Azure/azure-storage-fuse/pkgs/container/blobfuse2) lists all tags. Images published before 2.5.7 are tagged `blobfuse2-<version>`, such as `blobfuse2-2.5.6`, and are for x86_64 only.
+Images of 2.5.6 and earlier releases were built from source and are for x86_64 only. They're tagged `blobfuse2-<version>`, such as `blobfuse2-2.5.6`, instead of `<version>`, and have no `<major>.<minor>` tags. The [package page](https://github.com/Azure/azure-storage-fuse/pkgs/container/blobfuse2) lists all tags.
 
 ### From Azure Container Registry
 
@@ -29,12 +29,12 @@ ACR has a repository for each architecture and release, with `latest` as its onl
 
 ```bash
 # x86_64
-docker pull blobfuse2containers.azurecr.io/azure-blobfuse2-x86_64.2.5.7
+docker pull blobfuse2containers.azurecr.io/azure-blobfuse2-x86_64.<version>
 # arm64
-docker pull blobfuse2containers.azurecr.io/azure-blobfuse2-arm64.2.5.7
+docker pull blobfuse2containers.azurecr.io/azure-blobfuse2-arm64.<version>
 ```
 
-Preview releases have repositories too, such as `azure-blobfuse2-x86_64.2.5.7-preview.1`.
+Preview releases have repositories too, named `azure-blobfuse2-<architecture>.<version>-preview.<number>`.
 
 ACR has x86_64 images from release 2.1.1 and arm64 images from release 2.2.0, except for releases 2.3.x and 2.5.4 to 2.5.6. The `azure-blobfuse2-mariner-x86_64.<version>` (CBL-Mariner 2.0, up to 2.5.3) and `azure-blobfuse2.<version>` (2.0.0 to 2.1.0) repositories are no longer updated.
 
@@ -50,7 +50,7 @@ export AZURE_STORAGE_ACCESS_KEY=<account key>
 docker run -d --name blobfuse2 \
     --cap-add SYS_ADMIN --device /dev/fuse --security-opt apparmor=unconfined \
     -e AZURE_STORAGE_ACCOUNT -e AZURE_STORAGE_ACCOUNT_CONTAINER -e AZURE_STORAGE_ACCESS_KEY \
-    ghcr.io/azure/blobfuse2:2.5.7
+    ghcr.io/azure/blobfuse2:latest
 ```
 
 - `--cap-add SYS_ADMIN` and `--device /dev/fuse` let BlobFuse2 mount inside the container.
@@ -89,7 +89,7 @@ By default, the container mounts with [config.yaml](config.yaml), which caches f
 docker run -d --name blobfuse2 \
     --cap-add SYS_ADMIN --device /dev/fuse --security-opt apparmor=unconfined \
     -v "$PWD/config.yaml:/usr/share/blobfuse2/config.yaml:ro" \
-    ghcr.io/azure/blobfuse2:2.5.7
+    ghcr.io/azure/blobfuse2:latest
 ```
 
 [baseConfig.yaml](../setup/baseConfig.yaml) describes every setting. The storage account can be in the file or in environment variables, and paths in the file refer to the container. To keep the file cache on a host disk, mount a host directory at `/tmp/blobfuse_temp`, for example with `-v /mnt/blobfuse2cache:/tmp/blobfuse_temp`.
@@ -103,7 +103,7 @@ cd docker
 ./buildcontainer.sh Dockerfile x86_64
 ```
 
-The image is built for the architecture of your machine; the second argument only goes into its name. The image is named `azure-blobfuse2-<architecture>.<version>`, such as `azure-blobfuse2-x86_64.2.5.7`, and runs like a published image.
+The image is built for the architecture of your machine; the second argument only goes into its name. The image is named `azure-blobfuse2-<architecture>.<version>`, with the version that the built BlobFuse2 reports, and runs like a published image.
 
 ## How release images are published
 
