@@ -66,7 +66,7 @@ ls /mnt/blobfuse_mnt
 
 BlobFuse2 logs to `/var/log/blobfuse2.log` in the container. If the container stops right after it starts, `docker logs blobfuse2` shows why the mount failed.
 
-To unmount the storage container, run `docker exec blobfuse2 unfuse`. The container stops when the storage container is unmounted; remove it with `docker rm blobfuse2`. Avoid `docker stop`: the container doesn't handle the stop signal, so after 10 seconds Docker kills BlobFuse2 instead of unmounting it, and writes that are still in progress can be lost.
+To unmount the storage container, run `docker exec blobfuse2 bash unfuse`. The container stops when the storage container is unmounted; remove it with `docker rm blobfuse2`. Avoid `docker stop`: the container doesn't handle the stop signal, so after 10 seconds Docker kills BlobFuse2 instead of unmounting it, and writes that are still in progress can be lost.
 
 ### Credentials
 
