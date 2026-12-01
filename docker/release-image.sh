@@ -62,11 +62,13 @@ build_image() {
 
     docker build --pull --platform "$platform" --tag "$image" "$work/context"
 
-    local reported
-    reported=$(docker run --rm --platform "$platform" --entrypoint blobfuse2 "$image" --version)
+    local output reported
+    output=$(docker run --rm --platform "$platform" --entrypoint blobfuse2 "$image" --version)
+    # Without the image's entry point, syslog isn't running, so blobfuse2 also prints its log to stdout.
+    reported=$(sed -n '/^blobfuse2 version /p' <<< "$output" | tail -n 1)
     # Older preview binaries report the Linux package version rather than SemVer.
     [ "${reported/\~preview./-preview.}" = "blobfuse2 version $application_version" ] ||
-        fail "$image reports '$reported' instead of 'blobfuse2 version $application_version'"
+        fail "$image reports '$output' instead of 'blobfuse2 version $application_version'"
     echo "Built $image"
 }
 
