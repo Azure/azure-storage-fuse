@@ -84,7 +84,7 @@ class PackageVersionTest(unittest.TestCase):
 
 
 class ReleaseImageVersionTest(unittest.TestCase):
-    def build(self, package_version, binary_version):
+    def build(self, package_version, binary_version, log_line=None):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             package_root = root / "package"
@@ -98,7 +98,12 @@ class ReleaseImageVersionTest(unittest.TestCase):
                 ),
                 "usr/bin/blobfuse2": (
                     "#!/bin/sh\n"
-                    "printf '%s\\n' "
+                    + (
+                        f"printf '%s\\n' {shlex.quote(log_line)}\n"
+                        if log_line
+                        else ""
+                    )
+                    + "printf '%s\\n' "
                     + shlex.quote("blobfuse2 version " + binary_version)
                     + "\n"
                 ),
@@ -166,6 +171,15 @@ class ReleaseImageVersionTest(unittest.TestCase):
                     f"azure-blobfuse2-x86_64.{image_version}:latest",
                     commands,
                 )
+
+    def test_ignores_log_lines_printed_without_syslog(self):
+        result, _ = self.build(
+            "2.5.7~preview.1",
+            "2.5.7-preview.1",
+            "Tue Dec  1 05:16:48.246 UTC 2026 : blobfuse2[1] : [] LOG_DEBUG "
+            "[custom.go (24)]: initializePlugins: No plugins to load.",
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_rejects_a_binary_from_a_different_release(self):
         result, _ = self.build("2.5.7~preview.1", "2.5.7-preview.2")
