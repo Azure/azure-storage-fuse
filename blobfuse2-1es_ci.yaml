@@ -190,6 +190,13 @@ extends:
             condition: always()
             workingDirectory: $(WORK_DIR)
 
+          - script: |
+              set -euo pipefail
+              python3 -m unittest discover -s test/scripts -p 'test_release_version.py'
+            displayName: 'Release version checks'
+            condition: always()
+            workingDirectory: $(WORK_DIR)
+
           # Copyright checks
           - script: |
               set -e

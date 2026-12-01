@@ -31,9 +31,8 @@ type Version struct {
 	original string
 }
 
-// To keep the code simple, we assume we only use a simple subset of semantic versions.
-// Namely, the version is either a normal stable version, or a pre-release version with '~preview' or '-preview' attached.
-// Examples: 10.1.0, 11.2.0-preview.1, 11.2.0~preview.1
+// ParseVersion accepts stable and preview versions, including legacy Linux package versions.
+// New application versions use -preview.N; ~preview.N remains supported for existing releases.
 func ParseVersion(raw string) (*Version, error) {
 	const standardError = "invalid version string"
 

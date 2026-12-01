@@ -45,8 +45,8 @@ package_arch=$(dpkg-deb --field "$package" Architecture)
 [ "$package_arch" = "${platform#linux/}" ] || fail "$package is an $package_arch package, not ${platform#linux/}"
 
 version=$(dpkg-deb --field "$package" Version)
-# Image names can't contain the "~" of preview versions such as 2.5.6~preview.1.
-image="$registry/azure-blobfuse2-$arch.${version//\~/-}:latest"
+application_version=${version/\~preview./-preview.}
+image="$registry/azure-blobfuse2-$arch.$application_version:latest"
 
 build_image() {
     work=$(mktemp -d)
@@ -64,8 +64,9 @@ build_image() {
 
     local reported
     reported=$(docker run --rm --platform "$platform" --entrypoint blobfuse2 "$image" --version)
-    [ "$reported" = "blobfuse2 version $version" ] ||
-        fail "$image reports '$reported' instead of 'blobfuse2 version $version'"
+    # Older preview binaries report the Linux package version rather than SemVer.
+    [ "${reported/\~preview./-preview.}" = "blobfuse2 version $application_version" ] ||
+        fail "$image reports '$reported' instead of 'blobfuse2 version $application_version'"
     echo "Built $image"
 }
 
