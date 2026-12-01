@@ -567,7 +567,7 @@ stages:
             displayName: "Update dependencies"
 
           # Send images for signing
-          - task: SFP.build-tasks.custom-build-task-1.EsrpCodeSigning@5
+          - task: SFP.build-tasks.custom-build-task-1.EsrpCodeSigning@6
             displayName: 'ESRP CodeSigning Blobfuse2'
             inputs:
               ConnectedServiceName: 'WIF_MI_ESRP_V5'
@@ -593,7 +593,7 @@ stages:
                   }
                 ]
 
-          - task: SFP.build-tasks.custom-build-task-1.EsrpCodeSigning@5
+          - task: SFP.build-tasks.custom-build-task-1.EsrpCodeSigning@6
             displayName: 'ESRP CodeSigning Blobfuse2 for Mariner'
             inputs:
               ConnectedServiceName: 'WIF_MI_ESRP_V5'
