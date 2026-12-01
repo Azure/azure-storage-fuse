@@ -18,7 +18,7 @@ import (
 // Standard config default values
 const (
 	// Use application SemVer here; Linux package versions are derived during release builds.
-	blobfuse2Version_ = "2.5.7"
+	blobfuse2Version_ = "2.5.7-preview.1"
 
 	DefaultMaxLogFileSize = 512
 	DefaultLogFileCount   = 10
