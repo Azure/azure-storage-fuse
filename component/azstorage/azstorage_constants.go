@@ -32,11 +32,12 @@ const (
 )
 
 // headers which should be logged and not redacted
+// x-ms-copy-source and x-ms-rename-source are left out: with SAS authentication they carry the SAS of the source.
 var allowedHeaders []string = []string{
 	"x-ms-version", "x-ms-date", "x-ms-range", "x-ms-delete-snapshots", "x-ms-delete-type-permanent", "x-ms-blob-content-type",
-	"x-ms-blob-type", "x-ms-copy-source", "x-ms-copy-id", "x-ms-copy-status", "x-ms-access-tier", "x-ms-creation-time", "x-ms-copy-progress",
+	"x-ms-blob-type", "x-ms-copy-id", "x-ms-copy-status", "x-ms-access-tier", "x-ms-creation-time", "x-ms-copy-progress",
 	"x-ms-access-tier-inferred", "x-ms-acl", "x-ms-group", "x-ms-lease-state", "x-ms-owner", "x-ms-permissions", "x-ms-resource-type", "x-ms-content-crc64",
-	"x-ms-rename-source", "accept-ranges", "x-ms-continuation",
+	"accept-ranges", "x-ms-continuation",
 }
 
 // query parameters which should be logged and not redacted
