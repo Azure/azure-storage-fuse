@@ -9,6 +9,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
@@ -373,6 +374,10 @@ func (bc *BlockCache) OpenFile(options internal.OpenFileOptions) (*handlemap.Han
 	if attr.ETag != "" {
 		handle.SetValue("ETAG", attr.ETag)
 	}
+
+	// A commit replaces the metadata and HTTP properties of the blob, so keep them to send them again
+	handle.SetValue("metadata", maps.Clone(attr.Metadata))
+	handle.SetValue("properties", attr.Properties)
 
 	log.Debug("BlockCache::OpenFile : Size of file handle.Size %v", handle.Size)
 	bc.prepareHandleForBlockCache(handle)
@@ -1565,9 +1570,21 @@ func (bc *BlockCache) commitBlocks(handle *handlemap.Handle) error {
 
 	log.Debug("BlockCache::commitBlocks : Committing blocks for %s", handle.Path)
 
-	// Commit the block list now
+	// Commit the block list now, with the metadata and properties that the blob had when it was opened. A created file
+	// has none.
 	var newEtag = ""
-	err = bc.NextComponent().CommitData(internal.CommitDataOptions{Name: handle.Path, List: blockIDList, BlockSize: bc.blockSize, NewETag: &newEtag})
+	value, _ := handle.GetValue("metadata")
+	metadata, _ := value.(map[string]*string)
+	value, _ = handle.GetValue("properties")
+	props, _ := value.(*internal.BlobProperties)
+	err = bc.NextComponent().CommitData(internal.CommitDataOptions{
+		Name:       handle.Path,
+		List:       blockIDList,
+		BlockSize:  bc.blockSize,
+		NewETag:    &newEtag,
+		Metadata:   metadata,
+		Properties: props,
+	})
 	if err != nil {
 		log.Err("BlockCache::commitBlocks : Failed to commit blocks for %s [%s]", handle.Path, err.Error())
 		return err

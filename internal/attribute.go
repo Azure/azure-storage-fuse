@@ -37,6 +37,16 @@ const (
 	PropFlagModeDefault // TODO: Does this sound better as ModeDefault or DefaultMode? The getter would be IsModeDefault or IsDefaultMode
 )
 
+// BlobProperties : Standard HTTP properties of a blob, which an upload of new content sends again so that it does not
+// reset them
+type BlobProperties struct {
+	ContentType        string
+	ContentEncoding    string
+	ContentLanguage    string
+	ContentDisposition string
+	CacheControl       string
+}
+
 // ObjAttr : Attributes of any file/directory
 type ObjAttr struct {
 	Mtime    time.Time          // modified time
@@ -51,6 +61,8 @@ type ObjAttr struct {
 	MD5      []byte             // MD5 of the blob as per last GetAttr
 	ETag     string             // ETag of the blob as per last GetAttr
 	Metadata map[string]*string // extra information to preserve
+	// HTTP properties to preserve, nil if not known
+	Properties *BlobProperties
 }
 
 // IsDir : Test blob is a directory or not

@@ -398,6 +398,7 @@ func (ac *AttrCache) CopyFromFile(options internal.CopyFromFileOptions) error {
 	}
 	if attr != nil {
 		options.Metadata = attr.Metadata
+		options.Properties = attr.Properties
 	}
 
 	err = ac.NextComponent().CopyFromFile(options)

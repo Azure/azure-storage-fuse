@@ -842,6 +842,22 @@ func (suite *attrCacheTestSuite) TestCopyFromFileExists() {
 	assertInvalid(suite, path)
 }
 
+// A file_cache upload keeps the metadata and HTTP properties of the blob
+func (suite *attrCacheTestSuite) TestCopyFromFileKeepsMetadataAndProperties() {
+	defer suite.cleanupTest()
+	path := "a"
+	value := "app"
+	attr := getPathAttr(path, defaultSize, fs.FileMode(defaultMode), true)
+	attr.Metadata = map[string]*string{"owner": &value}
+	attr.Properties = &internal.BlobProperties{ContentType: "text/html"}
+	suite.attrCache.lru.cachePositiveEntry(path, attr)
+
+	options := internal.CopyFromFileOptions{Name: path}
+	suite.mock.EXPECT().CopyFromFile(internal.CopyFromFileOptions{Name: path, Metadata: attr.Metadata, Properties: attr.Properties}).Return(nil)
+
+	suite.assert.NoError(suite.attrCache.CopyFromFile(options))
+}
+
 // GetAttr
 func (suite *attrCacheTestSuite) TestGetAttrExistsDeleted() {
 	defer suite.cleanupTest()

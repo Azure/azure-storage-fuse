@@ -4,6 +4,8 @@ This release includes all changes of [2.5.7-preview.1](https://github.com/Azure/
 **Features**
 
 **Bug Fixes**
+- Fix writes resetting the user metadata and HTTP properties of a blob: `block_cache` flushes and truncates did not keep its user metadata, and every write reset its Content-Encoding, Content-Language, Content-Disposition and Cache-Control and set its Content-Type from the file extension. Writes now keep them, without additional requests: `block_cache` sends those that the blob had when it was opened, truncates those that they read, and `file_cache` those that `attr_cache` holds. A blob whose Content-Type is empty or `application/octet-stream` still gets the type of its extension, as new blobs do. ([PR #2528](https://github.com/Azure/azure-storage-fuse/pull/2528))
+- On HNS accounts, `preserve-acl` now also keeps the ACL of a file across truncates, which can upload the file again with Put Blob. ([PR #2528](https://github.com/Azure/azure-storage-fuse/pull/2528))
 
 **Other Changes**
 

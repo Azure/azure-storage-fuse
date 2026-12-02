@@ -862,6 +862,68 @@ func (suite *blockCacheTestSuite) TestOpenWithTruncate() {
 	suite.assert.NoError(err)
 }
 
+// commitRecorder gives the files of the storage below it metadata and HTTP properties, and records the block list
+// commits that it receives
+type commitRecorder struct {
+	internal.Component
+	metadata map[string]*string
+	props    *internal.BlobProperties
+	commits  []internal.CommitDataOptions
+}
+
+func (c *commitRecorder) GetAttr(options internal.GetAttrOptions) (*internal.ObjAttr, error) {
+	attr, err := c.Component.GetAttr(options)
+	if err == nil {
+		attr.Metadata, attr.Properties = c.metadata, c.props
+	}
+	return attr, err
+}
+
+func (c *commitRecorder) CommitData(options internal.CommitDataOptions) error {
+	c.commits = append(c.commits, options)
+	return c.Component.CommitData(options)
+}
+
+// A commit replaces the metadata and HTTP properties of a blob, so it sends those that the blob had when it was opened
+func (suite *blockCacheTestSuite) TestCommitKeepsMetadataAndProperties() {
+	tobj, err := setupPipeline("")
+	defer tobj.cleanupPipeline()
+	suite.assert.NoError(err)
+
+	value := "app"
+	recorder := &commitRecorder{
+		Component: tobj.loopback,
+		metadata:  map[string]*string{"owner": &value},
+		props:     &internal.BlobProperties{ContentType: "text/html", CacheControl: "max-age=60"},
+	}
+	// Put the recorder between a new block cache and the storage
+	suite.assert.NoError(tobj.blockCache.Stop())
+	tobj.blockCache = NewBlockCacheComponent().(*BlockCache)
+	tobj.blockCache.SetNextComponent(recorder)
+	suite.assert.NoError(tobj.blockCache.Configure(true))
+	suite.assert.NoError(tobj.blockCache.Start(context.Background()))
+	path := getTestFileName(suite.T().Name())
+
+	// A created file has none
+	h, err := tobj.blockCache.CreateFile(internal.CreateFileOptions{Name: path, Mode: 0777})
+	suite.assert.NoError(err)
+	_, err = tobj.blockCache.WriteFile(&internal.WriteFileOptions{Handle: h, Data: []byte("Hello")})
+	suite.assert.NoError(err)
+	suite.assert.NoError(tobj.blockCache.ReleaseFile(internal.ReleaseFileOptions{Handle: h}))
+
+	h, err = tobj.blockCache.OpenFile(internal.OpenFileOptions{Name: path, Flags: os.O_RDWR})
+	suite.assert.NoError(err)
+	_, err = tobj.blockCache.WriteFile(&internal.WriteFileOptions{Handle: h, Offset: 5, Data: []byte("World")})
+	suite.assert.NoError(err)
+	suite.assert.NoError(tobj.blockCache.ReleaseFile(internal.ReleaseFileOptions{Handle: h}))
+
+	suite.assert.Len(recorder.commits, 2)
+	suite.assert.Nil(recorder.commits[0].Metadata)
+	suite.assert.Nil(recorder.commits[0].Properties)
+	suite.assert.Equal(recorder.metadata, recorder.commits[1].Metadata)
+	suite.assert.Equal(recorder.props, recorder.commits[1].Properties)
+}
+
 func (suite *blockCacheTestSuite) TestWriteFileSimple() {
 	tobj, err := setupPipeline("")
 	defer tobj.cleanupPipeline()
