@@ -84,7 +84,7 @@ func (s *utilsTestSuite) TestGetContentType() {
 		{val: "a.avi", result: "video/x-msvideo"},
 		{val: "a.m3u8", result: "application/x-mpegURL"},
 		{val: "a.ts", result: "video/MP2T"},
-		{val: "a.mid", result: "audio/midiaudio/x-midi"},
+		{val: "a.mid", result: "audio/midi"},
 		{val: "a.3gp", result: "video/3gpp"},
 		{val: "a.mp4", result: "video/mp4"},
 		{val: "a.doc", result: "application/msword"},
