@@ -95,6 +95,13 @@ func (bb *BlockBlob) UpdateConfig(cfg AzStorageConfig) error {
 	bb.Config.maxConcurrency = cfg.maxConcurrency
 	bb.Config.defaultTier = cfg.defaultTier
 	bb.Config.ignoreAccessModifiers = cfg.ignoreAccessModifiers
+
+	// Downloads copy these options, so replace them instead of changing them in place
+	bb.downloadOptions = &blob.DownloadFileOptions{
+		BlockSize:   cfg.blockSize,
+		Concurrency: cfg.maxConcurrency,
+		CPKInfo:     bb.blobCPKOpt,
+	}
 	return nil
 }
 

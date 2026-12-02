@@ -164,7 +164,7 @@ type AzStorageOptions struct {
 	CPKEncryptionKeySha256  string `config:"cpk-encryption-key-sha256" yaml:"cpk-encryption-key-sha256"`
 	PreserveACL             bool   `config:"preserve-acl" yaml:"preserve-acl"`
 	Filter                  string `config:"filter" yaml:"filter"`
-	UserAssertion           string `config:"user-assertion" yaml:"user-assertions"`
+	UserAssertion           string `config:"user-assertion" yaml:"user-assertion"`
 	CapMbpsRead             int64  `config:"cap-mbps-read" yaml:"cap-mbps-read"`
 	CapIOps                 int64  `config:"cap-iops" yaml:"cap-iops"`
 	// Skip the proactive Blob/DFS authentication-validation REST calls made during mount.
@@ -316,12 +316,12 @@ func ParseAndValidateConfig(az *AzStorage, opt AzStorageOptions) error {
 	}
 
 	if opt.BlockSize != 0 {
-		if opt.BlockSize > blockblob.MaxStageBlockBytes {
-			log.Err("ParseAndValidateConfig : Block size is too large. Block size has to be smaller than %d Bytes",
-				int64(blockblob.MaxStageBlockBytes))
-			return errors.New("block size is too large")
+		blockSize, err := blockSizeInBytes(opt.BlockSize)
+		if err != nil {
+			log.Err("ParseAndValidateConfig : %s", err.Error())
+			return err
 		}
-		az.stConfig.blockSize = opt.BlockSize * 1024 * 1024
+		az.stConfig.blockSize = blockSize
 	}
 
 	// Validate container name is present or not
@@ -414,7 +414,7 @@ func ParseAndValidateConfig(az *AzStorage, opt AzStorageOptions) error {
 	var authType AuthType
 	err = authType.Parse(opt.AuthMode)
 	if err != nil {
-		log.Err("ParseAndValidateConfig : Invalid auth type %s", opt.AccountType)
+		log.Err("ParseAndValidateConfig : Invalid auth type %s", opt.AuthMode)
 		return errors.New("invalid auth type")
 	}
 
@@ -565,6 +565,18 @@ func filterReferencesTag(filter string) bool {
 	return false
 }
 
+// blockSizeInBytes : Convert the block-size-mb config to bytes, after checking that a block can have that size.
+func blockSizeInBytes(sizeMB int64) (int64, error) {
+	const maxSizeMB = blockblob.MaxStageBlockBytes / (1024 * 1024)
+	if sizeMB < 0 {
+		return 0, fmt.Errorf("block size can not be negative: %d MB", sizeMB)
+	}
+	if sizeMB > maxSizeMB {
+		return 0, fmt.Errorf("block size is too large: %d MB, a block can have at most %d MB", sizeMB, int64(maxSizeMB))
+	}
+	return sizeMB * 1024 * 1024, nil
+}
+
 // ParseAndReadDynamicConfig : On config change read only the required config
 func ParseAndReadDynamicConfig(az *AzStorage, opt AzStorageOptions, reload bool) error {
 	log.Trace("ParseAndReadDynamicConfig : Reparsing config")
@@ -572,7 +584,12 @@ func ParseAndReadDynamicConfig(az *AzStorage, opt AzStorageOptions, reload bool)
 	// If block size and max concurrency is configured use those
 	// A user provided value of 0 doesn't make sense for BlockSize, or MaxConcurrency.
 	if opt.BlockSize != 0 {
-		az.stConfig.blockSize = opt.BlockSize * 1024 * 1024
+		blockSize, err := blockSizeInBytes(opt.BlockSize)
+		if err != nil {
+			log.Err("ParseAndReadDynamicConfig : %s", err.Error())
+			return err
+		}
+		az.stConfig.blockSize = blockSize
 	}
 
 	if opt.MaxConcurrency != 0 {
@@ -612,9 +629,13 @@ func ParseAndReadDynamicConfig(az *AzStorage, opt AzStorageOptions, reload bool)
 		az.stConfig.honourACL = false
 	}
 
-	// Auth related reconfig
-	switch opt.AuthMode {
-	case "sas":
+	// Auth related reconfig. Resolve the auth mode as ParseAndValidateConfig does, so that the SAS of a config that
+	// does not set the mode is updated as well.
+	authMode := opt.AuthMode
+	if authMode == "" {
+		authMode = autoDetectAuthMode(opt)
+	}
+	if strings.EqualFold(authMode, "sas") {
 		az.stConfig.authConfig.AuthMode = EAuthType.SAS()
 		if opt.SaSKey == "" {
 			return errors.New("SAS key not provided")

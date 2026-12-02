@@ -326,7 +326,7 @@ var ContentTypes = map[string]string{
 	".avi":  "video/x-msvideo",
 	".m3u8": "application/x-mpegURL",
 	".ts":   "video/MP2T",
-	".mid":  "audio/midiaudio/x-midi",
+	".mid":  "audio/midi",
 	".3gp":  "video/3gpp",
 	".mp4":  "video/mp4",
 

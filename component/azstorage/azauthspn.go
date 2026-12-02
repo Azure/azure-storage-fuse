@@ -50,7 +50,9 @@ func (azspn *azAuthSPN) getTokenCredential() (azcore.TokenCredential, error) {
 			func(ctx context.Context) (string, error) {
 				return azspn.config.WorkloadIdentityToken, nil
 			},
-			&azidentity.ClientAssertionCredentialOptions{})
+			&azidentity.ClientAssertionCredentialOptions{
+				ClientOptions: clOpts,
+			})
 		if err != nil {
 			log.Err("AzAuthSPN::getTokenCredential : Failed to generate token for SPN [%s]", err.Error())
 			return nil, err
@@ -67,7 +69,7 @@ func (azspn *azAuthSPN) getTokenCredential() (azcore.TokenCredential, error) {
 		}
 	}
 
-	return cred, err
+	return withAuthResource(cred, azspn.config.AuthResource), nil
 }
 
 type azAuthBlobSPN struct {

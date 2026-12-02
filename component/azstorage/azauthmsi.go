@@ -40,7 +40,10 @@ func (azmsi *azAuthMSI) getTokenCredential() (azcore.TokenCredential, error) {
 	}
 
 	cred, err := azidentity.NewManagedIdentityCredential(msiOpts)
-	return cred, err
+	if err != nil {
+		return nil, err
+	}
+	return withAuthResource(cred, azmsi.config.AuthResource), nil
 }
 
 /*

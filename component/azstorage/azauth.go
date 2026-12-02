@@ -4,8 +4,11 @@
 package azstorage
 
 import (
+	"context"
+	"strings"
+
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
-	"github.com/Azure/azure-sdk-for-go/sdk/azcore/cloud"
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
 	"github.com/Azure/azure-storage-fuse/v2/common/log"
 )
 
@@ -178,7 +181,8 @@ func (base *azAuthBase) getEndpoint() string {
 // this type is included in OAuth modes - spn and msi
 type azOAuthBase struct{}
 
-// TODO:: track2 : check ActiveDirectoryEndpoint and AuthResource part
+// getAzIdentityClientOptions : Client options of the credentials of the OAuth modes. The cloud configuration is a copy
+// of a global one of the SDK, which must not be modified.
 func (base *azOAuthBase) getAzIdentityClientOptions(config *azAuthConfig) azcore.ClientOptions {
 	if config == nil {
 		log.Err("azAuth::getAzIdentityClientOptions : azAuthConfig is nil")
@@ -193,13 +197,32 @@ func (base *azOAuthBase) getAzIdentityClientOptions(config *azAuthConfig) azcore
 		log.Debug("azAuthBase::getAzIdentityClientOptions : ActiveDirectoryAuthorityHost = %s", config.ActiveDirectoryEndpoint)
 		opts.Cloud.ActiveDirectoryAuthorityHost = config.ActiveDirectoryEndpoint
 	}
-	if config.AuthResource != "" {
-		if val, ok := opts.Cloud.Services[cloud.ResourceManager]; ok {
-			log.Debug("azAuthBase::getAzIdentityClientOptions : AuthResource = %s", config.AuthResource)
-			val.Endpoint = config.AuthResource
-			opts.Cloud.Services[cloud.ResourceManager] = val
-		}
-	}
 
 	return opts
+}
+
+// scopedTokenCredential gets tokens for a fixed scope instead of the scope that the storage client asks for.
+type scopedTokenCredential struct {
+	azcore.TokenCredential
+	scope string
+}
+
+func (c *scopedTokenCredential) GetToken(ctx context.Context, options policy.TokenRequestOptions) (azcore.AccessToken, error) {
+	options.Scopes = []string{c.scope}
+	return c.TokenCredential.GetToken(ctx, options)
+}
+
+// withAuthResource : Make cred get its tokens for the resource that auth-resource configures, if it is set. The resource
+// can be given as a resource, like https://storage.azure.com/, or as a scope, like https://storage.azure.com/.default.
+func withAuthResource(cred azcore.TokenCredential, authResource string) azcore.TokenCredential {
+	if authResource == "" {
+		return cred
+	}
+
+	scope := authResource
+	if !strings.HasSuffix(scope, "/.default") {
+		scope = strings.TrimRight(scope, "/") + "/.default"
+	}
+	log.Info("azAuth::withAuthResource : Getting tokens for scope %s", scope)
+	return &scopedTokenCredential{TokenCredential: cred, scope: scope}
 }

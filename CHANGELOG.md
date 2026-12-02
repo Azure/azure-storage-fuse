@@ -4,6 +4,11 @@ This release includes all changes of [2.5.7-preview.1](https://github.com/Azure/
 **Features**
 
 **Bug Fixes**
+- Reject a `block-size-mb` that a block can not have. The limit was compared with the value in MiB as if it were in bytes, so sizes above 4000 MiB and negative sizes were accepted and failed later, and a config reload did not check the value at all. ([PR #2521](https://github.com/Azure/azure-storage-fuse/pull/2521))
+- Fix `auth-resource` having no effect on MSI and SPN authentication: tokens are again requested for the configured resource. Setting it no longer changes the Azure Resource Manager configuration of the SDK for the whole process. ([PR #2521](https://github.com/Azure/azure-storage-fuse/pull/2521))
+- Fix SPN authentication with `workload-identity-token` ignoring `aadendpoint` and the cloud of the endpoint. ([PR #2521](https://github.com/Azure/azure-storage-fuse/pull/2521))
+- Fix a config file reload not updating the SAS when the config does not set `mode`, and not applying `block-size-mb` and `max-concurrency` to downloads. ([PR #2521](https://github.com/Azure/azure-storage-fuse/pull/2521))
+- Fix the content type of `.mid` files, and the `user-assertion` key in configs that `mountv1` converts. ([PR #2521](https://github.com/Azure/azure-storage-fuse/pull/2521))
 
 **Other Changes**
 

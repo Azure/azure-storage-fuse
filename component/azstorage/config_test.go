@@ -12,6 +12,7 @@ import (
 	"github.com/Azure/azure-storage-fuse/v2/common/config"
 	"github.com/Azure/azure-storage-fuse/v2/common/log"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 )
 
@@ -104,6 +105,59 @@ func (s *configTestSuite) TestBlockSize() {
 	err = ParseAndValidateConfig(az, opt)
 	assert.Error(err)
 	assert.Contains(err.Error(), "block size is too large")
+
+	// block-size-mb is in MiB, and a block can have at most 4000 MiB
+	opt.BlockSize = 4000
+	err = ParseAndValidateConfig(az, opt)
+	assert.NotContains(err.Error(), "block size")
+	assert.Equal(int64(blockblob.MaxStageBlockBytes), az.stConfig.blockSize)
+
+	opt.BlockSize = 4001
+	err = ParseAndValidateConfig(az, opt)
+	assert.ErrorContains(err, "block size is too large")
+
+	opt.BlockSize = -1
+	err = ParseAndValidateConfig(az, opt)
+	assert.ErrorContains(err, "block size can not be negative")
+
+	// A config reload validates the block size as well
+	err = ParseAndReadDynamicConfig(az, AzStorageOptions{BlockSize: 4001}, true)
+	assert.ErrorContains(err, "block size is too large")
+}
+
+// fakeServiceClientConn records the options that UpdateServiceClient gets.
+type fakeServiceClientConn struct {
+	AzConnection
+	updates []string
+}
+
+func (f *fakeServiceClientConn) UpdateServiceClient(key, value string) error {
+	f.updates = append(f.updates, key+"="+value)
+	return nil
+}
+
+func (s *configTestSuite) TestReloadSASWithoutAuthMode() {
+	defer config.ResetConfig()
+	conn := &fakeServiceClientConn{}
+	az := &AzStorage{storage: conn}
+
+	// The auth mode of a config with only a SAS is SAS, so a reload updates the SAS
+	err := ParseAndReadDynamicConfig(az, AzStorageOptions{SaSKey: "sv=new"}, true)
+	s.Require().NoError(err)
+	s.Equal([]string{"saskey=?sv=new"}, conn.updates)
+	s.Equal(EAuthType.SAS(), az.stConfig.authConfig.AuthMode)
+}
+
+func TestUpdateConfigRefreshesDownloadOptions(t *testing.T) {
+	bb := &BlockBlob{}
+	require.NoError(t, bb.Configure(AzStorageConfig{blockSize: 1, maxConcurrency: 2}))
+	options := bb.downloadOptions
+
+	require.NoError(t, bb.UpdateConfig(AzStorageConfig{blockSize: 3, maxConcurrency: 4}))
+	assert.EqualValues(t, 3, bb.downloadOptions.BlockSize)
+	assert.EqualValues(t, 4, bb.downloadOptions.Concurrency)
+	// Downloads in flight keep the options that they copied
+	assert.EqualValues(t, 1, options.BlockSize)
 }
 
 func (s *configTestSuite) TestProtoType() {
