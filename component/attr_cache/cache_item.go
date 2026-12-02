@@ -57,6 +57,12 @@ func estimateAttrCacheEntrySize(key string, item *attrCacheItem) int64 {
 			sz += int64(len(item.attr.ETag))
 			sz += int64(len(item.attr.MD5))
 
+			if props := item.attr.Properties; props != nil {
+				sz += int64(unsafe.Sizeof(*props))
+				sz += int64(len(props.ContentType) + len(props.ContentEncoding) + len(props.ContentLanguage) +
+					len(props.ContentDisposition) + len(props.CacheControl))
+			}
+
 			for k, v := range item.attr.Metadata {
 				// 32 bytes covers the per-entry overhead of a Go map bucket:
 				// key pointer (8) + value pointer (8) + map internal bookkeeping (~16).
