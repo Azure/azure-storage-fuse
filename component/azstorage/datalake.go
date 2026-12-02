@@ -324,14 +324,28 @@ func (dl *Datalake) DeleteFile(name string) (err error) {
 	return nil
 }
 
+// directoryNotEmpty and directoryIsNotEmpty are the error codes of the DFS and the Blob endpoint for a directory that
+// can not be deleted without deleting its children.
+const (
+	directoryNotEmpty   datalakeerror.StorageErrorCode = "DirectoryNotEmpty"
+	directoryIsNotEmpty datalakeerror.StorageErrorCode = "DirectoryIsNotEmpty"
+)
+
 // DeleteDirectory : Delete a directory in the filesystem/directory
 func (dl *Datalake) DeleteDirectory(name string) (err error) {
 	log.Trace("Datalake::DeleteDirectory : name %s", name)
 
-	directoryClient := dl.Filesystem.NewDirectoryClient(filepath.Join(dl.Config.prefixPath, name))
-	_, err = directoryClient.Delete(context.Background(), nil)
-	// TODO : There is an ability to pass a continuation token here for recursive delete, should we implement this logic to follow continuation token? The SDK does not currently do this.
+	// The directory client of the SDK deletes a directory recursively. Delete the directory as a path instead, which is
+	// not recursive, so that the service refuses to delete a directory that has children. The caller checks that the
+	// directory is empty first, but a child can be created in between, or be missing from the cache the check used.
+	pathClient := dl.Filesystem.NewFileClient(filepath.Join(dl.Config.prefixPath, name))
+	_, err = pathClient.Delete(context.Background(), nil)
 	if err != nil {
+		if datalakeerror.HasCode(err, directoryNotEmpty, directoryIsNotEmpty) {
+			log.Err("Datalake::DeleteDirectory : %s is not empty", name)
+			return syscall.ENOTEMPTY
+		}
+
 		serr := storeDatalakeErrToErr(err)
 		if serr == ErrFileNotFound {
 			log.Err("Datalake::DeleteDirectory : %s does not exist", name)
