@@ -177,6 +177,45 @@ func (s *policiesTestSuite) TestRateLimitingPolicy_BandwidthLimit_SkipNonGet() {
 	}
 }
 
+func (s *policiesTestSuite) TestRateLimitingPolicy_BandwidthLimit_RangeLargerThanBurst() {
+	assert := assert.New(s.T())
+
+	// Limit 1000 bytes/sec, burst 10000 bytes. A range larger than the burst waits instead of failing.
+	p := newRateLimitingPolicy(1000, -1)
+	pipeline := runtime.NewPipeline("test", "v1", runtime.PipelineOptions{
+		PerRetry: []policy.Policy{p},
+	}, &policy.ClientOptions{Transport: &mockTransport{}})
+
+	req, err := runtime.NewRequest(context.Background(), http.MethodGet, "http://localhost")
+	assert.NoError(err)
+	req.Raw().Header["x-ms-range"] = []string{"bytes=0-10099"} // 10100 bytes
+
+	start := time.Now()
+	_, err = pipeline.Do(req)
+	assert.NoError(err)
+	duration := time.Since(start)
+
+	// The 100 bytes beyond the burst take 0.1 seconds
+	assert.GreaterOrEqual(duration, 90*time.Millisecond, "Expected delay of ~0.1s, got %v", duration)
+}
+
+func (s *policiesTestSuite) TestRateLimitingPolicy_BandwidthLimit_UnparsableRange() {
+	assert := assert.New(s.T())
+
+	p := newRateLimitingPolicy(1000, -1)
+	pipeline := runtime.NewPipeline("test", "v1", runtime.PipelineOptions{
+		PerRetry: []policy.Policy{p},
+	}, &policy.ClientOptions{Transport: &mockTransport{}})
+
+	req, err := runtime.NewRequest(context.Background(), http.MethodGet, "http://localhost")
+	assert.NoError(err)
+	req.Raw().Header["x-ms-range"] = []string{"bytes=100-"} // open ended
+
+	// The limiter can not size the download, but it lets it through instead of failing it
+	_, err = pipeline.Do(req)
+	assert.NoError(err)
+}
+
 func TestPoliciesSuite(t *testing.T) {
 	suite.Run(t, new(policiesTestSuite))
 }

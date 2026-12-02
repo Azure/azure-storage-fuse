@@ -15,6 +15,7 @@ import (
 	"reflect"
 	"sort"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -436,6 +437,15 @@ func (bb *BlockBlob) RenameDirectory(source string, target string) error {
 	log.Trace("BlockBlob::RenameDirectory : %s -> %s", source, target)
 
 	srcDirPresent := false
+
+	// Rename the blobs of the directory in parallel, as many at a time as max-concurrency allows. If any of them fails,
+	// fail the rename and keep the marker blob of the source, which still holds the blobs that are not renamed.
+	var renames sync.WaitGroup
+	var renameErr error
+	var renameErrLock sync.Mutex
+	slots := make(chan struct{}, max(1, int(bb.Config.maxConcurrency)))
+	defer renames.Wait()
+
 	pager := bb.Container.NewListBlobsFlatPager(&container.ListBlobsFlatOptions{
 		Prefix: to.Ptr(filepath.Join(bb.Config.prefixPath, source) + "/"),
 	})
@@ -450,11 +460,26 @@ func (bb *BlockBlob) RenameDirectory(source string, target string) error {
 		for _, blobInfo := range listBlobResp.Segment.BlobItems {
 			srcDirPresent = true
 			srcPath := removePrefixPath(bb.Config.prefixPath, *blobInfo.Name)
-			err = bb.RenameFile(srcPath, strings.Replace(srcPath, source, target, 1), nil)
-			if err != nil {
-				log.Err("BlockBlob::RenameDirectory : Failed to rename file %s [%s]", srcPath, err.Error())
-			}
+			dstPath := target + strings.TrimPrefix(srcPath, source)
+
+			slots <- struct{}{}
+			renames.Go(func() {
+				defer func() { <-slots }()
+				if err := bb.RenameFile(srcPath, dstPath, nil); err != nil {
+					log.Err("BlockBlob::RenameDirectory : Failed to rename file %s [%s]", srcPath, err.Error())
+					renameErrLock.Lock()
+					if renameErr == nil {
+						renameErr = fmt.Errorf("failed to rename %s to %s: %w", srcPath, dstPath, err)
+					}
+					renameErrLock.Unlock()
+				}
+			})
 		}
+	}
+
+	renames.Wait()
+	if renameErr != nil {
+		return renameErr
 	}
 
 	// To rename source marker blob check its properties before calling rename on it.
@@ -1226,13 +1251,14 @@ func (bb *BlockBlob) WriteFromFile(name string, metadata map[string]*string, fi 
 	// Compute md5 of this file is requested by user
 	// If file is uploaded in one shot (no blocks created) then server is populating md5 on upload automatically.
 	// hence we take cost of calculating md5 only for files which are bigger in size and which will be converted to blocks.
-	md5sum := []byte{}
+	// A nil sum sends no MD5, an empty one would send an empty header.
+	var md5sum []byte
 	if bb.Config.updateMD5 && stat.Size() >= blockblob.MaxUploadBlobBytes {
 		md5sum, err = common.GetMD5(fi)
 		if err != nil {
 			// Md5 sum generation failed so set nil while uploading
 			log.Warn("BlockBlob::WriteFromFile : Failed to generate md5 of %s", name)
-			md5sum = []byte{0}
+			md5sum = nil
 		}
 	}
 

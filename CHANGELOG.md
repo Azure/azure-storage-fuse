@@ -4,8 +4,12 @@ This release includes all changes of [2.5.7-preview.1](https://github.com/Azure/
 **Features**
 
 **Bug Fixes**
+- Fix renaming a directory on a flat namespace (non-HNS) account reporting success when some of its files could not be renamed. The rename now fails and keeps the source directory with the files that are left. ([PR #2522](https://github.com/Azure/azure-storage-fuse/pull/2522))
+- Fix `cap-mbps-read` failing downloads instead of limiting them when a download requests more than 10 seconds of the configured rate at once, such as the 4 MiB chunks of file cache below about 3 Mbps or the 16 MiB blocks of block cache below about 13 Mbps. A download range that the limiter can not parse is no longer failed either. ([PR #2522](https://github.com/Azure/azure-storage-fuse/pull/2522))
+- Fix `update-md5` storing an invalid 1-byte MD5 for a file whose MD5 could not be computed, and uploads sending an empty `x-ms-blob-content-md5` header. ([PR #2522](https://github.com/Azure/azure-storage-fuse/pull/2522))
 
 **Other Changes**
+- Rename the files of a directory on a flat namespace account in parallel, up to `max-concurrency` at a time. ([PR #2522](https://github.com/Azure/azure-storage-fuse/pull/2522))
 
 ## 2.5.7-preview.1 (2026-12-01)
 **Breaking Changes**
