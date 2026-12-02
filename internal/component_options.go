@@ -92,10 +92,6 @@ type WriteFileOptions struct {
 	Metadata map[string]*string
 }
 
-type GetFileBlockOffsetsOptions struct {
-	Name string
-}
-
 type TruncateFileOptions struct {
 	Handle  *handlemap.Handle
 	Name    string

@@ -122,13 +122,8 @@ func (suite *HandleMapSuite) TestHandleMap() {
 	suite.assert.False(found)
 	suite.assert.Nil(nh)
 
-	suite.assert.Nil(h.CacheObj)
-	CreateCacheObject(1, h)
-	suite.assert.NotNil(h.CacheObj)
-
 	nh = Store(123, "abc", 0)
 	suite.assert.NotNil(nh)
-	suite.assert.Nil(nh.CacheObj)
 }
 func TestUnMountCommand(t *testing.T) {
 	suite.Run(t, new(HandleMapSuite))

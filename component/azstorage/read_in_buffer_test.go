@@ -458,24 +458,14 @@ func TestReadInBufferZeroLengthRequestsBufferSize(t *testing.T) {
 	assert.Equal(t, []string{"bytes=100-399"}, ranges)
 }
 
-func TestWriteBlobShorterThanBlockList(t *testing.T) {
-	content := []byte("0123456789abcdef")
-	_, bb, blob := newFakeBlobStorage(t, content)
-	blob.setBlocks(8, 8)
-	options := &internal.WriteFileOptions{Handle: handlemap.NewHandle("f"), Offset: 12, Data: []byte("XY")}
+// Files are written through a data cache, which mounts require, and never in place through azstorage
+func TestWriteFileIsNotSupported(t *testing.T) {
+	az, _, blob := newFakeBlobStorage(t, []byte("0123456789"))
 
-	// Overwriting the middle of the second block uploads it with the rest of its existing data
-	require.NoError(t, bb.Write(options))
-	uploads := blob.takeUploads()
-	require.Len(t, uploads, 2)
-	assert.Equal(t, fakeUpload{comp: "block", body: []byte("89abXYef")}, uploads[0])
-	assert.Equal(t, "blocklist", uploads[1].comp)
+	n, err := az.WriteFile(&internal.WriteFileOptions{Handle: handlemap.NewHandle("f"), Offset: 2, Data: []byte("XY")})
 
-	// The blob lost its last 6 bytes after its block list was fetched, so the second block can not be read in full
-	blob.set(content[:10])
-	err := bb.Write(options)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "short read")
+	require.ErrorIs(t, err, syscall.ENOTSUP)
+	assert.Zero(t, n)
 	assert.Empty(t, blob.takeUploads())
 }
 

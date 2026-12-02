@@ -43,31 +43,6 @@ func (suite *typesTestSuite) TestBinarySearch() {
 	suite.assert.Equal(3, startingIndex)
 }
 
-func (suite *typesTestSuite) TestFindBlocksToModify() {
-	blocksList := []*Block{
-		{StartIndex: 0, EndIndex: 4},
-		{StartIndex: 4, EndIndex: 7},
-		{StartIndex: 7, EndIndex: 12},
-	}
-	bol := BlockOffsetList{
-		BlockList: blocksList,
-	}
-	index, size, largerThanFile, _ := bol.FindBlocksToModify(3, 7)
-	suite.assert.Equal(0, index)
-	suite.assert.Equal(int64(12), size)
-	suite.assert.False(largerThanFile)
-
-	index, size, largerThanFile, _ = bol.FindBlocksToModify(8, 10)
-	suite.assert.Equal(2, index)
-	suite.assert.Equal(int64(5), size)
-	suite.assert.True(largerThanFile)
-
-	_, size, largerThanFile, appendOnly := bol.FindBlocksToModify(20, 20)
-	suite.assert.Equal(int64(0), size)
-	suite.assert.True(largerThanFile)
-	suite.assert.True(appendOnly)
-}
-
 func (suite *typesTestSuite) TestDefaultWorkDir() {
 	val, err := os.UserHomeDir()
 	suite.assert.NoError(err)

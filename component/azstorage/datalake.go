@@ -13,7 +13,6 @@ import (
 	"sync"
 	"syscall"
 
-	"github.com/Azure/azure-storage-fuse/v2/common"
 	"github.com/Azure/azure-storage-fuse/v2/common/log"
 	"github.com/Azure/azure-storage-fuse/v2/internal"
 	"github.com/vibhansa-msft/blobfilter"
@@ -547,19 +546,6 @@ func (dl *Datalake) WriteFromFile(name string, metadata map[string]*string, fi *
 // WriteFromBuffer : Upload from a buffer to a file
 func (dl *Datalake) WriteFromBuffer(name string, metadata map[string]*string, data []byte) error {
 	return dl.BlockBlob.WriteFromBuffer(name, metadata, data)
-}
-
-// Write : Write to a file at given offset
-func (dl *Datalake) Write(options *internal.WriteFileOptions) error {
-	return dl.BlockBlob.Write(options)
-}
-
-func (dl *Datalake) StageAndCommit(name string, bol *common.BlockOffsetList) error {
-	return dl.BlockBlob.StageAndCommit(name, bol)
-}
-
-func (dl *Datalake) GetFileBlockOffsets(name string) (*common.BlockOffsetList, error) {
-	return dl.BlockBlob.GetFileBlockOffsets(name)
 }
 
 func (dl *Datalake) TruncateFile(options internal.TruncateFileOptions) error {

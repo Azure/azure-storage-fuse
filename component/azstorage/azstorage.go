@@ -470,14 +470,11 @@ func (az *AzStorage) ReadInBuffer(options *internal.ReadInBufferOptions) (length
 	return
 }
 
+// WriteFile : Writes at an offset are not supported. A data cache above azstorage, which ValidatePipeline requires,
+// uploads whole files or blocks instead.
 func (az *AzStorage) WriteFile(options *internal.WriteFileOptions) (int, error) {
-	err := az.storage.Write(options)
-	return len(options.Data), err
-}
-
-func (az *AzStorage) GetFileBlockOffsets(options internal.GetFileBlockOffsetsOptions) (*common.BlockOffsetList, error) {
-	return az.storage.GetFileBlockOffsets(options.Name)
-
+	log.Err("AzStorage::WriteFile : Writing %s without a data cache is not supported", options.Handle.Path)
+	return 0, syscall.ENOTSUP
 }
 
 func (az *AzStorage) TruncateFile(options internal.TruncateFileOptions) error {
@@ -559,11 +556,6 @@ func (az *AzStorage) Chmod(options internal.ChmodOptions) error {
 func (az *AzStorage) Chown(options internal.ChownOptions) error {
 	log.Trace("AzStorage::Chown : Change ownership of file %s to %d-%d", options.Name, options.Owner, options.Group)
 	return az.storage.ChangeOwner(options.Name, options.Owner, options.Group)
-}
-
-func (az *AzStorage) FlushFile(options internal.FlushFileOptions) error {
-	log.Trace("AzStorage::FlushFile : Flush file %s", options.Handle.Path)
-	return az.storage.StageAndCommit(options.Handle.Path, options.Handle.CacheObj.BlockOffsetList)
 }
 
 func (az *AzStorage) GetCommittedBlockList(name string) (*internal.CommittedBlockList, error) {
