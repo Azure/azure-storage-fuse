@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/Azure/azure-storage-fuse/v2/common"
-	"github.com/Azure/azure-storage-fuse/v2/common/cache_policy"
 
 	"go.uber.org/atomic"
 )
@@ -28,15 +27,6 @@ const (
 	HandleFlagFlushing        // A snapshot of the file is being uploaded to storage
 )
 
-// Structure to hold in memory cache for streaming layer
-type Cache struct {
-	sync.RWMutex
-	*cache_policy.LRUCache
-	*common.BlockOffsetList
-	StreamOnly  bool
-	HandleCount int64
-}
-
 type Buffers struct {
 	Cooked  *list.List
 	Cooking *list.List
@@ -44,30 +34,28 @@ type Buffers struct {
 
 type Handle struct {
 	sync.RWMutex
-	FObj     *os.File // File object being represented by this handle
-	CacheObj *Cache   // Streaming layer cache for this handle
-	Buffers  *Buffers
-	ID       HandleID // Blobfuse assigned unique ID to this handle
-	Size     int64    // Size of the file being handled here
-	Mtime    time.Time
-	UnixFD   uint64          // Unix FD created by create/open syscall
-	OptCnt   uint64          // Number of operations done on this file
-	Flags    common.BitMap64 // Various states of the file
-	Path     string          // Always holds path relative to mount dir
-	values   map[string]any  // Map to hold other info if application wants to store
+	FObj    *os.File // File object being represented by this handle
+	Buffers *Buffers
+	ID      HandleID // Blobfuse assigned unique ID to this handle
+	Size    int64    // Size of the file being handled here
+	Mtime   time.Time
+	UnixFD  uint64          // Unix FD created by create/open syscall
+	OptCnt  uint64          // Number of operations done on this file
+	Flags   common.BitMap64 // Various states of the file
+	Path    string          // Always holds path relative to mount dir
+	values  map[string]any  // Map to hold other info if application wants to store
 }
 
 func NewHandle(path string) *Handle {
 	return &Handle{
-		ID:       InvalidHandleID,
-		Path:     path,
-		Size:     0,
-		Flags:    0,
-		OptCnt:   0,
-		values:   make(map[string]any),
-		CacheObj: nil,
-		FObj:     nil,
-		Buffers:  nil,
+		ID:      InvalidHandleID,
+		Path:    path,
+		Size:    0,
+		Flags:   0,
+		OptCnt:  0,
+		values:  make(map[string]any),
+		FObj:    nil,
+		Buffers: nil,
 	}
 }
 
@@ -146,16 +134,6 @@ func Add(handle *Handle) HandleID {
 // Delete : Remove handle object from map
 func Delete(key HandleID) {
 	defaultHandleMap.Delete(key)
-}
-
-func CreateCacheObject(capacity int64, handle *Handle) {
-	handle.CacheObj = &Cache{
-		sync.RWMutex{},
-		cache_policy.NewLRUCache(capacity),
-		&common.BlockOffsetList{},
-		false,
-		0,
-	}
 }
 
 // GetHandles : Get map of handles stored

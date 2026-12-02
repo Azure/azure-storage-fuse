@@ -10,7 +10,6 @@ import (
 	"bytes"
 	"container/list"
 	"context"
-	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -902,349 +901,6 @@ func (s *datalakeTestSuite) TestCreateFile() {
 	s.assert.Empty(props.Metadata)
 }
 
-func (s *datalakeTestSuite) TestWriteSmallFile() {
-	defer s.cleanupTest()
-	// Setup
-	name := generateFileName()
-	h, _ := s.az.CreateFile(internal.CreateFileOptions{Name: name})
-	testData := "test data"
-	data := []byte(testData)
-	dataLen := len(data)
-	_, err := s.az.WriteFile(&internal.WriteFileOptions{Handle: h, Offset: 0, Data: data})
-	s.assert.NoError(err)
-	f, _ := os.CreateTemp("", name+".tmp")
-	defer os.Remove(f.Name())
-
-	err = s.az.CopyToFile(internal.CopyToFileOptions{Name: name, File: f})
-	s.assert.NoError(err)
-
-	output := make([]byte, len(data))
-	f, _ = os.Open(f.Name())
-	bytesRead, err := f.Read(output)
-	s.assert.NoError(err)
-	s.assert.Equal(dataLen, bytesRead)
-	s.assert.EqualValues(testData, output)
-	f.Close()
-}
-
-func (s *datalakeTestSuite) TestOverwriteSmallFile() {
-	defer s.cleanupTest()
-	// Setup
-	name := generateFileName()
-	h, _ := s.az.CreateFile(internal.CreateFileOptions{Name: name})
-	testData := "test-replace-data"
-	data := []byte(testData)
-	dataLen := len(data)
-	_, err := s.az.WriteFile(&internal.WriteFileOptions{Handle: h, Offset: 0, Data: data})
-	s.assert.NoError(err)
-	f, _ := os.CreateTemp("", name+".tmp")
-	defer os.Remove(f.Name())
-	newTestData := []byte("newdata")
-	_, err = s.az.WriteFile(&internal.WriteFileOptions{Handle: h, Offset: 5, Data: newTestData})
-	s.assert.NoError(err)
-
-	currentData := []byte("test-newdata-data")
-	output := make([]byte, len(currentData))
-
-	err = s.az.CopyToFile(internal.CopyToFileOptions{Name: name, File: f})
-	s.assert.NoError(err)
-
-	f, _ = os.Open(f.Name())
-	bytesRead, err := f.Read(output)
-	s.assert.NoError(err)
-	s.assert.Equal(dataLen, bytesRead)
-	s.assert.Equal(currentData, output)
-	f.Close()
-}
-
-func (s *datalakeTestSuite) TestOverwriteAndAppendToSmallFile() {
-	defer s.cleanupTest()
-	// Setup
-	name := generateFileName()
-	h, _ := s.az.CreateFile(internal.CreateFileOptions{Name: name})
-	testData := "test-data"
-	data := []byte(testData)
-
-	_, err := s.az.WriteFile(&internal.WriteFileOptions{Handle: h, Offset: 0, Data: data})
-	s.assert.NoError(err)
-	f, _ := os.CreateTemp("", name+".tmp")
-	defer os.Remove(f.Name())
-	newTestData := []byte("newdata")
-	_, err = s.az.WriteFile(&internal.WriteFileOptions{Handle: h, Offset: 5, Data: newTestData})
-	s.assert.NoError(err)
-
-	currentData := []byte("test-newdata")
-	dataLen := len(currentData)
-	output := make([]byte, dataLen)
-
-	err = s.az.CopyToFile(internal.CopyToFileOptions{Name: name, File: f})
-	s.assert.NoError(err)
-
-	f, _ = os.Open(f.Name())
-	bytesRead, err := f.Read(output)
-	s.assert.NoError(err)
-	s.assert.Equal(dataLen, bytesRead)
-	s.assert.Equal(currentData, output)
-	f.Close()
-}
-
-func (s *datalakeTestSuite) TestAppendOffsetLargerThanSmallFile() {
-	defer s.cleanupTest()
-	// Setup
-	name := generateFileName()
-	h, _ := s.az.CreateFile(internal.CreateFileOptions{Name: name})
-	testData := "test-data"
-	data := []byte(testData)
-
-	_, err := s.az.WriteFile(&internal.WriteFileOptions{Handle: h, Offset: 0, Data: data})
-	s.assert.NoError(err)
-	f, _ := os.CreateTemp("", name+".tmp")
-	defer os.Remove(f.Name())
-	newTestData := []byte("newdata")
-	_, err = s.az.WriteFile(&internal.WriteFileOptions{Handle: h, Offset: 12, Data: newTestData})
-	s.assert.NoError(err)
-
-	currentData := []byte("test-data\x00\x00\x00newdata")
-	dataLen := len(currentData)
-	output := make([]byte, dataLen)
-
-	err = s.az.CopyToFile(internal.CopyToFileOptions{Name: name, File: f})
-	s.assert.NoError(err)
-
-	f, _ = os.Open(f.Name())
-	bytesRead, err := f.Read(output)
-	s.assert.NoError(err)
-	s.assert.Equal(dataLen, bytesRead)
-	s.assert.Equal(currentData, output)
-	f.Close()
-}
-
-func (s *datalakeTestSuite) TestAppendToSmallFile() {
-	defer s.cleanupTest()
-	// Setup
-	name := generateFileName()
-	h, _ := s.az.CreateFile(internal.CreateFileOptions{Name: name})
-	testData := "test-data"
-	data := []byte(testData)
-
-	_, err := s.az.WriteFile(&internal.WriteFileOptions{Handle: h, Offset: 0, Data: data})
-	s.assert.NoError(err)
-	f, _ := os.CreateTemp("", name+".tmp")
-	defer os.Remove(f.Name())
-	newTestData := []byte("-newdata")
-	_, err = s.az.WriteFile(&internal.WriteFileOptions{Handle: h, Offset: 9, Data: newTestData})
-	s.assert.NoError(err)
-
-	currentData := []byte("test-data-newdata")
-	dataLen := len(currentData)
-	output := make([]byte, dataLen)
-
-	err = s.az.CopyToFile(internal.CopyToFileOptions{Name: name, File: f})
-	s.assert.NoError(err)
-
-	f, _ = os.Open(f.Name())
-	bytesRead, err := f.Read(output)
-	s.assert.NoError(err)
-	s.assert.Equal(dataLen, bytesRead)
-	s.assert.Equal(currentData, output)
-	f.Close()
-}
-
-// This test is a regular blob (without blocks) and we're adding data that will cause it to create blocks
-func (s *datalakeTestSuite) TestAppendBlocksToSmallFile() {
-	defer s.cleanupTest()
-	// Setup
-	name := generateFileName()
-	h, _ := s.az.CreateFile(internal.CreateFileOptions{Name: name})
-	testData := "test-data"
-	data := []byte(testData)
-
-	// use our method to make the max upload size (size before a blob is broken down to blocks) to 9 Bytes
-	err := uploadReaderAtToBlockBlob(
-		ctx, bytes.NewReader(data),
-		int64(len(data)),
-		9,
-		s.az.storage.(*Datalake).BlockBlob.Container.NewBlockBlobClient(name),
-		&blockblob.UploadBufferOptions{
-			BlockSize: 8,
-		})
-	s.assert.NoError(err)
-	f, _ := os.CreateTemp("", name+".tmp")
-	defer os.Remove(f.Name())
-	newTestData := []byte("-newdata-newdata-newdata")
-	_, err = s.az.WriteFile(&internal.WriteFileOptions{Handle: h, Offset: 9, Data: newTestData})
-	s.assert.NoError(err)
-
-	currentData := []byte("test-data-newdata-newdata-newdata")
-	dataLen := len(currentData)
-	output := make([]byte, dataLen)
-
-	err = s.az.CopyToFile(internal.CopyToFileOptions{Name: name, File: f})
-	s.assert.NoError(err)
-
-	f, _ = os.Open(f.Name())
-	bytesRead, err := f.Read(output)
-	s.assert.NoError(err)
-	s.assert.Equal(dataLen, bytesRead)
-	s.assert.Equal(currentData, output)
-	f.Close()
-}
-
-func (s *datalakeTestSuite) TestOverwriteBlocks() {
-	defer s.cleanupTest()
-	// Setup
-	name := generateFileName()
-	h, _ := s.az.CreateFile(internal.CreateFileOptions{Name: name})
-	testData := "testdatates1dat1tes2dat2tes3dat3tes4dat4"
-	data := []byte(testData)
-
-	// use our method to make the max upload size (size before a blob is broken down to blocks) to 4 Bytes
-	err := uploadReaderAtToBlockBlob(
-		ctx,
-		bytes.NewReader(data),
-		int64(len(data)),
-		4,
-		s.az.storage.(*Datalake).BlockBlob.Container.NewBlockBlobClient(name),
-		&blockblob.UploadBufferOptions{
-			BlockSize: 4,
-		})
-	s.assert.NoError(err)
-	f, _ := os.CreateTemp("", name+".tmp")
-	defer os.Remove(f.Name())
-	newTestData := []byte("cake")
-	_, err = s.az.WriteFile(&internal.WriteFileOptions{Handle: h, Offset: 16, Data: newTestData})
-	s.assert.NoError(err)
-
-	currentData := []byte("testdatates1dat1cakedat2tes3dat3tes4dat4")
-	dataLen := len(currentData)
-	output := make([]byte, dataLen)
-
-	err = s.az.CopyToFile(internal.CopyToFileOptions{Name: name, File: f})
-	s.assert.NoError(err)
-
-	f, _ = os.Open(f.Name())
-	bytesRead, err := f.Read(output)
-	s.assert.NoError(err)
-	s.assert.Equal(dataLen, bytesRead)
-	s.assert.Equal(currentData, output)
-	f.Close()
-}
-
-func (s *datalakeTestSuite) TestOverwriteAndAppendBlocks() {
-	defer s.cleanupTest()
-	// Setup
-	name := generateFileName()
-	h, _ := s.az.CreateFile(internal.CreateFileOptions{Name: name})
-	testData := "testdatates1dat1tes2dat2tes3dat3tes4dat4"
-	data := []byte(testData)
-
-	// use our method to make the max upload size (size before a blob is broken down to blocks) to 4 Bytes
-	err := uploadReaderAtToBlockBlob(
-		ctx,
-		bytes.NewReader(data),
-		int64(len(data)),
-		4,
-		s.az.storage.(*Datalake).BlockBlob.Container.NewBlockBlobClient(name),
-		&blockblob.UploadBufferOptions{
-			BlockSize: 4,
-		})
-	s.assert.NoError(err)
-	f, _ := os.CreateTemp("", name+".tmp")
-	defer os.Remove(f.Name())
-	newTestData := []byte("43211234cake")
-	_, err = s.az.WriteFile(&internal.WriteFileOptions{Handle: h, Offset: 32, Data: newTestData})
-	s.assert.NoError(err)
-
-	currentData := []byte("testdatates1dat1tes2dat2tes3dat343211234cake")
-	dataLen := len(currentData)
-	output := make([]byte, dataLen)
-
-	err = s.az.CopyToFile(internal.CopyToFileOptions{Name: name, File: f})
-	s.assert.NoError(err)
-
-	f, _ = os.Open(f.Name())
-	bytesRead, _ := f.Read(output)
-	s.assert.Equal(dataLen, bytesRead)
-	s.assert.Equal(currentData, output)
-	f.Close()
-}
-
-func (s *datalakeTestSuite) TestAppendBlocks() {
-	defer s.cleanupTest()
-	// Setup
-	name := generateFileName()
-	h, _ := s.az.CreateFile(internal.CreateFileOptions{Name: name})
-	testData := "testdatates1dat1tes2dat2tes3dat3tes4dat4"
-	data := []byte(testData)
-
-	// use our method to make the max upload size (size before a blob is broken down to blocks) to 4 Bytes
-	err := uploadReaderAtToBlockBlob(ctx,
-		bytes.NewReader(data),
-		int64(len(data)),
-		4,
-		s.az.storage.(*Datalake).BlockBlob.Container.NewBlockBlobClient(name),
-		&blockblob.UploadBufferOptions{
-			BlockSize: 4,
-		})
-	s.assert.NoError(err)
-	f, _ := os.CreateTemp("", name+".tmp")
-	defer os.Remove(f.Name())
-	newTestData := []byte("43211234cake")
-	_, err = s.az.WriteFile(&internal.WriteFileOptions{Handle: h, Offset: 0, Data: newTestData})
-	s.assert.NoError(err)
-
-	currentData := []byte("43211234cakedat1tes2dat2tes3dat3tes4dat4")
-	dataLen := len(currentData)
-	output := make([]byte, dataLen)
-
-	err = s.az.CopyToFile(internal.CopyToFileOptions{Name: name, File: f})
-	s.assert.NoError(err)
-
-	f, _ = os.Open(f.Name())
-	bytesRead, _ := f.Read(output)
-	s.assert.Equal(dataLen, bytesRead)
-	s.assert.Equal(currentData, output)
-	f.Close()
-}
-
-func (s *datalakeTestSuite) TestAppendOffsetLargerThanSize() {
-	defer s.cleanupTest()
-	// Setup
-	name := generateFileName()
-	h, _ := s.az.CreateFile(internal.CreateFileOptions{Name: name})
-	testData := "testdatates1dat1tes2dat2tes3dat3tes4dat4"
-	data := []byte(testData)
-
-	// use our method to make the max upload size (size before a blob is broken down to blocks) to 4 Bytes
-	err := uploadReaderAtToBlockBlob(ctx,
-		bytes.NewReader(data),
-		int64(len(data)),
-		4,
-		s.az.storage.(*Datalake).BlockBlob.Container.NewBlockBlobClient(name),
-		&blockblob.UploadBufferOptions{
-			BlockSize: 4,
-		})
-	s.assert.NoError(err)
-	f, _ := os.CreateTemp("", name+".tmp")
-	defer os.Remove(f.Name())
-	newTestData := []byte("43211234cake")
-	_, err = s.az.WriteFile(&internal.WriteFileOptions{Handle: h, Offset: 45, Data: newTestData})
-	s.assert.NoError(err)
-
-	currentData := []byte("testdatates1dat1tes2dat2tes3dat3tes4dat4\x00\x00\x00\x00\x0043211234cake")
-	dataLen := len(currentData)
-	output := make([]byte, dataLen)
-
-	err = s.az.CopyToFile(internal.CopyToFileOptions{Name: name, File: f})
-	s.assert.NoError(err)
-
-	f, _ = os.Open(f.Name())
-	bytesRead, _ := f.Read(output)
-	s.assert.Equal(dataLen, bytesRead)
-	s.assert.Equal(currentData, output)
-	f.Close()
-}
-
 func (s *datalakeTestSuite) TestOpenFile() {
 	defer s.cleanupTest()
 	// Setup
@@ -1468,7 +1124,7 @@ func (s *datalakeTestSuite) TestReadFile() {
 	h, _ := s.az.CreateFile(internal.CreateFileOptions{Name: name})
 	testData := "test data"
 	data := []byte(testData)
-	_, err := s.az.WriteFile(&internal.WriteFileOptions{Handle: h, Offset: 0, Data: data})
+	err := s.az.storage.WriteFromBuffer(h.Path, nil, data)
 	s.assert.NoError(err)
 	h, _ = s.az.OpenFile(internal.OpenFileOptions{Name: name})
 
@@ -1495,7 +1151,7 @@ func (s *datalakeTestSuite) TestReadInBuffer() {
 	h, _ := s.az.CreateFile(internal.CreateFileOptions{Name: name})
 	testData := "test data"
 	data := []byte(testData)
-	_, err := s.az.WriteFile(&internal.WriteFileOptions{Handle: h, Offset: 0, Data: data})
+	err := s.az.storage.WriteFromBuffer(h.Path, nil, data)
 	s.assert.NoError(err)
 	h, _ = s.az.OpenFile(internal.OpenFileOptions{Name: name})
 
@@ -1516,9 +1172,8 @@ func (s *datalakeTestSuite) TestReadInBufferWithoutHandle() {
 
 	testData := "test data"
 	data := []byte(testData)
-	n, err := s.az.WriteFile(&internal.WriteFileOptions{Handle: h, Offset: 0, Data: data})
+	err = s.az.storage.WriteFromBuffer(h.Path, nil, data)
 	s.assert.NoError(err)
-	s.assert.Len(data, n)
 
 	output := make([]byte, 5)
 	bytesRead, err := s.az.ReadInBuffer(&internal.ReadInBufferOptions{Offset: 0, Data: output, Path: name, Size: (int64)(len(data))})
@@ -1544,7 +1199,7 @@ func (s *datalakeTestSuite) TestReadInBufferWithETAG() {
 	fileHandle, _ := s.az.CreateFile(internal.CreateFileOptions{Name: name})
 	testData := "test data"
 	data := []byte(testData)
-	_, err := s.az.WriteFile(&internal.WriteFileOptions{Handle: fileHandle, Offset: 0, Data: data})
+	err := s.az.storage.WriteFromBuffer(fileHandle.Path, nil, data)
 	s.assert.NoError(err)
 	fileHandle, _ = s.az.OpenFile(internal.OpenFileOptions{Name: name})
 
@@ -1565,7 +1220,7 @@ func (s *datalakeTestSuite) TestReadInBufferLargeBuffer() {
 	h, _ := s.az.CreateFile(internal.CreateFileOptions{Name: name})
 	testData := "test data"
 	data := []byte(testData)
-	_, err := s.az.WriteFile(&internal.WriteFileOptions{Handle: h, Offset: 0, Data: data})
+	err := s.az.storage.WriteFromBuffer(h.Path, nil, data)
 	s.assert.NoError(err)
 	h, _ = s.az.OpenFile(internal.OpenFileOptions{Name: name})
 
@@ -1612,28 +1267,6 @@ func (s *datalakeTestSuite) TestReadInBufferError() {
 	s.assert.EqualValues(syscall.ENOENT, err)
 }
 
-func (s *datalakeTestSuite) TestWriteFile() {
-	defer s.cleanupTest()
-	// Setup
-	name := generateFileName()
-	h, _ := s.az.CreateFile(internal.CreateFileOptions{Name: name})
-
-	testData := "test data"
-	data := []byte(testData)
-	count, err := s.az.WriteFile(&internal.WriteFileOptions{Handle: h, Offset: 0, Data: data})
-	s.assert.NoError(err)
-	s.assert.Equal(len(data), count)
-
-	// Blob should have updated data
-	fileClient := s.containerClient.NewFileClient(name)
-	resp, err := fileClient.DownloadStream(ctx, &file.DownloadStreamOptions{
-		Range: &file.HTTPRange{Offset: 0, Count: int64(len(data))},
-	})
-	s.assert.NoError(err)
-	output, _ := io.ReadAll(resp.Body)
-	s.assert.EqualValues(testData, output)
-}
-
 func (s *datalakeTestSuite) TestTruncateSmallFileSmaller() {
 	defer s.cleanupTest()
 	// Setup
@@ -1642,7 +1275,7 @@ func (s *datalakeTestSuite) TestTruncateSmallFileSmaller() {
 	testData := "test data"
 	data := []byte(testData)
 	truncatedLength := 5
-	_, err := s.az.WriteFile(&internal.WriteFileOptions{Handle: h, Offset: 0, Data: data})
+	err := s.az.storage.WriteFromBuffer(h.Path, nil, data)
 	s.assert.NoError(err)
 
 	err = s.az.TruncateFile(internal.TruncateFileOptions{Name: name, OldSize: -1, NewSize: int64(truncatedLength)})
@@ -1698,7 +1331,7 @@ func (s *datalakeTestSuite) TestTruncateSmallFileEqual() {
 	testData := "test data"
 	data := []byte(testData)
 	truncatedLength := 9
-	_, err := s.az.WriteFile(&internal.WriteFileOptions{Handle: h, Offset: 0, Data: data})
+	err := s.az.storage.WriteFromBuffer(h.Path, nil, data)
 	s.assert.NoError(err)
 
 	err = s.az.TruncateFile(internal.TruncateFileOptions{Name: name, OldSize: -1, NewSize: int64(truncatedLength)})
@@ -1753,7 +1386,7 @@ func (s *datalakeTestSuite) TestTruncateSmallFileBigger() {
 	testData := "test data"
 	data := []byte(testData)
 	truncatedLength := 15
-	_, err := s.az.WriteFile(&internal.WriteFileOptions{Handle: h, Offset: 0, Data: data})
+	err := s.az.storage.WriteFromBuffer(h.Path, nil, data)
 	s.assert.NoError(err)
 
 	err = s.az.TruncateFile(internal.TruncateFileOptions{Name: name, OldSize: -1, NewSize: int64(truncatedLength)})
@@ -1819,7 +1452,7 @@ func (s *datalakeTestSuite) TestCopyToFile() {
 	testData := "test data"
 	data := []byte(testData)
 	dataLen := len(data)
-	_, err := s.az.WriteFile(&internal.WriteFileOptions{Handle: h, Offset: 0, Data: data})
+	err := s.az.storage.WriteFromBuffer(h.Path, nil, data)
 	s.assert.NoError(err)
 	f, _ := os.CreateTemp("", name+".tmp")
 	defer os.Remove(f.Name())
@@ -1978,7 +1611,7 @@ func (s *datalakeTestSuite) TestGetAttrFileSize() {
 	h, _ := s.az.CreateFile(internal.CreateFileOptions{Name: name})
 	testData := "test data"
 	data := []byte(testData)
-	_, err := s.az.WriteFile(&internal.WriteFileOptions{Handle: h, Offset: 0, Data: data})
+	err := s.az.storage.WriteFromBuffer(h.Path, nil, data)
 	s.assert.NoError(err)
 
 	props, err := s.az.GetAttr(internal.GetAttrOptions{Name: name})
@@ -1996,7 +1629,7 @@ func (s *datalakeTestSuite) TestGetAttrFileTime() {
 	h, _ := s.az.CreateFile(internal.CreateFileOptions{Name: name})
 	testData := "test data"
 	data := []byte(testData)
-	_, err := s.az.WriteFile(&internal.WriteFileOptions{Handle: h, Offset: 0, Data: data})
+	err := s.az.storage.WriteFromBuffer(h.Path, nil, data)
 	s.assert.NoError(err)
 
 	before, err := s.az.GetAttr(internal.GetAttrOptions{Name: name})
@@ -2005,7 +1638,7 @@ func (s *datalakeTestSuite) TestGetAttrFileTime() {
 
 	time.Sleep(time.Second * 3) // Wait 3 seconds and then modify the file again
 
-	_, err = s.az.WriteFile(&internal.WriteFileOptions{Handle: h, Offset: 0, Data: data})
+	err = s.az.storage.WriteFromBuffer(h.Path, nil, data)
 	s.assert.NoError(err)
 	time.Sleep(time.Second * 1)
 
@@ -2099,11 +1732,11 @@ func (s *datalakeTestSuite) TestGetFileBlockOffsetsSmallFile() {
 	testData := "testdatates1dat1tes2dat2tes3dat3tes4dat4"
 	data := []byte(testData)
 
-	_, err := s.az.WriteFile(&internal.WriteFileOptions{Handle: h, Offset: 0, Data: data})
+	err := s.az.storage.WriteFromBuffer(h.Path, nil, data)
 	s.assert.NoError(err)
 
 	// GetFileBlockOffsets
-	offsetList, err := s.az.GetFileBlockOffsets(internal.GetFileBlockOffsetsOptions{Name: name})
+	offsetList, err := s.az.storage.(*Datalake).BlockBlob.GetFileBlockOffsets(name)
 	s.assert.NoError(err)
 	s.assert.Empty(offsetList.BlockList)
 	s.assert.True(offsetList.HasNoBlocks())
@@ -2130,7 +1763,7 @@ func (s *datalakeTestSuite) TestGetFileBlockOffsetsChunkedFile() {
 	s.assert.NoError(err)
 
 	// GetFileBlockOffsets
-	offsetList, err := s.az.GetFileBlockOffsets(internal.GetFileBlockOffsetsOptions{Name: name})
+	offsetList, err := s.az.storage.(*Datalake).BlockBlob.GetFileBlockOffsets(name)
 	s.assert.NoError(err)
 	s.assert.Len(offsetList.BlockList, 10)
 	s.assert.Zero(offsetList.Flags)
@@ -2143,7 +1776,7 @@ func (s *datalakeTestSuite) TestGetFileBlockOffsetsError() {
 	name := generateFileName()
 
 	// GetFileBlockOffsets
-	_, err := s.az.GetFileBlockOffsets(internal.GetFileBlockOffsetsOptions{Name: name})
+	_, err := s.az.storage.(*Datalake).BlockBlob.GetFileBlockOffsets(name)
 	s.assert.Error(err)
 }
 
@@ -2153,488 +1786,6 @@ func (s *datalakeTestSuite) TestCustomEndpoint() {
 
 	blobEndpoint := transformAccountEndpoint(dfsEndpoint)
 	s.assert.Equal(dfsEndpoint, blobEndpoint)
-}
-
-func (s *datalakeTestSuite) TestFlushFileEmptyFile() {
-	defer s.cleanupTest()
-
-	// Setup
-	name := generateFileName()
-	h, _ := s.az.CreateFile(internal.CreateFileOptions{Name: name})
-
-	bol, _ := s.az.GetFileBlockOffsets(internal.GetFileBlockOffsetsOptions{Name: name})
-	handlemap.CreateCacheObject(int64(16*MB), h)
-	h.CacheObj.BlockOffsetList = bol
-
-	err := s.az.FlushFile(internal.FlushFileOptions{Handle: h})
-	s.assert.NoError(err)
-
-	output, err := s.az.ReadFile(internal.ReadFileOptions{Handle: h})
-	s.assert.NoError(err)
-	s.assert.Empty(output)
-}
-
-func (s *datalakeTestSuite) TestFlushFileChunkedFile() {
-	defer s.cleanupTest()
-
-	// Setup
-	name := generateFileName()
-	h, _ := s.az.CreateFile(internal.CreateFileOptions{Name: name})
-	data := make([]byte, 16*MB)
-	_, err := rand.Read(data)
-	s.assert.NoError(err)
-
-	// use our method to make the max upload size (size before a blob is broken down to blocks) to 4 Bytes
-	err = uploadReaderAtToBlockBlob(ctx, bytes.NewReader(data), int64(len(data)), 4,
-		s.az.storage.(*Datalake).BlockBlob.Container.NewBlockBlobClient(name), &blockblob.UploadBufferOptions{
-			BlockSize: 4 * MB,
-		})
-	s.assert.NoError(err)
-	bol, _ := s.az.GetFileBlockOffsets(internal.GetFileBlockOffsetsOptions{Name: name})
-	handlemap.CreateCacheObject(int64(16*MB), h)
-	h.CacheObj.BlockOffsetList = bol
-
-	err = s.az.FlushFile(internal.FlushFileOptions{Handle: h})
-	s.assert.NoError(err)
-
-	output, err := s.az.ReadFile(internal.ReadFileOptions{Handle: h})
-	s.assert.NoError(err)
-	s.assert.Equal(data, output)
-}
-
-func (s *datalakeTestSuite) TestFlushFileUpdateChunkedFile() {
-	defer s.cleanupTest()
-
-	// Setup
-	name := generateFileName()
-	blockSize := 4 * MB
-	h, _ := s.az.CreateFile(internal.CreateFileOptions{Name: name})
-	data := make([]byte, 16*MB)
-	_, err := rand.Read(data)
-	s.assert.NoError(err)
-
-	// use our method to make the max upload size (size before a blob is broken down to blocks) to 4 Bytes
-	err = uploadReaderAtToBlockBlob(ctx, bytes.NewReader(data), int64(len(data)), 4,
-		s.az.storage.(*Datalake).BlockBlob.Container.NewBlockBlobClient(name), &blockblob.UploadBufferOptions{
-			BlockSize: int64(blockSize),
-		})
-	s.assert.NoError(err)
-	bol, _ := s.az.GetFileBlockOffsets(internal.GetFileBlockOffsetsOptions{Name: name})
-	handlemap.CreateCacheObject(int64(16*MB), h)
-	h.CacheObj.BlockOffsetList = bol
-
-	updatedBlock := make([]byte, 2*MB)
-	_, err = rand.Read(updatedBlock)
-	s.assert.NoError(err)
-	h.CacheObj.BlockOffsetList.BlockList[1].Data = make([]byte, blockSize)
-	n, err := s.az.storage.ReadInBuffer(name, int64(blockSize), int64(blockSize), h.CacheObj.BlockOffsetList.BlockList[1].Data, nil)
-	s.assert.NoError(err)
-	s.assert.Equal(blockSize, n)
-	copy(h.CacheObj.BlockOffsetList.BlockList[1].Data[MB:2*MB+MB], updatedBlock)
-	h.CacheObj.BlockList[1].Flags.Set(common.DirtyBlock)
-
-	err = s.az.FlushFile(internal.FlushFileOptions{Handle: h})
-	s.assert.NoError(err)
-
-	output, err := s.az.ReadFile(internal.ReadFileOptions{Handle: h})
-	s.assert.NoError(err)
-	s.assert.NotEqual(data, output)
-	s.assert.Equal(data[:5*MB], output[:5*MB])
-	s.assert.Equal(updatedBlock, output[5*MB:5*MB+2*MB])
-	s.assert.Equal(data[7*MB:], output[7*MB:])
-}
-
-func (s *datalakeTestSuite) TestFlushFileTruncateUpdateChunkedFile() {
-	defer s.cleanupTest()
-
-	// Setup
-	name := generateFileName()
-	blockSize := 4 * MB
-	h, _ := s.az.CreateFile(internal.CreateFileOptions{Name: name})
-	data := make([]byte, 16*MB)
-	_, err := rand.Read(data)
-	s.assert.NoError(err)
-
-	// use our method to make the max upload size (size before a blob is broken down to blocks) to 4 Bytes
-	err = uploadReaderAtToBlockBlob(ctx, bytes.NewReader(data), int64(len(data)), 4,
-		s.az.storage.(*Datalake).BlockBlob.Container.NewBlockBlobClient(name), &blockblob.UploadBufferOptions{
-			BlockSize: int64(blockSize),
-		})
-	s.assert.NoError(err)
-	bol, _ := s.az.GetFileBlockOffsets(internal.GetFileBlockOffsetsOptions{Name: name})
-	handlemap.CreateCacheObject(int64(16*MB), h)
-	h.CacheObj.BlockOffsetList = bol
-
-	// truncate block
-	h.CacheObj.BlockOffsetList.BlockList[1].Data = make([]byte, blockSize/2)
-	h.CacheObj.BlockOffsetList.BlockList[1].EndIndex = int64(blockSize + blockSize/2)
-	n, err := s.az.storage.ReadInBuffer(name, int64(blockSize), int64(blockSize)/2, h.CacheObj.BlockOffsetList.BlockList[1].Data, nil)
-	s.assert.NoError(err)
-	s.assert.Equal(blockSize/2, n)
-	h.CacheObj.BlockList[1].Flags.Set(common.DirtyBlock)
-
-	// remove 2 blocks
-	h.CacheObj.BlockList = h.CacheObj.BlockList[:2]
-
-	err = s.az.FlushFile(internal.FlushFileOptions{Handle: h})
-	s.assert.NoError(err)
-
-	output, err := s.az.ReadFile(internal.ReadFileOptions{Handle: h})
-	s.assert.NoError(err)
-	s.assert.NotEqual(data, output)
-	s.assert.Equal(data[:6*MB], output[:6*MB])
-}
-
-func (s *datalakeTestSuite) TestFlushFileAppendBlocksEmptyFile() {
-	defer s.cleanupTest()
-
-	// Setup
-	name := generateFileName()
-	blockSize := 2 * MB
-	h, _ := s.az.CreateFile(internal.CreateFileOptions{Name: name})
-
-	bol, _ := s.az.GetFileBlockOffsets(internal.GetFileBlockOffsetsOptions{Name: name})
-	handlemap.CreateCacheObject(int64(12*MB), h)
-	h.CacheObj.BlockOffsetList = bol
-	h.CacheObj.BlockIdLength = 16
-
-	data1 := make([]byte, blockSize)
-	_, err := rand.Read(data1)
-	s.assert.NoError(err)
-	blk1 := &common.Block{
-		StartIndex: 0,
-		EndIndex:   int64(blockSize),
-		Id:         base64.StdEncoding.EncodeToString(common.NewUUIDWithLength(h.CacheObj.BlockIdLength)),
-		Data:       data1,
-	}
-	blk1.Flags.Set(common.DirtyBlock)
-
-	data2 := make([]byte, blockSize)
-	_, err = rand.Read(data2)
-	s.assert.NoError(err)
-	blk2 := &common.Block{
-		StartIndex: int64(blockSize),
-		EndIndex:   2 * int64(blockSize),
-		Id:         base64.StdEncoding.EncodeToString(common.NewUUIDWithLength(h.CacheObj.BlockIdLength)),
-		Data:       data2,
-	}
-	blk2.Flags.Set(common.DirtyBlock)
-
-	data3 := make([]byte, blockSize)
-	_, err = rand.Read(data3)
-	s.assert.NoError(err)
-	blk3 := &common.Block{
-		StartIndex: 2 * int64(blockSize),
-		EndIndex:   3 * int64(blockSize),
-		Id:         base64.StdEncoding.EncodeToString(common.NewUUIDWithLength(h.CacheObj.BlockIdLength)),
-		Data:       data3,
-	}
-	blk3.Flags.Set(common.DirtyBlock)
-	h.CacheObj.BlockList = append(h.CacheObj.BlockList, blk1, blk2, blk3)
-	bol.Flags.Clear(common.BlobFlagHasNoBlocks)
-
-	err = s.az.FlushFile(internal.FlushFileOptions{Handle: h})
-	s.assert.NoError(err)
-
-	output, err := s.az.ReadFile(internal.ReadFileOptions{Handle: h})
-	s.assert.NoError(err)
-	s.assert.Equal(blk1.Data, output[0:blockSize])
-	s.assert.Equal(blk2.Data, output[blockSize:2*blockSize])
-	s.assert.Equal(blk3.Data, output[2*blockSize:3*blockSize])
-}
-
-func (s *datalakeTestSuite) TestFlushFileAppendBlocksChunkedFile() {
-	defer s.cleanupTest()
-
-	// Setup
-	name := generateFileName()
-	blockSize := 2 * MB
-	fileSize := 16 * MB
-	h, _ := s.az.CreateFile(internal.CreateFileOptions{Name: name})
-	data := make([]byte, fileSize)
-	_, err := rand.Read(data)
-	s.assert.NoError(err)
-
-	// use our method to make the max upload size (size before a blob is broken down to blocks) to 4 Bytes
-	err = uploadReaderAtToBlockBlob(ctx, bytes.NewReader(data), int64(len(data)), 4,
-		s.az.storage.(*Datalake).BlockBlob.Container.NewBlockBlobClient(name), &blockblob.UploadBufferOptions{
-			BlockSize: int64(blockSize),
-		})
-	s.assert.NoError(err)
-	bol, _ := s.az.GetFileBlockOffsets(internal.GetFileBlockOffsetsOptions{Name: name})
-	handlemap.CreateCacheObject(int64(16*MB), h)
-	h.CacheObj.BlockOffsetList = bol
-	h.CacheObj.BlockIdLength = 16
-
-	data1 := make([]byte, blockSize)
-	_, err = rand.Read(data1)
-	s.assert.NoError(err)
-	blk1 := &common.Block{
-		StartIndex: int64(fileSize),
-		EndIndex:   int64(fileSize + blockSize),
-		Id:         base64.StdEncoding.EncodeToString(common.NewUUIDWithLength(h.CacheObj.BlockIdLength)),
-		Data:       data1,
-	}
-	blk1.Flags.Set(common.DirtyBlock)
-
-	data2 := make([]byte, blockSize)
-	_, err = rand.Read(data2)
-	s.assert.NoError(err)
-	blk2 := &common.Block{
-		StartIndex: int64(fileSize + blockSize),
-		EndIndex:   int64(fileSize + 2*blockSize),
-		Id:         base64.StdEncoding.EncodeToString(common.NewUUIDWithLength(h.CacheObj.BlockIdLength)),
-		Data:       data2,
-	}
-	blk2.Flags.Set(common.DirtyBlock)
-
-	data3 := make([]byte, blockSize)
-	_, err = rand.Read(data3)
-	s.assert.NoError(err)
-	blk3 := &common.Block{
-		StartIndex: int64(fileSize + 2*blockSize),
-		EndIndex:   int64(fileSize + 3*blockSize),
-		Id:         base64.StdEncoding.EncodeToString(common.NewUUIDWithLength(h.CacheObj.BlockIdLength)),
-		Data:       data3,
-	}
-	blk3.Flags.Set(common.DirtyBlock)
-	h.CacheObj.BlockList = append(h.CacheObj.BlockList, blk1, blk2, blk3)
-	bol.Flags.Clear(common.BlobFlagHasNoBlocks)
-
-	err = s.az.FlushFile(internal.FlushFileOptions{Handle: h})
-	s.assert.NoError(err)
-
-	output, err := s.az.ReadFile(internal.ReadFileOptions{Handle: h})
-	s.assert.NoError(err)
-	s.assert.Equal(data, output[0:fileSize])
-	s.assert.Equal(blk1.Data, output[fileSize:fileSize+blockSize])
-	s.assert.Equal(blk2.Data, output[fileSize+blockSize:fileSize+2*blockSize])
-	s.assert.Equal(blk3.Data, output[fileSize+2*blockSize:fileSize+3*blockSize])
-}
-
-func (s *datalakeTestSuite) TestFlushFileTruncateBlocksEmptyFile() {
-	defer s.cleanupTest()
-
-	// Setup
-	name := generateFileName()
-	blockSize := 4 * MB
-	h, _ := s.az.CreateFile(internal.CreateFileOptions{Name: name})
-
-	bol, _ := s.az.GetFileBlockOffsets(internal.GetFileBlockOffsetsOptions{Name: name})
-	handlemap.CreateCacheObject(int64(12*MB), h)
-	h.CacheObj.BlockOffsetList = bol
-	h.CacheObj.BlockIdLength = 16
-
-	blk1 := &common.Block{
-		StartIndex: 0,
-		EndIndex:   int64(blockSize),
-		Id:         base64.StdEncoding.EncodeToString(common.NewUUIDWithLength(h.CacheObj.BlockIdLength)),
-	}
-	blk1.Flags.Set(common.TruncatedBlock)
-	blk1.Flags.Set(common.DirtyBlock)
-
-	blk2 := &common.Block{
-		StartIndex: int64(blockSize),
-		EndIndex:   2 * int64(blockSize),
-		Id:         base64.StdEncoding.EncodeToString(common.NewUUIDWithLength(h.CacheObj.BlockIdLength)),
-	}
-	blk2.Flags.Set(common.TruncatedBlock)
-	blk2.Flags.Set(common.DirtyBlock)
-
-	blk3 := &common.Block{
-		StartIndex: 2 * int64(blockSize),
-		EndIndex:   3 * int64(blockSize),
-		Id:         base64.StdEncoding.EncodeToString(common.NewUUIDWithLength(h.CacheObj.BlockIdLength)),
-	}
-	blk3.Flags.Set(common.TruncatedBlock)
-	blk3.Flags.Set(common.DirtyBlock)
-	h.CacheObj.BlockList = append(h.CacheObj.BlockList, blk1, blk2, blk3)
-	bol.Flags.Clear(common.BlobFlagHasNoBlocks)
-
-	err := s.az.FlushFile(internal.FlushFileOptions{Handle: h})
-	s.assert.NoError(err)
-
-	output, err := s.az.ReadFile(internal.ReadFileOptions{Handle: h})
-	s.assert.NoError(err)
-	data := make([]byte, 3*blockSize)
-	s.assert.Equal(data, output)
-}
-
-func (s *datalakeTestSuite) TestFlushFileTruncateBlocksChunkedFile() {
-	defer s.cleanupTest()
-
-	// Setup
-	name := generateFileName()
-	blockSize := 4 * MB
-	fileSize := 16 * MB
-	h, _ := s.az.CreateFile(internal.CreateFileOptions{Name: name})
-	data := make([]byte, fileSize)
-	_, err := rand.Read(data)
-	s.assert.NoError(err)
-
-	// use our method to make the max upload size (size before a blob is broken down to blocks) to 4 Bytes
-	err = uploadReaderAtToBlockBlob(ctx, bytes.NewReader(data), int64(len(data)), 4,
-		s.az.storage.(*Datalake).BlockBlob.Container.NewBlockBlobClient(name), &blockblob.UploadBufferOptions{
-			BlockSize: int64(blockSize),
-		})
-	s.assert.NoError(err)
-	bol, _ := s.az.GetFileBlockOffsets(internal.GetFileBlockOffsetsOptions{Name: name})
-	handlemap.CreateCacheObject(int64(16*MB), h)
-	h.CacheObj.BlockOffsetList = bol
-	h.CacheObj.BlockIdLength = 16
-
-	blk1 := &common.Block{
-		StartIndex: int64(fileSize),
-		EndIndex:   int64(fileSize + blockSize),
-		Id:         base64.StdEncoding.EncodeToString(common.NewUUIDWithLength(h.CacheObj.BlockIdLength)),
-	}
-	blk1.Flags.Set(common.TruncatedBlock)
-	blk1.Flags.Set(common.DirtyBlock)
-
-	blk2 := &common.Block{
-		StartIndex: int64(fileSize + blockSize),
-		EndIndex:   int64(fileSize + 2*blockSize),
-		Id:         base64.StdEncoding.EncodeToString(common.NewUUIDWithLength(h.CacheObj.BlockIdLength)),
-	}
-	blk2.Flags.Set(common.TruncatedBlock)
-	blk2.Flags.Set(common.DirtyBlock)
-
-	blk3 := &common.Block{
-		StartIndex: int64(fileSize + 2*blockSize),
-		EndIndex:   int64(fileSize + 3*blockSize),
-		Id:         base64.StdEncoding.EncodeToString(common.NewUUIDWithLength(h.CacheObj.BlockIdLength)),
-	}
-	blk3.Flags.Set(common.TruncatedBlock)
-	blk3.Flags.Set(common.DirtyBlock)
-	h.CacheObj.BlockList = append(h.CacheObj.BlockList, blk1, blk2, blk3)
-	bol.Flags.Clear(common.BlobFlagHasNoBlocks)
-
-	err = s.az.FlushFile(internal.FlushFileOptions{Handle: h})
-	s.assert.NoError(err)
-
-	output, err := s.az.ReadFile(internal.ReadFileOptions{Handle: h})
-	s.assert.NoError(err)
-	s.assert.Equal(data, output[:fileSize])
-	emptyData := make([]byte, 3*blockSize)
-	s.assert.Equal(emptyData, output[fileSize:])
-}
-
-func (s *datalakeTestSuite) TestFlushFileAppendAndTruncateBlocksEmptyFile() {
-	defer s.cleanupTest()
-
-	// Setup
-	name := generateFileName()
-	blockSize := 7 * MB
-	h, _ := s.az.CreateFile(internal.CreateFileOptions{Name: name})
-
-	bol, _ := s.az.GetFileBlockOffsets(internal.GetFileBlockOffsetsOptions{Name: name})
-	handlemap.CreateCacheObject(int64(12*MB), h)
-	h.CacheObj.BlockOffsetList = bol
-	h.CacheObj.BlockIdLength = 16
-
-	data1 := make([]byte, blockSize)
-	_, err := rand.Read(data1)
-	s.assert.NoError(err)
-	blk1 := &common.Block{
-		StartIndex: 0,
-		EndIndex:   int64(blockSize),
-		Id:         base64.StdEncoding.EncodeToString(common.NewUUIDWithLength(h.CacheObj.BlockIdLength)),
-		Data:       data1,
-	}
-	blk1.Flags.Set(common.DirtyBlock)
-
-	blk2 := &common.Block{
-		StartIndex: int64(blockSize),
-		EndIndex:   2 * int64(blockSize),
-		Id:         base64.StdEncoding.EncodeToString(common.NewUUIDWithLength(h.CacheObj.BlockIdLength)),
-	}
-	blk2.Flags.Set(common.DirtyBlock)
-	blk2.Flags.Set(common.TruncatedBlock)
-
-	blk3 := &common.Block{
-		StartIndex: 2 * int64(blockSize),
-		EndIndex:   3 * int64(blockSize),
-		Id:         base64.StdEncoding.EncodeToString(common.NewUUIDWithLength(h.CacheObj.BlockIdLength)),
-	}
-	blk3.Flags.Set(common.DirtyBlock)
-	blk3.Flags.Set(common.TruncatedBlock)
-	h.CacheObj.BlockList = append(h.CacheObj.BlockList, blk1, blk2, blk3)
-	bol.Flags.Clear(common.BlobFlagHasNoBlocks)
-
-	err = s.az.FlushFile(internal.FlushFileOptions{Handle: h})
-	s.assert.NoError(err)
-
-	output, err := s.az.ReadFile(internal.ReadFileOptions{Handle: h})
-	s.assert.NoError(err)
-	data := make([]byte, blockSize)
-	s.assert.Equal(blk1.Data, output[0:blockSize])
-	s.assert.Equal(data, output[blockSize:2*blockSize])
-	s.assert.Equal(data, output[2*blockSize:3*blockSize])
-}
-
-func (s *datalakeTestSuite) TestFlushFileAppendAndTruncateBlocksChunkedFile() {
-	defer s.cleanupTest()
-
-	// Setup
-	name := generateFileName()
-	blockSize := 7 * MB
-	fileSize := 16 * MB
-	h, _ := s.az.CreateFile(internal.CreateFileOptions{Name: name})
-	data := make([]byte, fileSize)
-	_, err := rand.Read(data)
-	s.assert.NoError(err)
-
-	// use our method to make the max upload size (size before a blob is broken down to blocks) to 4 Bytes
-	err = uploadReaderAtToBlockBlob(ctx, bytes.NewReader(data), int64(len(data)), 4,
-		s.az.storage.(*Datalake).BlockBlob.Container.NewBlockBlobClient(name), &blockblob.UploadBufferOptions{
-			BlockSize: int64(blockSize),
-		})
-	s.assert.NoError(err)
-	bol, _ := s.az.GetFileBlockOffsets(internal.GetFileBlockOffsetsOptions{Name: name})
-	handlemap.CreateCacheObject(int64(16*MB), h)
-	h.CacheObj.BlockOffsetList = bol
-	h.CacheObj.BlockIdLength = 16
-
-	data1 := make([]byte, blockSize)
-	_, err = rand.Read(data1)
-	s.assert.NoError(err)
-	blk1 := &common.Block{
-		StartIndex: int64(fileSize),
-		EndIndex:   int64(fileSize + blockSize),
-		Id:         base64.StdEncoding.EncodeToString(common.NewUUIDWithLength(h.CacheObj.BlockIdLength)),
-		Data:       data1,
-	}
-	blk1.Flags.Set(common.DirtyBlock)
-
-	blk2 := &common.Block{
-		StartIndex: int64(fileSize + blockSize),
-		EndIndex:   int64(fileSize + 2*blockSize),
-		Id:         base64.StdEncoding.EncodeToString(common.NewUUIDWithLength(h.CacheObj.BlockIdLength)),
-	}
-	blk2.Flags.Set(common.DirtyBlock)
-	blk2.Flags.Set(common.TruncatedBlock)
-
-	blk3 := &common.Block{
-		StartIndex: int64(fileSize + 2*blockSize),
-		EndIndex:   int64(fileSize + 3*blockSize),
-		Id:         base64.StdEncoding.EncodeToString(common.NewUUIDWithLength(h.CacheObj.BlockIdLength)),
-	}
-	blk3.Flags.Set(common.DirtyBlock)
-	blk3.Flags.Set(common.TruncatedBlock)
-	h.CacheObj.BlockList = append(h.CacheObj.BlockList, blk1, blk2, blk3)
-	bol.Flags.Clear(common.BlobFlagHasNoBlocks)
-
-	err = s.az.FlushFile(internal.FlushFileOptions{Handle: h})
-	s.assert.NoError(err)
-
-	// file should be empty
-	output, err := s.az.ReadFile(internal.ReadFileOptions{Handle: h})
-	s.assert.NoError(err)
-	s.assert.Equal(data, output[:fileSize])
-	emptyData := make([]byte, blockSize)
-	s.assert.Equal(blk1.Data, output[fileSize:fileSize+blockSize])
-	s.assert.Equal(emptyData, output[fileSize+blockSize:fileSize+2*blockSize])
-	s.assert.Equal(emptyData, output[fileSize+2*blockSize:fileSize+3*blockSize])
 }
 
 func (s *datalakeTestSuite) TestUpdateConfig() {
@@ -2796,7 +1947,7 @@ func getACL(dl *Datalake, name string) (string, error) {
 
 func (s *datalakeTestSuite) createFileWithData(name string, data []byte, mode os.FileMode) {
 	h, _ := s.az.CreateFile(internal.CreateFileOptions{Name: name})
-	_, err := s.az.WriteFile(&internal.WriteFileOptions{Handle: h, Offset: 0, Data: data})
+	err := s.az.storage.WriteFromBuffer(h.Path, nil, data)
 	s.assert.NoError(err)
 
 	err = s.az.Chmod(internal.ChmodOptions{Name: name, Mode: mode})

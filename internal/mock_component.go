@@ -9,7 +9,6 @@ package internal
 
 import (
 	context "context"
-	common "github.com/Azure/azure-storage-fuse/v2/common"
 	handlemap "github.com/Azure/azure-storage-fuse/v2/internal/handlemap"
 	reflect "reflect"
 	"syscall"
@@ -271,21 +270,6 @@ func (m *MockComponent) GetAttr(arg0 GetAttrOptions) (*ObjAttr, error) {
 func (mr *MockComponentMockRecorder) GetAttr(arg0 interface{}) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetAttr", reflect.TypeOf((*MockComponent)(nil).GetAttr), arg0)
-}
-
-// GetFileBlockOffsets mocks base method.
-func (m *MockComponent) GetFileBlockOffsets(arg0 GetFileBlockOffsetsOptions) (*common.BlockOffsetList, error) {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "GetFileBlockOffsets", arg0)
-	ret0, _ := ret[0].(*common.BlockOffsetList)
-	ret1, _ := ret[1].(error)
-	return ret0, ret1
-}
-
-// GetFileBlockOffsets maps offsets to block ids.
-func (mr *MockComponentMockRecorder) GetFileBlockOffsets(arg0 interface{}) *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetFileBlockOffsets", reflect.TypeOf((*MockComponent)(nil).GetFileBlockOffsets), arg0)
 }
 
 // IsDirEmpty mocks base method.

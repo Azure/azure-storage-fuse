@@ -7,7 +7,6 @@ import (
 	"context"
 	"syscall"
 
-	"github.com/Azure/azure-storage-fuse/v2/common"
 	"github.com/Azure/azure-storage-fuse/v2/internal/handlemap"
 )
 
@@ -111,8 +110,6 @@ type Component interface {
 	Chmod(ChmodOptions) error
 	Chown(ChownOptions) error
 	TruncateFile(TruncateFileOptions) error
-
-	GetFileBlockOffsets(options GetFileBlockOffsetsOptions) (*common.BlockOffsetList, error)
 
 	FileUsed(name string) error
 	StatFs() (*syscall.Statfs_t, bool, error)

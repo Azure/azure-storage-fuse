@@ -271,32 +271,6 @@ func (bol BlockOffsetList) FindBlocks(offset, length int64) ([]*Block, bool) {
 	return blocks, true
 }
 
-// returns index of first mod block, size of mod data, does the new data exceed current size?, is it append only?
-func (bol BlockOffsetList) FindBlocksToModify(offset, length int64) (int, int64, bool, bool) {
-	// size of mod block list
-	size := int64(0)
-	appendOnly := true
-	currentBlockOffset := offset
-	found, index := bol.BinarySearch(offset)
-	if !found {
-		return index, 0, true, appendOnly
-	}
-	// after the binary search just iterate to find the remaining blocks
-	for _, blk := range bol.BlockList[index:] {
-		if blk.StartIndex > offset+length {
-			break
-		}
-		if currentBlockOffset >= blk.StartIndex && currentBlockOffset < blk.EndIndex && currentBlockOffset <= offset+length {
-			appendOnly = false
-			blk.Flags.Set(DirtyBlock)
-			currentBlockOffset = blk.EndIndex
-			size += (blk.EndIndex - blk.StartIndex)
-		}
-	}
-
-	return index, size, offset+length >= bol.BlockList[len(bol.BlockList)-1].EndIndex, appendOnly
-}
-
 // A UUID representation compliant with specification in RFC 4122 document.
 type uuid [16]byte
 

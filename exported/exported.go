@@ -47,7 +47,6 @@ type RenameFileOptions = internal.RenameFileOptions
 type ReadFileOptions = internal.ReadFileOptions
 type ReadInBufferOptions = internal.ReadInBufferOptions
 type WriteFileOptions = internal.WriteFileOptions
-type GetFileBlockOffsetsOptions = internal.GetFileBlockOffsetsOptions
 type TruncateFileOptions = internal.TruncateFileOptions
 type CopyToFileOptions = internal.CopyToFileOptions
 type CopyFromFileOptions = internal.CopyFromFileOptions

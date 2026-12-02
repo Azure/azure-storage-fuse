@@ -7,7 +7,6 @@ import (
 	"context"
 	"syscall"
 
-	"github.com/Azure/azure-storage-fuse/v2/common"
 	"github.com/Azure/azure-storage-fuse/v2/internal/handlemap"
 )
 
@@ -247,13 +246,6 @@ func (base *BaseComponent) GetAttr(options GetAttrOptions) (*ObjAttr, error) {
 		return base.next.GetAttr(options)
 	}
 	return &ObjAttr{}, nil
-}
-
-func (base *BaseComponent) GetFileBlockOffsets(options GetFileBlockOffsetsOptions) (*common.BlockOffsetList, error) {
-	if base.next != nil {
-		return base.next.GetFileBlockOffsets(options)
-	}
-	return &common.BlockOffsetList{}, nil
 }
 
 func (base *BaseComponent) Chmod(options ChmodOptions) error {
