@@ -546,7 +546,18 @@ func ComponentInPipeline(pipeline []string, component string) bool {
 	return slices.Contains(pipeline, component)
 }
 
+// passThroughComponents are the built-in components that pass file reads and writes on to the next component.
+var passThroughComponents = []string{"libfuse", "entry_cache", "attr_cache"}
+
 func ValidatePipeline(pipeline []string) error {
+	// Without a component that caches file data, every read of a file is a request to storage, and every write
+	// downloads and uploads the whole blob again. Custom components can cache data, so only pipelines of built-in
+	// components that pass reads and writes on are rejected.
+	if ComponentInPipeline(pipeline, "azstorage") && !slices.ContainsFunc(pipeline, func(component string) bool {
+		return component != "azstorage" && !slices.Contains(passThroughComponents, component)
+	}) {
+		return fmt.Errorf("mount: components %v have no data cache, add file_cache or block_cache", pipeline)
+	}
 	// file-cache, block-cache and xload are mutually exclusive
 	if ComponentInPipeline(pipeline, "file_cache") &&
 		ComponentInPipeline(pipeline, "block_cache") {

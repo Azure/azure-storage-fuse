@@ -592,6 +592,23 @@ func (suite *utilTestSuite) TestValidatePipeline() {
 
 	err = ValidatePipeline([]string{"libfuse", "xload", "attr_cache", "azstorage"})
 	suite.NoError(err)
+
+	// A data cache is required in front of azstorage
+	for _, pipeline := range [][]string{
+		{"libfuse", "azstorage"},
+		{"libfuse", "attr_cache", "azstorage"},
+		{"libfuse", "entry_cache", "attr_cache", "azstorage"},
+	} {
+		suite.ErrorContains(ValidatePipeline(pipeline), "no data cache", pipeline)
+	}
+	for _, pipeline := range [][]string{
+		{"libfuse", "stream", "attr_cache", "azstorage"},
+		{"libfuse", "block_cache", "distributed_cache", "attr_cache", "azstorage"},
+		{"libfuse", "custom_cache", "azstorage"},
+		{"libfuse", "loopbackfs"},
+	} {
+		suite.NoError(ValidatePipeline(pipeline), pipeline)
+	}
 }
 
 func (suite *utilTestSuite) TestUpdatePipeline() {

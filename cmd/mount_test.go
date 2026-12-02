@@ -81,6 +81,20 @@ azstorage:
   max-retries: 1
 components:
   - libfuse
+  - block_cache
+  - attr_cache
+  - azstorage
+`
+
+var configNoDataCacheTest string = `
+azstorage:
+  account-name: myAccountName
+  account-key: myAccountKey
+  mode: key
+  endpoint: myEndpoint
+  container: myContainer
+components:
+  - libfuse
   - attr_cache
   - azstorage
 `
@@ -285,6 +299,28 @@ func (suite *mountTestSuite) TestComponentPrioritySetWrong() {
 	suite.assert.Error(err)
 	suite.assert.Contains(op, "failed to initialize new pipeline")
 	suite.assert.Contains(op, "component libfuse is out of order")
+}
+
+func (suite *mountTestSuite) TestPipelineWithoutDataCacheFails() {
+	defer suite.cleanupTest()
+
+	mntDir, err := os.MkdirTemp("", "mntdir")
+	suite.assert.NoError(err)
+	defer os.RemoveAll(mntDir)
+
+	confFile, err := os.CreateTemp("", "conf*.yaml")
+	suite.assert.NoError(err)
+	confFileName := confFile.Name()
+	defer os.Remove(confFileName)
+
+	_, err = confFile.WriteString(configNoDataCacheTest)
+	suite.assert.NoError(err)
+	confFile.Close()
+
+	op, err := executeCommandC(rootCmd, "mount", mntDir, fmt.Sprintf("--config-file=%s", confFileName))
+	suite.assert.Error(err)
+	suite.assert.Contains(op, "invalid pipeline components")
+	suite.assert.Contains(op, "add file_cache or block_cache")
 }
 
 func (suite *mountTestSuite) TestDirectIOInConfig() {

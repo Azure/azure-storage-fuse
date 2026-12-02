@@ -1,6 +1,9 @@
 ## 2.5.7 (Unreleased)
 This release includes all changes of [2.5.7-preview.1](https://github.com/Azure/azure-storage-fuse/releases/tag/blobfuse2-2.5.7-preview.1), listed below.
 
+**Breaking Changes**
+- A mount with `azstorage` now needs a data cache: `file_cache`, `block_cache`, `xload` or `distributed_cache`. An explicit `components:` list without one, such as `[libfuse, attr_cache, azstorage]`, now fails to mount with "no data cache". Without a cache, every read was a request to storage and every write downloaded and uploaded the whole blob again. Add `block_cache` to the list; for random reads without disk use, set no `path` and `prefetch: 0` for it. Pipelines with custom components are not checked. ([PR #2526](https://github.com/Azure/azure-storage-fuse/pull/2526))
+
 **Features**
 
 **Bug Fixes**
