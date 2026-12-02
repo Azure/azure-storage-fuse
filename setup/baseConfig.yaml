@@ -5,6 +5,7 @@ logging:
   file-path: <path where log files shall be stored. Default - '$HOME/.blobfuse2/blobfuse2.log'>
 
 # Pipeline configuration. Choose components to be engaged. The order below is the priority order that needs to be followed.
+# A pipeline with azstorage needs a data cache: xload, block_cache, file_cache or distributed_cache.
 components:
   - libfuse
   - xload

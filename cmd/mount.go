@@ -324,7 +324,7 @@ var mountCmd = &cobra.Command{
 		}
 
 		if err = common.ValidatePipeline(options.Components); err != nil {
-			// file-cache, block-cache and xload are mutually exclusive
+			// a data cache is required, and file-cache, block-cache and xload are mutually exclusive
 			log.Err("mount: invalid pipeline components [%s]", err.Error())
 			return fmt.Errorf("invalid pipeline components [%s]", err.Error())
 		}
