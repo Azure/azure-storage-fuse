@@ -712,6 +712,30 @@ func testCreateInvalidArgument(suite *libfuseTestSuite) {
 	suite.assert.Equal(C.int(-C.EINVAL), err)
 }
 
+// testCreateExistingFile : a file that exists in storage although the kernel found none, for example because another
+// client created it after the lookup, is opened as open(2) does, unless the caller asked for O_EXCL
+func testCreateExistingFile(suite *libfuseTestSuite) {
+	defer suite.cleanupTest()
+	name := "path"
+	path := C.CString("/" + name)
+	defer C.free(unsafe.Pointer(path))
+	options := internal.CreateFileOptions{Name: name, Mode: fs.FileMode(0775)}
+
+	handle := handlemap.NewHandle(name)
+	suite.mock.EXPECT().CreateFile(options).Return(nil, syscall.EEXIST)
+	suite.mock.EXPECT().OpenFile(internal.OpenFileOptions{Name: name, Flags: C.O_RDWR | C.O_TRUNC, Mode: fs.FileMode(fuseFS.filePermission)}).Return(handle, nil)
+	info := &C.fuse_file_info_t{}
+	info.flags = C.O_RDWR | C.O_CREAT | C.O_TRUNC
+	suite.assert.Equal(C.int(0), libfuse_create(path, 0775, info))
+	C.release_native_file_object(info)
+	handlemap.Delete(handle.ID)
+
+	suite.mock.EXPECT().CreateFile(options).Return(nil, syscall.EEXIST)
+	info = &C.fuse_file_info_t{}
+	info.flags = C.O_RDWR | C.O_CREAT | C.O_EXCL
+	suite.assert.Equal(C.int(-C.EEXIST), libfuse_create(path, 0775, info))
+}
+
 func testGetAttrInvalidArgument(suite *libfuseTestSuite) {
 	defer suite.cleanupTest()
 
