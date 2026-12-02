@@ -9,7 +9,9 @@ Every component, the base implementation, the test mock and external plugin comp
 
 ## Prefer a new options field
 
-Operations take an options struct from `internal/component_options.go`, for example `DeleteFileOptions`. Adding a field is backward compatible: components that don't read it keep working, and the zero value must mean "old behavior". Change a method signature or add a method only when a field can't express the change.
+Operations take an options struct from `internal/component_options.go`, for example `DeleteFileOptions`. Adding a field whose zero value keeps the old behavior is source-compatible for Go code, so components that don't read it don't need code changes. Change a method signature or add a method only when a field can't express the change.
+
+Existing external `.so` plugins loaded by `component/custom` via `plugin.Open` share `internal` types through `exported` aliases and are not binary-compatible across package changes: any change to `internal` or `exported` (even adding a zero-value-safe field) requires rebuilding those `.so` plugins against matching blobfuse2 source, Go toolchain and build settings.
 
 ## Steps
 
@@ -37,7 +39,7 @@ Operations take an options struct from `internal/component_options.go`, for exam
 5. Implement the method in each component that must act on it; components that only pass the call on get it from `BaseComponent`. Find existing implementations with `grep -rn 'func (.*) <Method>(' component/`. Remember `azstorage` has two backends, `block_blob.go` and `datalake.go`.
 6. If FUSE triggers the operation, call it from both `component/libfuse/libfuse_handler.go` and `libfuse2_handler.go`, and map its errors as described in the libfuse instructions.
 7. Add unit tests in each component that implements the method; use `MockComponent` expectations to check the call reaches the next component.
-8. Add a `CHANGELOG.md` entry. If custom components must change, say what their authors have to do, as the 2.5.6 entry about `ReadLinkOptions.Size` does, and consider listing it under **Breaking Changes**.
+8. Add a `CHANGELOG.md` entry. Note that custom `.so` plugins must be rebuilt against matching blobfuse2 source, Go toolchain and build settings, and if plugin source code must also change, say what their authors have to do (as the 2.5.6 entry about `ReadLinkOptions.Size` does) and consider listing it under **Breaking Changes**.
 
 ## Verify
 

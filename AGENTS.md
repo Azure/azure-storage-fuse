@@ -9,7 +9,7 @@ Run commands from the repository root. You need the Go version in `go.mod`, `gcc
 | Task | Command | Notes |
 |---|---|---|
 | Build | `make build` | Writes `./blobfuse2`. `make build FUSE=fuse2` builds the libfuse2 variant. |
-| Compile check | `make check` | Compiles all packages and tests for fuse3 and fuse2 without running them; about 30 seconds. Use it as the quick check while you edit. |
+| Compile check | `make check` | Compiles all packages and unit tests (`-tags=unittest`) for fuse3 and fuse2 without running them; about 30 seconds. Use it as the quick check while you edit. |
 | Unit tests | `make test` | No Azure credentials needed; about 6 minutes. Narrow with `PKG=./component/file_cache TEST_FLAGS='-run TestFileCacheTestSuite/TestOpenFile -v'`. |
 | Race detector | `make test-race PKG=./component/file_cache` | Run for any change to locking, goroutines or handle lifetime. |
 | Real FUSE mount, no Azure | `make test-loopback` | Mounts over a local directory with `loopbackfs`. Needs `/dev/fuse` and `fusermount3`. |
@@ -18,7 +18,7 @@ Run commands from the repository root. You need the Go version in `go.mod`, `gcc
 | Format | `make fmt`, `make fmt-check` | |
 | License headers | `make copyright-check` | Runs the CI checker, `test/scripts/check_copyright.py`, which checks only files tracked by git: `git add` new files first. |
 | libfuse benchmarks | `make bench-libfuse` | Compares the libfuse callback benchmarks of your working tree with its merge base with `main` (`BASE=<ref>` to change it); about 4 minutes, on an otherwise idle machine. CI runs the same comparison for changes to `component/libfuse`, `internal/handlemap`, `go.mod` or `go.sum`, and fails on a slowdown of more than 10%. |
-| Before a PR | `make verify` | `fmt-check`, `copyright-check`, `check`, `lint`, `build` and `test`; about 8 minutes. |
+| Before a PR | `make verify` | `fmt-check`, `copyright-check`, `version-check`, `check`, `lint`, `build` and `test`; about 8 minutes. |
 | Azure-backed tests | `make test-azure` | Uses the storage account in `~/azuretest.json` and creates and deletes containers. Run only when asked. |
 
 When you call `go test` directly, pass `-tags=unittest,fuse3` (or `unittest,fuse2`). Without `unittest`, `go test ./...` also builds the E2E and mount tests (`//go:build !unittest`), which expect a mounted container.

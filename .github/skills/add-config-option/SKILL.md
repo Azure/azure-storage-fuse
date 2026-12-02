@@ -10,7 +10,7 @@ An option is defined in several places that are not generated from each other, a
 ## 1. Decide where it lives
 
 - Component option, set as `<component>.<key>` in the config file, for example `block_cache.prefetch-on-open`: the options struct of that component, such as `BlockCacheOptions` in `component/block_cache/block_cache.go`.
-- Mount-wide option such as `read-only` or `allow-other`: `mountOptions` in `cmd/mount.go`.
+- Mount-wide option such as `foreground`, `nonempty`, `lazy-write` or `wait-for-mount`: `mountOptions` in `cmd/mount.go`. Top-level options shared across components, such as `read-only` (bound in `cmd/mount.go`) or `allow-other` (bound in `component/libfuse/libfuse.go`), are bound at the root and unmarshaled individually with `config.UnmarshalKey`.
 
 Use lowercase, hyphenated keys, with units in the name (`-mb`, `-sec`) as existing keys do.
 

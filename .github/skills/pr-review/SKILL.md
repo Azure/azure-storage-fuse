@@ -43,7 +43,7 @@ Report only problems you can tie to a line in the diff with a concrete failure: 
 ## 6. Compatibility
 
 - A renamed or removed config option, a changed default, or a changed CLI flag is listed under **Breaking Changes** in `CHANGELOG.md`.
-- A change to `internal.Component` or an options struct breaks custom `.so` components unless it only adds a field whose zero value keeps the old behavior; see the [change-component-interface skill](../change-component-interface/SKILL.md).
+- A change to `internal.Component` or an options struct requires rebuilding custom `.so` plugins against matching blobfuse2 source, Go toolchain and build settings even when it only adds a zero-value-safe field; any change that also requires source changes in plugins should be called out in `CHANGELOG.md`. See the [change-component-interface skill](../change-component-interface/SKILL.md).
 
 ## 7. Performance on hot paths
 

@@ -75,8 +75,12 @@ copyright-check: ## Fail if a tracked Go, C or template file lacks the license h
 	python3 -m unittest discover -s test/scripts -p 'test_check_copyright.py'
 	python3 test/scripts/check_copyright.py
 
+.PHONY: version-check
+version-check: ## Run the release version helper tests (test/scripts/test_release_version.py)
+	python3 -m unittest discover -s test/scripts -p 'test_release_version.py'
+
 .PHONY: check
-check: ## Compile all packages and tests for fuse3 and fuse2 without running tests (fast)
+check: ## Compile all packages and unit tests (-tags=unittest) for fuse3 and fuse2 without running them (fast)
 	@set -o pipefail; for fuse in fuse3 fuse2; do echo "go test -tags=unittest,$$fuse -run '^$$' ./..."; go test -tags=unittest,$$fuse -count=1 -run '^$$' ./... 2>&1 | { grep -vE '^(ok|\?) ' || true; } || exit 1; done
 
 .PHONY: test
@@ -102,7 +106,7 @@ test-azure: ## Run the azstorage suites against the real account in ~/azuretest.
 
 .PHONY: bench-libfuse
 bench-libfuse: $(BENCHSTAT_DIR)/benchstat ## Compare the libfuse callback benchmarks of the working tree with BASE (default main)
-	PATH="$(BENCHSTAT_DIR):$$PATH" test/scripts/libfuse_bench_compare.sh "$$(git merge-base HEAD $(BASE))"
+	@base=$$(git merge-base HEAD $(BASE)) || exit $$?; PATH="$(BENCHSTAT_DIR):$$PATH" test/scripts/libfuse_bench_compare.sh "$$base"
 
 .PHONY: verify
-verify: fmt-check copyright-check check lint build test ## Run the checks to pass before opening a PR
+verify: fmt-check copyright-check version-check check lint build test ## Run the checks to pass before opening a PR
