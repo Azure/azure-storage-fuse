@@ -10,7 +10,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/Azure/azure-sdk-for-go/sdk/azcore/to"
 	"github.com/Azure/azure-storage-fuse/v2/common"
 	"github.com/Azure/azure-storage-fuse/v2/common/config"
 	"github.com/Azure/azure-storage-fuse/v2/common/log"
@@ -24,10 +23,9 @@ import (
 // AzStorage Wrapper type around azure go-sdk (track-1)
 type AzStorage struct {
 	internal.BaseComponent
-	storage     AzConnection
-	stConfig    AzStorageConfig
-	startTime   time.Time
-	listBlocked bool
+	storage   AzConnection
+	stConfig  AzStorageConfig
+	startTime time.Time
 }
 
 const compName = "azstorage"
@@ -156,7 +154,6 @@ func (az *AzStorage) Start(ctx context.Context) error {
 	log.Trace("AzStorage::Start : Starting component %s", az.Name())
 	// On mount block the ListBlob call for certain amount of time
 	az.startTime = time.Now()
-	az.listBlocked = true
 
 	// create stats collector for azstorage
 	azStatsCollector = stats_manager.NewStatsCollector(az.Name())
@@ -237,19 +234,19 @@ func (az *AzStorage) IsDirEmpty(options internal.IsDirEmptyOptions) bool {
 	}
 }
 
+// listBlockedFor returns how much longer listing is blocked after the mount, see block-list-on-mount-sec. It derives
+// this from the start time instead of keeping a flag, which concurrent list calls would race on.
+func (az *AzStorage) listBlockedFor() time.Duration {
+	return time.Duration(az.stConfig.cancelListForSeconds)*time.Second - time.Since(az.startTime)
+}
+
 func (az *AzStorage) ReadDir(options internal.ReadDirOptions) ([]*internal.ObjAttr, error) {
 	log.Trace("AzStorage::ReadDir : %s", options.Name)
 	blobList := make([]*internal.ObjAttr, 0)
 
-	if az.listBlocked {
-		diff := time.Since(az.startTime)
-		if diff.Seconds() > float64(az.stConfig.cancelListForSeconds) {
-			az.listBlocked = false
-			log.Info("AzStorage::ReadDir : Unblocked List API")
-		} else {
-			log.Info("AzStorage::ReadDir : Blocked List API for %d more seconds", int(az.stConfig.cancelListForSeconds)-int(diff.Seconds()))
-			return blobList, nil
-		}
+	if blocked := az.listBlockedFor(); blocked > 0 {
+		log.Info("AzStorage::ReadDir : Blocked List API for %d more seconds", int(blocked.Seconds()))
+		return blobList, nil
 	}
 
 	path := formatListDirName(options.Name)
@@ -277,54 +274,53 @@ func (az *AzStorage) ReadDir(options internal.ReadDirOptions) ([]*internal.ObjAt
 func (az *AzStorage) StreamDir(options internal.StreamDirOptions) ([]*internal.ObjAttr, string, error) {
 	log.Trace("AzStorage::StreamDir : Path %s, offset %d, count %d", options.Name, options.Offset, options.Count)
 
-	if az.listBlocked {
-		diff := time.Since(az.startTime)
-		if diff.Seconds() > float64(az.stConfig.cancelListForSeconds) {
-			az.listBlocked = false
-			log.Info("AzStorage::StreamDir : Unblocked List API")
-		} else {
-			log.Info("AzStorage::StreamDir : Blocked List API for %d more seconds", int(az.stConfig.cancelListForSeconds)-int(diff.Seconds()))
-			return make([]*internal.ObjAttr, 0), "", nil
-		}
+	if blocked := az.listBlockedFor(); blocked > 0 {
+		log.Info("AzStorage::StreamDir : Blocked List API for %d more seconds", int(blocked.Seconds()))
+		return make([]*internal.ObjAttr, 0), "", nil
 	}
 
 	path := formatListDirName(options.Name)
+	token := options.Token
 
-	new_list, new_marker, err := az.storage.List(path, &options.Token, options.Count)
-	if err != nil {
-		log.Err("AzStorage::StreamDir : Failed to read dir [%s]", err)
-		return new_list, "", err
+	var list []*internal.ObjAttr
+	var nextMarker string
+	for {
+		page, marker, err := az.storage.List(path, &token, options.Count)
+		if err != nil {
+			log.Err("AzStorage::StreamDir : Failed to read dir [%s]", err)
+			return page, "", err
+		}
+
+		log.Debug("AzStorage::StreamDir : Retrieved %d objects with %s marker for Path %s", len(page), token, path)
+		list, nextMarker = page, ""
+		if marker != nil {
+			nextMarker = *marker
+		}
+		if nextMarker == "" || len(list) != 0 {
+			break
+		}
+
+		// In some customer scenario we have seen that the list is empty but the marker is not, which means the backend
+		// has not returned any items this time but there are more left. If we return this empty list to the libfuse
+		// layer it will assume listing has completed and will terminate the readdir call, so list the next page.
+		log.Warn("AzStorage::StreamDir : next-marker %s but current list is empty. Need to retry listing", nextMarker)
+		token = nextMarker
 	}
 
-	log.Debug("AzStorage::StreamDir : Retrieved %d objects with %s marker for Path %s", len(new_list), options.Token, path)
-
-	if new_marker == nil {
-		new_marker = to.Ptr("")
-	} else if *new_marker != "" {
-		log.Debug("AzStorage::StreamDir : next-marker %s for Path %s", *new_marker, path)
-		if len(new_list) == 0 {
-			/* In some customer scenario we have seen that new_list is empty but marker is not empty
-			   which means backend has not returned any items this time but there are more left.
-			   If we return back this empty list to libfuse layer it will assume listing has completed
-			   and will terminate the readdir call. As there are more items left on the server side we
-			   need to retry getting a list here.
-			*/
-			log.Warn("AzStorage::StreamDir : next-marker %s but current list is empty. Need to retry listing", *new_marker)
-			options.Token = *new_marker
-			return az.StreamDir(options)
-		}
+	if nextMarker != "" {
+		log.Debug("AzStorage::StreamDir : next-marker %s for Path %s", nextMarker, path)
 	}
 
 	// if path is empty, it means it is the root, relative to the mounted directory
 	if len(path) == 0 {
 		path = "/"
 	}
-	azStatsCollector.PushEvents(streamDir, path, map[string]any{count: len(new_list)})
+	azStatsCollector.PushEvents(streamDir, path, map[string]any{count: len(list)})
 
 	// increment streamdir call count
 	azStatsCollector.UpdateStats(stats_manager.Increment, streamDir, (int64)(1))
 
-	return new_list, *new_marker, nil
+	return list, nextMarker, nil
 }
 
 func (az *AzStorage) RenameDir(options internal.RenameDirOptions) error {

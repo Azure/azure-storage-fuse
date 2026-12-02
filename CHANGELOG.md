@@ -4,6 +4,12 @@ This release includes all changes of [2.5.7-preview.1](https://github.com/Azure/
 **Features**
 
 **Bug Fixes**
+- Fix listing a directory of more than 5,000 entries on a flat namespace (non-HNS) account sending a request for each subdirectory without a marker blob. A listing now looks up only directories whose marker blob can be on an earlier page, usually at most one per page. ([PR #2524](https://github.com/Azure/azure-storage-fuse/pull/2524))
+- Fix such listings on `subdirectory` mounts looking up the marker blob of a directory at a wrong path, with the subdirectory in it twice, which listed the directory twice when its marker blob was on the previous page. ([PR #2524](https://github.com/Azure/azure-storage-fuse/pull/2524))
+- Fix getting the attributes of a directory without a marker blob, or of a missing name, that many blobs start with, for example `data` next to `data-0001` to `data-9999`, listing all of these blobs two at a time when `virtual-directory` is enabled, the default. It now makes at most two list requests. ([PR #2524](https://github.com/Azure/azure-storage-fuse/pull/2524))
+- Fix `stat` of a directory failing with `ENOENT` when a blob filter does not match the name of the directory, although listings show it. Filters apply to files only, as in listings. ([PR #2524](https://github.com/Azure/azure-storage-fuse/pull/2524))
+- Fix a file and a virtual directory of the same name both being listed on a flat namespace account. Only the file is listed, which is what `stat` returns for the name, unless a blob filter leaves the file out. ([PR #2524](https://github.com/Azure/azure-storage-fuse/pull/2524))
+- Fix a data race between directory listings while `block-list-on-mount-sec` blocks them after the mount. ([PR #2524](https://github.com/Azure/azure-storage-fuse/pull/2524))
 
 **Other Changes**
 
