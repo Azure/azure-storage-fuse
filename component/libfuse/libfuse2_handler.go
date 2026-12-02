@@ -593,6 +593,13 @@ func libfuse_create(path *C.char, mode C.mode_t, fi *C.fuse_file_info_t) C.int {
 
 	handle, err := fuseFS.NextComponent().CreateFile(internal.CreateFileOptions{Name: name, Mode: fs.FileMode(mode)})
 	if err != nil {
+		// The file exists in storage although the kernel found none, for example because another client created it
+		// after the lookup. Unless the caller asked for O_EXCL, open the existing file instead, as open(2) does.
+		if errnoOf(err, syscall.EEXIST) == syscall.EEXIST && fi.flags&C.O_EXCL == 0 {
+			log.Info("Libfuse::libfuse2_create : %s exists, opening it", name)
+			fi.flags &^= C.O_CREAT | C.O_NOCTTY
+			return libfuse_open(path, fi)
+		}
 		log.Err("Libfuse::libfuse2_create : Failed to create %s [%s]", name, err.Error())
 		return -C.int(errnoOf(err, syscall.EEXIST, syscall.EACCES, syscall.EINVAL))
 	}

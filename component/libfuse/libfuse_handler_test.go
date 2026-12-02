@@ -329,6 +329,10 @@ func (suite *libfuseTestSuite) TestCreateInvalidArgument() {
 	testCreateInvalidArgument(suite)
 }
 
+func (suite *libfuseTestSuite) TestCreateExistingFile() {
+	testCreateExistingFile(suite)
+}
+
 func (suite *libfuseTestSuite) TestGetAttrInvalidArgument() {
 	testGetAttrInvalidArgument(suite)
 }

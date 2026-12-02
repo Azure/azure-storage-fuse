@@ -4,6 +4,8 @@ This release includes all changes of [2.5.7-preview.1](https://github.com/Azure/
 **Features**
 
 **Bug Fixes**
+- Fix creating a file on a flat namespace (non-HNS) account when a blob of that name exists that the kernel has not seen yet, for example because another client created it after the last lookup, or `attr_cache` still caches the name as missing. The existing blob is now opened instead of created again as an empty file. This applies with `block_cache`, and with `file_cache` when `create-empty-file` is set. ([PR #2525](https://github.com/Azure/azure-storage-fuse/pull/2525))
+- Fix `open` with `O_CREAT` but without `O_EXCL` failing with `EEXIST` on HNS accounts since 2.5.6 in the same situation. It now opens the existing file, as `open(2)` does; with `O_EXCL` it still fails with `EEXIST`. ([PR #2525](https://github.com/Azure/azure-storage-fuse/pull/2525))
 
 **Other Changes**
 
