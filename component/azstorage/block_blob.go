@@ -382,30 +382,14 @@ func (bb *BlockBlob) RenameFile(source string, target string, srcAttr *internal.
 		return err
 	}
 
-	var dstLMT = copyResponse.LastModified
-	var dstETag = sanitizeEtag(copyResponse.ETag)
-
-	copyStatus := copyResponse.CopyStatus
-	var prop blob.GetPropertiesResponse
-	pollCnt := 0
-	for copyStatus != nil && *copyStatus == blob.CopyStatusTypePending {
-		time.Sleep(time.Second * 1)
-		pollCnt++
-		prop, err = newBlobClient.GetProperties(context.Background(), &blob.GetPropertiesOptions{
-			CPKInfo: bb.blobCPKOpt,
-		})
-		if err != nil {
-			log.Err("BlockBlob::RenameFile : CopyStats : Failed to get blob properties for %s [%s]", source, err.Error())
-		}
-		copyStatus = prop.CopyStatus
+	dstLMT, dstETag, err := bb.waitForCopy(newBlobClient, target, &copyResponse)
+	if err != nil {
+		// The source is kept, so a rename whose copy did not succeed fails without losing data.
+		log.Err("BlockBlob::RenameFile : Failed to copy %s to %s [%s]", source, target, err.Error())
+		return err
 	}
 
-	if pollCnt > 0 {
-		dstLMT = prop.LastModified
-		dstETag = sanitizeEtag(prop.ETag)
-	}
-
-	if copyStatus != nil && *copyStatus == blob.CopyStatusTypeSuccess {
+	if dstLMT != nil {
 		modifyLMTandEtag(srcAttr, dstLMT, dstETag)
 	}
 
@@ -429,6 +413,54 @@ func (bb *BlockBlob) RenameFile(source string, target string, srcAttr *internal.
 	}
 
 	return err
+}
+
+// copyPollInterval is the time between two checks of the status of a pending copy.
+var copyPollInterval = time.Second
+
+// waitForCopy : Wait for the copy that RenameFile started to the dst blob and return the last modified time and ETag
+// of the copy. It fails unless the copy succeeded, so that the source of a copy that failed, was aborted, was replaced
+// by another copy to the same blob, or whose status can not be read is never deleted.
+func (bb *BlockBlob) waitForCopy(dst *blockblob.Client, name string, copyResponse *blob.StartCopyFromURLResponse) (*time.Time, string, error) {
+	status, lmt, etag := copyResponse.CopyStatus, copyResponse.LastModified, copyResponse.ETag
+
+	for status != nil && *status == blob.CopyStatusTypePending {
+		time.Sleep(copyPollInterval)
+
+		prop, err := dst.GetProperties(context.Background(), &blob.GetPropertiesOptions{
+			CPKInfo: bb.blobCPKOpt,
+		})
+		if err != nil {
+			return nil, "", fmt.Errorf("failed to get the status of the copy to %s: %w", name, err)
+		}
+
+		if copyResponse.CopyID != nil && prop.CopyID != nil && *prop.CopyID != *copyResponse.CopyID {
+			return nil, "", fmt.Errorf("copy to %s was replaced by another copy", name)
+		}
+
+		status, lmt, etag = prop.CopyStatus, prop.LastModified, prop.ETag
+	}
+
+	if status == nil {
+		return nil, "", fmt.Errorf("copy to %s returned no copy status", name)
+	}
+
+	if *status != blob.CopyStatusTypeSuccess {
+		// The destination does not hold a valid copy, remove it unless it changed since.
+		if etag != nil {
+			_, err := dst.Delete(context.Background(), &blob.DeleteOptions{
+				AccessConditions: &blob.AccessConditions{
+					ModifiedAccessConditions: &blob.ModifiedAccessConditions{IfMatch: etag},
+				},
+			})
+			if err != nil {
+				log.Warn("BlockBlob::waitForCopy : Failed to remove %s after the copy ended with status %s [%s]", name, *status, err.Error())
+			}
+		}
+		return nil, "", fmt.Errorf("copy to %s ended with status %s", name, *status)
+	}
+
+	return lmt, sanitizeEtag(etag), nil
 }
 
 // RenameDirectory : Rename the directory
@@ -1468,6 +1500,7 @@ func (bb *BlockBlob) createNewBlocksTruncate(blockList *common.BlockOffsetList, 
 			if lastBlock.EndIndex-lastBlock.StartIndex < blockSize {
 				// last block is smaller than block size, so adjust it
 				existingSize := lastBlock.EndIndex - lastBlock.StartIndex
+				existingData := lastBlock.Data
 				lastBlock.EndIndex = min(lastBlock.StartIndex+blockSize, options.NewSize)
 
 				lastBlock.Data = make([]byte, lastBlock.EndIndex-lastBlock.StartIndex)
@@ -1476,9 +1509,11 @@ func (bb *BlockBlob) createNewBlocksTruncate(blockList *common.BlockOffsetList, 
 				// create the new block id for this block otherwise it would corrupt the state of the blob.
 				lastBlock.Id = common.GetBlockID(blockList.BlockIdLength)
 
-				// Only the existing part of the block is in storage, the extended part stays zero-filled.
-				err := bb.readRangeInBuffer(options.Name, lastBlock.StartIndex, existingSize, lastBlock.Data)
-				if err != nil {
+				// Only the existing part of the block is in storage, the extended part stays zero-filled. A block made
+				// from a blob without blocks already holds its data, so it is not downloaded again.
+				if existingData != nil && int64(len(existingData)) == existingSize {
+					copy(lastBlock.Data, existingData)
+				} else if err := bb.readRangeInBuffer(options.Name, lastBlock.StartIndex, existingSize, lastBlock.Data); err != nil {
 					log.Err("BlockBlob::createNewBlocksTruncate : Failed to adjust last block %s [%v]", options.Name, err)
 					return err
 				}
@@ -1526,17 +1561,24 @@ func (bb *BlockBlob) removeBlocksTruncate(blockList *common.BlockOffsetList, opt
 	// if the file we're shrinking is in the middle of a block then shrink that block
 	if blockList.BlockList[idx].EndIndex > size {
 		blk := blockList.BlockList[idx]
+		existingData := blk.Data
 		blk.EndIndex = size
-		blk.Data = make([]byte, blk.EndIndex-blk.StartIndex)
+		keptSize := blk.EndIndex - blk.StartIndex
 		blk.Flags.Set(common.DirtyBlock)
 
 		// create the new block id for this block otherwise it would corrupt the state of the blob.
 		blk.Id = common.GetBlockID(blockList.BlockIdLength)
 
-		err := bb.readRangeInBuffer(options.Name, blk.StartIndex, blk.EndIndex-blk.StartIndex, blk.Data)
-		if err != nil {
-			log.Err("BlockBlob::removeBlocksTruncate : Failed to remove blocks %s [%v]", options.Name, err)
-			return err
+		// A block made from a blob without blocks already holds its data, so it is not downloaded again.
+		if existingData != nil && int64(len(existingData)) >= keptSize {
+			blk.Data = existingData[:keptSize]
+		} else {
+			blk.Data = make([]byte, keptSize)
+			err := bb.readRangeInBuffer(options.Name, blk.StartIndex, keptSize, blk.Data)
+			if err != nil {
+				log.Err("BlockBlob::removeBlocksTruncate : Failed to remove blocks %s [%v]", options.Name, err)
+				return err
+			}
 		}
 	}
 
@@ -1650,7 +1692,7 @@ func (bb *BlockBlob) TruncateFileUsingBlocks(options *internal.TruncateFileOptio
 			return err
 		}
 
-		// Create blocks for the blob.
+		// Create blocks for the blob, of the block size of the caller if it has one.
 		blockSize := options.BlockSize
 		if blockSize == 0 {
 			blockSize = bb.Config.blockSize
@@ -1658,12 +1700,12 @@ func (bb *BlockBlob) TruncateFileUsingBlocks(options *internal.TruncateFileOptio
 				// TODO: This should be set in init of blobfuse
 				blockSize = 16 * 1024 * 1024
 			}
+		}
 
-			for i := int64(0); i < options.OldSize; i += blockSize {
-				blkSize := min(blockSize, options.OldSize-i)
-				newBlock := bb.createBlockFromBuffer(blob.BlockIdLength, i, buf[i:i+blkSize])
-				blob.BlockList = append(blob.BlockList, newBlock)
-			}
+		for i := int64(0); i < options.OldSize; i += blockSize {
+			blkSize := min(blockSize, options.OldSize-i)
+			newBlock := bb.createBlockFromBuffer(blob.BlockIdLength, i, buf[i:i+blkSize])
+			blob.BlockList = append(blob.BlockList, newBlock)
 		}
 		blob.Flags.Set(common.BlobFlagBlockListModified)
 	} else {
