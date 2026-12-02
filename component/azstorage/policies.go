@@ -4,6 +4,7 @@
 package azstorage
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"net/http"
@@ -137,18 +138,34 @@ func (p *rateLimitingPolicy) Do(req *policy.Request) (*http.Response, error) {
 			size, err := parseRangeHeader(rangeHeader[0])
 			if err == nil && size > 0 {
 				// Wait for tokens equal to size.
-				// NOTE: range size is guaranteed to be within int range by parseRangeHeader.
-				err := p.ingressBandwidthLimiter.WaitN(ctx, int(size))
+				err := waitN(ctx, p.ingressBandwidthLimiter, size)
 				if err != nil {
 					log.Err("RateLimitingPolicy : Bandwidth limit wait failed [%s]", err.Error())
 					return nil, err
 				}
 			} else if err != nil {
-				log.Err("RateLimitingPolicy : Failed to parse Range header %s: [%s]", rangeHeader[0], err.Error())
-				return nil, err
+				// The limiter must not fail a download it can not size, let it through instead
+				log.Warn("RateLimitingPolicy : Failed to parse Range header %s, not limiting it: [%s]", rangeHeader[0], err.Error())
 			}
 		}
 	}
 
 	return req.Next()
+}
+
+// waitN : Wait for n tokens of the limiter, at most its burst at a time. The limiter fails a wait for more tokens than
+// its burst at once, which a download of a large range needs when the configured rate is low.
+func waitN(ctx context.Context, limiter *rate.Limiter, n int64) error {
+	burst := int64(limiter.Burst())
+	if burst <= 0 {
+		return limiter.WaitN(ctx, int(n))
+	}
+	for n > 0 {
+		step := min(n, burst)
+		if err := limiter.WaitN(ctx, int(step)); err != nil {
+			return err
+		}
+		n -= step
+	}
+	return nil
 }
