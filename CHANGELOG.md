@@ -4,6 +4,7 @@ This release includes all changes of [2.5.7-preview.1](https://github.com/Azure/
 **Features**
 
 **Bug Fixes**
+- Fix `rmdir` on ADLS accounts deleting a directory together with its children when they were created after the directory was found empty, or were missing from a cached listing. The directory is now deleted without its children, and `rmdir` fails with `ENOTEMPTY` if it has any. ([PR #2523](https://github.com/Azure/azure-storage-fuse/pull/2523))
 
 **Other Changes**
 

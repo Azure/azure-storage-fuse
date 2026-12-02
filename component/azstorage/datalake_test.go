@@ -445,8 +445,19 @@ func (s *datalakeTestSuite) TestDeleteDirHierarchy() {
 	base := generateDirectoryName()
 	a, ab, ac := s.setupHierarchy(base)
 
+	// A directory with children is not deleted, and neither are its children
 	err := s.az.DeleteDir(internal.DeleteDirOptions{Name: base})
+	s.assert.ErrorIs(err, syscall.ENOTEMPTY)
+	for p := a.Front(); p != nil; p = p.Next() {
+		_, err = s.containerClient.NewDirectoryClient(p.Value.(string)).GetProperties(ctx, nil)
+		s.assert.NoError(err)
+	}
 
+	// It is deleted once its children are, as libfuse deletes them before the directory
+	s.assert.NoError(s.az.DeleteFile(internal.DeleteFileOptions{Name: base + "/c1/gc1"}))
+	s.assert.NoError(s.az.DeleteDir(internal.DeleteDirOptions{Name: base + "/c1"}))
+	s.assert.NoError(s.az.DeleteFile(internal.DeleteFileOptions{Name: base + "/c2"}))
+	err = s.az.DeleteDir(internal.DeleteDirOptions{Name: base})
 	s.assert.NoError(err)
 
 	// a paths should be deleted
@@ -469,7 +480,10 @@ func (s *datalakeTestSuite) TestDeleteSubDirPrefixPath() {
 
 	_ = s.az.storage.SetPrefixPath(base)
 
-	err := s.az.DeleteDir(internal.DeleteDirOptions{Name: "c1"})
+	// Directory deletes are not recursive, so delete the child of c1 first, as libfuse does
+	err := s.az.DeleteFile(internal.DeleteFileOptions{Name: "c1/gc1"})
+	s.assert.NoError(err)
+	err = s.az.DeleteDir(internal.DeleteDirOptions{Name: "c1"})
 	s.assert.NoError(err)
 
 	// a paths under c1 should be deleted

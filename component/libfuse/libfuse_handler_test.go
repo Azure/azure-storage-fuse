@@ -273,6 +273,10 @@ func (suite *libfuseTestSuite) TestRmDirError() {
 	testRmDirError(suite)
 }
 
+func (suite *libfuseTestSuite) TestRmDirNotEmptyInStorage() {
+	testRmDirNotEmptyInStorage(suite)
+}
+
 func (suite *libfuseTestSuite) TestRmDirInvalidPath() {
 	testRmDirInvalidPath(suite)
 }

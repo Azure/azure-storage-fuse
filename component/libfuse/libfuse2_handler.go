@@ -528,7 +528,8 @@ func libfuse_rmdir(path *C.char) C.int {
 	err := fuseFS.NextComponent().DeleteDir(internal.DeleteDirOptions{Name: name})
 	if err != nil {
 		log.Err("Libfuse::libfuse2_rmdir : Failed to delete %s [%s]", name, err.Error())
-		return -C.int(errnoOf(err, syscall.ENOENT))
+		// Storage can find children that the emptiness check did not, then the directory is not deleted
+		return -C.int(errnoOf(err, syscall.ENOENT, syscall.ENOTEMPTY))
 	}
 
 	libfuseStatsCollector.PushEvents(deleteDir, name, nil)
