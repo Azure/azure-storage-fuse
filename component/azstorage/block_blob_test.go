@@ -813,6 +813,13 @@ func (s *blockBlobTestSuite) TestStreamDirSmallCountNoDuplicates() {
 	s.assert.Len(blobList, 5)
 }
 
+func TestTestPipelineFailsWithoutClient(t *testing.T) {
+	require.NoError(t, log.SetDefaultLogger("silent", common.LogConfig{Level: common.ELogLevel.LOG_DEBUG()}))
+
+	require.Error(t, (&BlockBlob{}).TestPipeline())
+	require.Error(t, (&Datalake{}).TestPipeline())
+}
+
 func TestIsSinglePageListing(t *testing.T) {
 	tests := []struct {
 		name       string

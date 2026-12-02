@@ -4,6 +4,9 @@ This release includes all changes of [2.5.7-preview.1](https://github.com/Azure/
 **Features**
 
 **Bug Fixes**
+- Fix the SAS of the source of a rename being written to the blobfuse2 log at debug level on mounts that use SAS authentication. ([PR #2520](https://github.com/Azure/azure-storage-fuse/pull/2520))
+- Fix blobfuse2 crashing when `honour-acl` is set and the ACL of a path has no entry for the configured object ID, when an `adls` mount gets a path without permissions in its properties (for example from an account without a hierarchical namespace mounted with `skip-mount-validation`), and when a truncate needs another block for a blob that already has 50,000 blocks. ([PR #2520](https://github.com/Azure/azure-storage-fuse/pull/2520))
+- Fix the health monitor counting failed symlink reads instead of successful ones. ([PR #2520](https://github.com/Azure/azure-storage-fuse/pull/2520))
 
 **Other Changes**
 

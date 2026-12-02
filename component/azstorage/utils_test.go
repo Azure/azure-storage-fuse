@@ -204,6 +204,13 @@ func (s *utilsTestSuite) TestGetFileModeFromACL() {
 		{"user::rwx,user:tmp-obj-1:r--,user:tmp-obj-id:rwx,group::rw-,mask::r--,other::rwx", "tmp-obj-id", 0767, ""},
 		{"user::rwx,user:tmp-obj-1:r--,group::rw-,mask::r--,other::rwx", "tmp-obj-id", 0767, ""},
 		{"user::rwx,user:tmp-obj-1:r--,group::rw-,mask::r--,other::rwx", "0", 0067, ""},
+		// The object id is neither the owner nor a named user of an ACL that is shorter than the named user entry
+		{"user::rwx,group::r-x,other::---", "owner-obj-id", 0050, ""},
+		// A named user is not masked when the ACL has no mask
+		{"user::rwx,user:tmp-obj-id:rw-,group::r--,other::---", "", 0640, ""},
+		// Default entries apply to the children of a directory, not to the directory itself
+		{"user::rwx,group::r-x,other::---,default:user:tmp-obj-id:rwx,default:mask::rwx", "", 0050, ""},
+		{"user::rwx,group::r-x", "tmp-obj-id", 0, "unexpected ACL from the service"},
 	}
 
 	_ = log.SetDefaultLogger("silent", common.LogConfig{})
@@ -512,6 +519,7 @@ func (s *utilsTestSuite) TestRemovePrefixPath() {
 		{prefixPath: "ABC", path: "ABC/ABC.txt", result: "ABC.txt"},
 		{prefixPath: "A/B/C/D/E/", path: "A/B/C/D/E/F/G/H/I/j.txt", result: "F/G/H/I/j.txt"},
 		{prefixPath: "A/B/C/D/E/", path: "A/B/C/D/E/F/G/H/I/j.txt", result: "F/G/H/I/j.txt"},
+		{prefixPath: "ABC", path: "ABC", result: ""},
 	}
 
 	for _, i := range inputs {
