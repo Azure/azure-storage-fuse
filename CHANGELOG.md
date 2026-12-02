@@ -1,3 +1,12 @@
+## 2.5.7 (Unreleased)
+This release includes all changes of [2.5.7-preview.1](https://github.com/Azure/azure-storage-fuse/releases/tag/blobfuse2-2.5.7-preview.1), listed below.
+
+**Features**
+
+**Bug Fixes**
+
+**Other Changes**
+
 ## 2.5.7-preview.1 (2026-12-01)
 **Breaking Changes**
 - Remove obsolete Azure Data Lake Storage Gen1 support: the `mountgen1` command and the `mountv1 --enable-gen1` and `--required-free-space-mb` options. Azure Blob Storage and ADLS Gen2 mounts and v1 configuration conversion remain supported.
