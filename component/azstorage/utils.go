@@ -438,52 +438,57 @@ func writePermission(sb *strings.Builder, permitted bool, permission rune) {
 // Called by x method
 // How to interpret the mask and name user acl : https://learn.microsoft.com/en-us/azure/storage/blobs/data-lake-storage-access-control
 func getFileModeFromACL(objid string, acl string, owner string) (os.FileMode, error) {
-	var mode os.FileMode = 0
 	if acl == "" {
-		return mode, fmt.Errorf("empty permissions from the service")
+		return 0, fmt.Errorf("empty permissions from the service")
 	}
 
-	extractPermission := func(acl string, key string) string {
-		idx := strings.Index(acl, key) + len(key)
-		return acl[idx : idx+3]
-	}
-
-	extractNamedUserACL := func(acl string, objid string) string {
-		key := fmt.Sprintf("user:%s:", objid)
-		idx := strings.Index(acl, key) + len(key)
-		if idx == -1 {
-			return "---"
+	// Sample string : user::rwx,user:objid1:r--,user:objid2:r--,group::r--,mask::r-x,other::rwx
+	// Map each entry to its permissions by everything before the last ':', e.g. "user:" for the owner and
+	// "user:objid1" for a named user. Default entries apply to the children of a directory, not to the path itself.
+	entries := make(map[string]string)
+	for entry := range strings.SplitSeq(acl, ",") {
+		idx := strings.LastIndexByte(entry, ':')
+		if idx < 0 || strings.HasPrefix(entry, "default:") {
+			continue
 		}
-
-		userACL := acl[idx : idx+3]
-		mask := extractPermission(acl, "mask::")
-
-		permissions := ""
-		for i, c := range userACL {
-			if userACL[i] == mask[i] {
-				permissions += string(c)
-			} else {
-				permissions += "-"
-			}
-		}
-
-		return permissions
+		entries[entry[:idx]] = entry[idx+1:]
 	}
 
-	// Sample string : user::rwx,user:objid1:r--,user:objid2:r--,group::r--,mask::r-x,other::rwx:
-	permissions := ""
+	var user string
 	if owner == objid {
-		// Owner of this blob is the authenticated object id so extract the user permissions from the ACL directly
-		permissions = extractPermission(acl, "user::")
+		// Owner of this blob is the authenticated object id so take the user permissions from the ACL directly
+		user = entries["user:"]
+	} else if named, found := entries["user:"+objid]; found {
+		// The mask limits the permissions of a named user
+		user = maskPermissions(named, entries["mask:"])
 	} else {
-		// Owner of this blob is not the authenticated object id, search object id exists in the ACL
-		permissions = extractNamedUserACL(acl, objid)
+		// Owner of this blob is not the authenticated object id, and the ACL has no entry for it either
+		user = "---"
 	}
 
-	permissions += extractPermission(acl, "group::")
-	permissions += extractPermission(acl, "other::")
+	permissions := []string{user, entries["group:"], entries["other:"]}
+	for _, p := range permissions {
+		if len(p) != 3 {
+			return 0, fmt.Errorf("unexpected ACL from the service: %s", acl)
+		}
+	}
 
-	return getFileMode(permissions)
+	return getFileMode(strings.Join(permissions, ""))
+}
+
+// maskPermissions keeps a permission of perm only if mask grants it as well. An empty mask keeps all of perm.
+func maskPermissions(perm string, mask string) string {
+	if len(mask) != len(perm) {
+		return perm
+	}
+
+	masked := []byte(perm)
+	for i := range masked {
+		if mask[i] == '-' {
+			masked[i] = '-'
+		}
+	}
+	return string(masked)
 }
 
 // Called by x method
@@ -519,10 +524,7 @@ func removePrefixPath(prefixPath, path string) string {
 		return path
 	}
 	path = strings.TrimPrefix(path, prefixPath)
-	if path[0] == '/' {
-		return path[1:]
-	}
-	return path
+	return strings.TrimPrefix(path, "/")
 }
 
 func sanitizeSASKey(key string) string {
@@ -559,12 +561,20 @@ func removeLeadingSlashes(s string) string {
 }
 
 func modifyLMTandEtag(attr *internal.ObjAttr, lmt *time.Time, ETag string) {
-	if attr != nil {
+	if attr != nil && lmt != nil {
 		attr.Atime = *lmt
 		attr.Mtime = *lmt
 		attr.Ctime = *lmt
 		attr.ETag = ETag
 	}
+}
+
+// derefOr returns the value that p points to, or fallback if p is nil.
+func derefOr[T any](p *T, fallback T) T {
+	if p == nil {
+		return fallback
+	}
+	return *p
 }
 
 func sanitizeEtag(ETag *azcore.ETag) string {
