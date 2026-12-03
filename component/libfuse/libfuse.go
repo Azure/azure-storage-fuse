@@ -427,4 +427,7 @@ func init() {
 
 	kernelListCacheTtl := config.AddUint32Flag("kernel-list-cache-timeout", 0, "Enable kernel caching of directory listings and set TTL in seconds (fuse3 only; requires libfuse 3.16.1+ and Linux 5.1+). 0 = disabled.")
 	config.BindPFlag(compName+".kernel-list-cache-expiration-sec", kernelListCacheTtl)
+
+	maxFuseThreadsFlag := config.AddUint32Flag("max-fuse-threads", defaultMaxFuseThreads, "Maximum number of libfuse threads serving requests (libfuse 3.12+). With older libfuse and fuse2, the maximum number of background requests.")
+	config.BindPFlag(compName+".max-fuse-threads", maxFuseThreadsFlag)
 }
