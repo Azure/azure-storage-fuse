@@ -132,6 +132,31 @@ func (suite *libfuseTestSuite) TestKernelListCacheKernelSupport() {
 	suite.assert.Equal(C.int(1), support)
 }
 
+// TestLibfuseVersionAtLeast checks the version comparison that decides whether libfuse gets "-o max_threads", which
+// libfuse before 3.12 rejects as an unknown option
+func (suite *libfuseTestSuite) TestLibfuseVersionAtLeast() {
+	defer suite.cleanupTest()
+	for _, tc := range []struct {
+		version string
+		atLeast bool
+	}{
+		{"3.12.0", true},
+		{"3.14.0", true},
+		{"3.18.2", true},
+		{"4.0.0", true},
+		{"3.17.1-rc0", true},
+		{"3.12", true},
+		{"3.11.9", false},
+		{"3.10.5", false},
+		{"3.9.0", false},
+		{"2.9.9", false},
+		{"", false},
+		{"unknown", false},
+	} {
+		suite.assert.Equal(tc.atLeast, libfuseVersionAtLeast(tc.version, 3, 12, 0), tc.version)
+	}
+}
+
 func testMkDir(suite *libfuseTestSuite) {
 	defer suite.cleanupTest()
 	name := "path"
