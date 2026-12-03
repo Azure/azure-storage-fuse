@@ -177,10 +177,10 @@ func (suite *libfuseTestSuite) TestConfigCurrentUser() {
 // the process, and that the rest of the configuration is still applied
 func (suite *libfuseTestSuite) TestConfigCurrentUserLookupFails() {
 	for _, tc := range []struct {
-		config        string
-		maxBackground uint32
+		config         string
+		maxFuseThreads uint32
 	}{
-		{emptyConfig, defaultMaxBackground},
+		{emptyConfig, defaultMaxFuseThreads},
 		{"libfuse:\n  max-fuse-threads: 64\n", 64},
 	} {
 		suite.cleanupTest()
@@ -189,9 +189,60 @@ func (suite *libfuseTestSuite) TestConfigCurrentUserLookupFails() {
 
 		suite.assert.Equal(uint32(os.Getuid()), suite.libfuse.ownerUID, tc.config)
 		suite.assert.Equal(uint32(os.Getgid()), suite.libfuse.ownerGID, tc.config)
-		suite.assert.Equal(tc.maxBackground, suite.libfuse.maxBackground, tc.config)
+		suite.assert.Equal(tc.maxFuseThreads, suite.libfuse.maxFuseThreads, tc.config)
 	}
 	suite.cleanupTest()
+}
+
+// TestMaxFuseThreads checks the worker thread cap that max-fuse-threads sets, the background request limit derived
+// from it, and that a cap libfuse cannot apply is rejected
+func (suite *libfuseTestSuite) TestMaxFuseThreads() {
+	defer suite.cleanupTest()
+	for _, tc := range []struct {
+		config     string
+		maxThreads uint32
+	}{
+		{emptyConfig, 128},
+		{"libfuse:\n  max-fuse-threads: 16\n", 16},
+		{"libfuse:\n  max-fuse-threads: 100000\n", 100000},
+	} {
+		suite.cleanupTest()
+		suite.setupTestHelper(tc.config)
+
+		suite.assert.Equal(tc.maxThreads, suite.libfuse.maxFuseThreads, tc.config)
+		if suite.libfuse.workerCap {
+			// Background requests stuck in storage calls must leave workers for synchronous requests
+			suite.assert.Less(suite.libfuse.maxBackground, tc.maxThreads, tc.config)
+		} else {
+			suite.assert.Equal(tc.maxThreads, suite.libfuse.maxBackground, tc.config)
+		}
+	}
+
+	for _, maxThreads := range []string{"0", "100001"} {
+		suite.Require().NoError(config.ReadConfigFromReader(strings.NewReader("libfuse:\n  max-fuse-threads: " + maxThreads + "\n")))
+		err := NewLibfuseComponent().Configure(true)
+		suite.assert.ErrorContains(err, "max-fuse-threads must be between 1 and 100000", maxThreads)
+	}
+}
+
+// TestBackgroundLimit checks how many background requests a mount allows for its worker thread cap
+func (suite *libfuseTestSuite) TestBackgroundLimit() {
+	defer suite.cleanupTest()
+	for _, tc := range []struct {
+		maxThreads uint32
+		workerCap  bool
+		background uint32
+	}{
+		{128, true, 96},
+		{16, true, 12},
+		{2, true, 1},
+		{1, true, 1},
+		// libfuse that starts workers on demand
+		{128, false, 128},
+		{1, false, 1},
+	} {
+		suite.assert.Equal(tc.background, backgroundLimit(tc.maxThreads, tc.workerCap), "max-fuse-threads %d, worker cap %t", tc.maxThreads, tc.workerCap)
+	}
 }
 
 func (suite *libfuseTestSuite) TestConfigFuseTraceEnable() {

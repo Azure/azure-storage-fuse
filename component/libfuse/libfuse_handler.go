@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"slices"
 	"syscall"
 	"unsafe"
 
@@ -135,7 +136,11 @@ func (lf *Libfuse) initFuse() error {
 	}
 	C.set_root_uid_gid(opts.uid, opts.gid)
 
-	log.Info("Libfuse::initFuse : Mounting with fuse3 library")
+	if lf.workerCap {
+		log.Info("Libfuse::initFuse : Mounting with fuse3 library %s, at most %d worker threads", libfuseVersion(), lf.maxFuseThreads)
+	} else {
+		log.Info("Libfuse::initFuse : Mounting with fuse3 library %s, which starts worker threads on demand", libfuseVersion())
+	}
 	ret = C.start_fuse(&args, &operations)
 	if ret != 0 {
 		log.Err("Libfuse::initFuse : failed to mount fuse")
@@ -143,6 +148,27 @@ func (lf *Libfuse) initFuse() error {
 	}
 
 	return nil
+}
+
+// workerCapSupported reports whether the loaded libfuse caps its worker threads at "-o max_threads", which
+// populateFuseArgs sets to max-fuse-threads: libfuse 3.12 and later do. See "Worker threads" in libfuse.go.
+func workerCapSupported() bool {
+	return libfuseVersionAtLeast(libfuseVersion(), 3, 12, 0)
+}
+
+// libfuseVersion returns the version of the loaded libfuse, such as 3.14.0
+func libfuseVersion() string {
+	return C.GoString(C.fuse_pkgversion())
+}
+
+// libfuseVersionAtLeast reports whether version, the version of a libfuse such as 3.14.0, is major.minor.patch or
+// newer. It reports false for a version it cannot parse, so that blobfuse2 then uses no option of newer libfuse.
+func libfuseVersionAtLeast(version string, major, minor, patch int) bool {
+	var v [3]int
+	if n, _ := fmt.Sscanf(version, "%d.%d.%d", &v[0], &v[1], &v[2]); n < 2 {
+		return false
+	}
+	return slices.Compare(v[:], []int{major, minor, patch}) >= 0
 }
 
 // populateFuseArgs adds the libfuse arguments for start_fuse to args. It returns the error of fuse_opt_add_arg if an
@@ -175,6 +201,11 @@ func populateFuseArgs(opts *C.fuse_options_t, args *C.fuse_args_t) C.int {
 
 	if !fuseFS.directIO {
 		options += ",kernel_cache"
+	}
+
+	// Older libfuse rejects max_threads as an unknown option, see "Worker threads" in libfuse.go
+	if fuseFS.workerCap {
+		options += fmt.Sprintf(",max_threads=%d", fuseFS.maxFuseThreads)
 	}
 
 	// Why we pass -f
@@ -298,7 +329,7 @@ func libfuse_init(conn *C.fuse_conn_info_t, cfg *C.fuse_config_t) (res unsafe.Po
 		conn.want |= C.FUSE_CAP_WRITEBACK_CACHE
 	}
 
-	// Max background requests on the fuse layer
+	// Most background requests (readahead, writeback, async direct I/O) in flight, see backgroundLimit
 	conn.max_background = C.uint(fuseFS.maxBackground)
 
 	// While reading a file let kernel do readahed for better perf

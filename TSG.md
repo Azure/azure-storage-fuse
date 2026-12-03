@@ -93,6 +93,8 @@ The "OOM Killer" or "Out of Memory Killer" is a process that the Linux kernel em
 
 If Blobfuse2 pid is listed in the output then OOM has sent a SIGKILL to Blobfuse2. If Blobfuse2 was not running as a service it will not restart automatically and user has to manually mount again. If this keeps happening then user need to monitor the system and investigate why system is getting low on memory. VM might need an upgrade here if the such high usage is expected.
 
+Besides its caches, such as `block_cache.mem-size-mb`, Blobfuse2 keeps up to 1 MiB for every libfuse thread that has served a write, about 140 MB with the default `libfuse.max-fuse-threads` of 128. See 11 under Common Problems after a Successful Mount.
+
 
 **10. Unable to access HNS enabled storage account behind a private end point**
 
@@ -273,6 +275,20 @@ attr_cache:
 ```
 
 File content caching is separate from attribute caching. If `file_cache` is enabled, configure `file_cache.timeout-sec` (or `--file-cache-timeout`) for the required content freshness; use `0` when cached file contents must be revalidated immediately.
+
+**11. `ls`, `stat` or reads stall while files are written, or parallel reads are slow**
+
+Blobfuse2 serves every request, such as a lookup, read or write, on a libfuse thread, which is busy until the storage call behind the request returns. While all threads are busy, new requests wait in the kernel. `libfuse.max-fuse-threads` sets how many threads libfuse 3.12 and later start, for example on Ubuntu 24.04 and 26.04, RHEL 10 and Azure Linux 3.0. At most 3/4 of them serve background requests (readahead and writeback), so the others stay free for the requests that applications wait for. Older libfuse and fuse2 start threads without a limit. The log shows the libfuse version and the limit when the mount starts, for example `Mounting with fuse3 library 3.14.0, at most 128 worker threads`. A libfuse 3.12.0 to 3.14.0 built from upstream source ignores the limit and uses 10 threads; the packages of Debian 12 and Ubuntu 24.04 include the fix.
+
+- For many parallel reads or writes, such as AI training or many concurrent copies, raise `max-fuse-threads` if throughput stays below what the network and storage account allow.
+- On systems with little memory, lower it. Threads start only when all others are busy and are not stopped, and each keeps a 1 MiB buffer once it has served a write: about 140 MB for the default of 128.
+
+```yaml
+libfuse:
+  max-fuse-threads: 128
+```
+
+Before 2.5.7, `max-fuse-threads` did not set the number of threads, and libfuse 3.12 and later used at most 10. A mount could stall while slow uploads occupied them ([issue #2513](https://github.com/Azure/azure-storage-fuse/issues/2513)).
 
 # Problems with build
 Make sure you have correctly setup your GO dev environment. Ensure you have installed fuse3/2 for example:

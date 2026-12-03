@@ -88,6 +88,14 @@ func (s *kernelListCacheIntegrationSuite) SetupTest() {
 	s.assert = assert.New(s.T())
 }
 
+// requireKernelListCache skips a test that needs the kernel to cache listings, which libfuse does through its
+// high-level API from 3.16.1, see kernel_supports_dir_cache
+func (s *kernelListCacheIntegrationSuite) requireKernelListCache() {
+	if !libfuseVersionAtLeast(libfuseVersion(), 3, 16, 1) {
+		s.T().Skipf("kernel list caching needs libfuse 3.16.1 or newer, not %s", libfuseVersion())
+	}
+}
+
 // TestColdCache verifies that the very first ls for a directory reaches the backend.
 func (s *kernelListCacheIntegrationSuite) TestColdCache() {
 	backend := newCountingBackend()
@@ -104,6 +112,7 @@ func (s *kernelListCacheIntegrationSuite) TestColdCache() {
 // TestHitWithinTTL verifies that a second ls within the TTL is served from the
 // kernel's readdir cache and does NOT reach the backend.
 func (s *kernelListCacheIntegrationSuite) TestHitWithinTTL() {
+	s.requireKernelListCache()
 	backend := newCountingBackend()
 	h := newIntegrationHarness(s.T(), backend, klcCfg(30))
 	h.start(s.T())
@@ -158,6 +167,7 @@ func (s *kernelListCacheIntegrationSuite) TestDisabledWhenTTLZero() {
 // TestRootAndSubdirAreCachedIndependently verifies that root and subdirectory
 // listings are tracked as separate cache entries with independent TTLs.
 func (s *kernelListCacheIntegrationSuite) TestRootAndSubdirAreCachedIndependently() {
+	s.requireKernelListCache()
 	backend := newCountingBackend()
 	h := newIntegrationHarness(s.T(), backend, klcCfg(30))
 	h.start(s.T())
@@ -194,6 +204,7 @@ func (s *kernelListCacheIntegrationSuite) TestSubdirExpiredAfterTTL() {
 // TestCacheHitAfterReset verifies that after the cache is reset (simulating a
 // new mount or invalidation) the first ls goes to the backend again.
 func (s *kernelListCacheIntegrationSuite) TestCacheHitAfterReset() {
+	s.requireKernelListCache()
 	backend := newCountingBackend()
 	h := newIntegrationHarness(s.T(), backend, klcCfg(30))
 	h.start(s.T())

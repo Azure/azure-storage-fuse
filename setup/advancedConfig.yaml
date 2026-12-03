@@ -74,6 +74,13 @@ libfuse:
   fuse-trace: true|false <enable libfuse api trace logs for debugging>
   extension: <physical path to extension library>
   direct-io: true|false <enable to bypass the kernel cache. It also disables blobfuse2 data and metadata caching. Default - false>
+  # Requests wait in the kernel until a libfuse thread is free, so max-fuse-threads limits how many lookups, reads and
+  # writes run in parallel. Raise it for highly parallel workloads, lower it if memory is tight: threads start only when
+  # all others are busy and are not stopped, and each keeps a 1 MiB buffer once it has served a write (about 140 MB for
+  # 128 threads). With libfuse 3.12 and later, at most 3/4 of the threads serve background requests (readahead and
+  # writeback), so that the others stay free. Older libfuse and fuse2 start threads without a limit, and use the value
+  # only as the limit of background requests.
+  max-fuse-threads: <maximum number of libfuse threads serving requests. Default - 128>
   # Requires libfuse 3.16.1+ and FUSE protocol 7.28 / Linux 5.1+.
   # Stock Ubuntu 20.04, 22.04, and 24.04 ship older libfuse versions.
   kernel-list-cache-expiration-sec: <enable kernel caching of directory listings and set TTL in seconds (fuse3 only). 0 = disabled. Default - 120 sec>
