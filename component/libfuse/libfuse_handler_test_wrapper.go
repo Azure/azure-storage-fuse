@@ -138,7 +138,7 @@ func (suite *libfuseTestSuite) TestLibfuseVersionAtLeast() {
 	defer suite.cleanupTest()
 	for _, tc := range []struct {
 		version string
-		atLeast bool
+		want    bool
 	}{
 		{"3.12.0", true},
 		{"3.14.0", true},
@@ -153,7 +153,7 @@ func (suite *libfuseTestSuite) TestLibfuseVersionAtLeast() {
 		{"", false},
 		{"unknown", false},
 	} {
-		suite.assert.Equal(tc.atLeast, libfuseVersionAtLeast(tc.version, 3, 12, 0), tc.version)
+		suite.assert.Equal(tc.want, libfuseVersionAtLeast(tc.version, 3, 12, 0), tc.version)
 	}
 }
 

@@ -288,7 +288,7 @@ libfuse:
   max-fuse-threads: 128
 ```
 
-Before 2.5.7, `max-fuse-threads` did not set the number of threads, and libfuse 3.12 and later used at most 10. A mount could stall while slow uploads occupied them ([issue #2513](https://github.com/Azure/azure-storage-fuse/issues/2513)). If you set `max-fuse-threads: 8` to work around that, remove it.
+Before 2.5.7, `max-fuse-threads` did not set the number of threads, and libfuse 3.12 and later used at most 10. A mount could stall while slow uploads occupied them ([issue #2513](https://github.com/Azure/azure-storage-fuse/issues/2513)).
 
 # Problems with build
 Make sure you have correctly setup your GO dev environment. Ensure you have installed fuse3/2 for example:
