@@ -11,6 +11,7 @@ This release includes all changes of [2.5.7-preview.1](https://github.com/Azure/
 - Fix mounts on libfuse 3.12 and later, such as Ubuntu 24.04 and 26.04, Debian 12, RHEL 10 and Azure Linux 3.0, serving at most 10 requests at a time. While writes waited for slow uploads, `ls`, `stat` and reads of other files stalled for seconds to minutes. Workloads with many parallel reads could be several times slower than on Ubuntu 22.04. ([Issue #2513](https://github.com/Azure/azure-storage-fuse/issues/2513), [PR #2530](https://github.com/Azure/azure-storage-fuse/pull/2530))
 - Disable FUSE 3 writeback caching on read-only mounts so Linux can accept corrected file sizes when attributes refresh. Read caching and the read-write mount default are unchanged. ([PR #2534](https://github.com/Azure/azure-storage-fuse/pull/2534))
 - Fix read-only opens with `O_APPEND` failing with `EIO` on read-only block-cache mounts when the blob's block size differs from the configured one. The append flag, which has no effect on reads, is now ignored there. ([PR #2534](https://github.com/Azure/azure-storage-fuse/pull/2534))
+- Warn when a mount reuses a non-empty file cache, log its file count and total size after the mount is ready, and correctly report whether `cleanup-on-start` is enabled through the CLI or configuration file.
 
 **Other Changes**
 

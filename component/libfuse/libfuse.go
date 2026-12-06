@@ -51,6 +51,7 @@ type Libfuse struct {
 	maxBackground           uint32 // kernel max_background: most background requests in flight, see backgroundLimit
 	kernelListCacheTtlInSec uint32
 	kernelListCacheTracker  *kernelListCacheTracker
+	signalMountReady        func()
 }
 
 // Structure defining your config parameters
@@ -163,6 +164,7 @@ func (lf *Libfuse) Start(ctx context.Context) error {
 
 	lf.lsFlags = internal.NewDirBitMap()
 	lf.lsFlags.Set(internal.PropFlagModeDefault)
+	lf.signalMountReady = internal.MountReadyNotifier(ctx)
 
 	// This marks the global fuse object so shall be the first statement
 	fuseFS = lf
@@ -185,6 +187,12 @@ func (lf *Libfuse) Start(ctx context.Context) error {
 	}
 
 	return nil
+}
+
+func (lf *Libfuse) notifyMountReady() {
+	if lf.signalMountReady != nil {
+		lf.signalMountReady()
+	}
 }
 
 // Stop : Stop the component functionality and kill all threads started

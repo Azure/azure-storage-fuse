@@ -721,7 +721,7 @@ func runPipeline(pipeline *internal.Pipeline, ctx context.Context) error {
 
 	go startMonitor(os.Getpid())
 
-	err := pipeline.Start(ctx)
+	err := pipeline.Start(internal.WithMountReadiness(ctx))
 	if err != nil {
 		log.Err("mount: error unable to start pipeline [%s]", err.Error())
 		return fmt.Errorf("unable to start pipeline [%s]", err.Error())

@@ -129,6 +129,38 @@ func TestReadOnlyMountRefreshesFileSize(t *testing.T) {
 	checkSize(20)
 }
 
+func TestFileCacheInventoryAfterMount(t *testing.T) {
+	m := mountLoopbackWithCache(t, true, true)
+	const inventory = "cache directory inventory after mount"
+	ticker := time.NewTicker(50 * time.Millisecond)
+	defer ticker.Stop()
+	deadline := time.NewTimer(5 * time.Second)
+	defer deadline.Stop()
+
+	for {
+		log := readOutput(m.log)
+		if totals := strings.Index(log, inventory); totals >= 0 {
+			reuse := strings.Index(log, "reusing non-empty cache directory")
+			ready := strings.Index(log, "Notifying parent for successful mount")
+			initDone := strings.Index(log, "_init : want:")
+			if reuse < 0 || reuse >= ready || ready >= initDone || initDone >= totals {
+				t.Fatalf("expected reuse warning, parent notification, FUSE initialization, then inventory:\n%s", log)
+			}
+			if !strings.Contains(log[totals:], ": 2 files, 8 bytes") {
+				t.Fatalf("unexpected inventory totals:\n%s", log[totals:])
+			}
+			return
+		}
+		select {
+		case <-m.exited:
+			t.Fatalf("blobfuse2 exited before logging the inventory:\n%s\n%s", readOutput(m.output), log)
+		case <-deadline.C:
+			t.Fatalf("timed out waiting for cache inventory:\n%s", log)
+		case <-ticker.C:
+		}
+	}
+}
+
 type workload struct {
 	root     string
 	stable   string
@@ -306,6 +338,11 @@ type loopbackMount struct {
 // mountLoopback runs blobfuse2 in the foreground over a temporary loopbackfs directory.
 func mountLoopback(t *testing.T, directIO bool, mountArgs ...string) *loopbackMount {
 	t.Helper()
+	return mountLoopbackWithCache(t, directIO, false, mountArgs...)
+}
+
+func mountLoopbackWithCache(t *testing.T, directIO, reuseCache bool, mountArgs ...string) *loopbackMount {
+	t.Helper()
 	if _, err := os.Stat("/dev/fuse"); err != nil {
 		t.Skipf("FUSE is not available: %v", err)
 	}
@@ -347,11 +384,25 @@ func mountLoopback(t *testing.T, directIO bool, mountArgs ...string) *loopbackMo
 		t.Fatal(err)
 	}
 
+	args := []string{"mount", m.dir, "--config-file=" + configPath, "--foreground=true", "--disable-version-check=true"}
+	if reuseCache {
+		if err := os.Mkdir(filepath.Join(cache, "nested"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(cache, "first"), []byte("abc"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(cache, "nested", "second"), []byte("12345"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		args = append(args, "--empty-dir-check=false", "--log-level=LOG_INFO")
+	}
+
 	out, err := os.Create(m.output)
 	if err != nil {
 		t.Fatal(err)
 	}
-	args := append([]string{"mount", m.dir, "--config-file=" + configPath, "--foreground=true", "--disable-version-check=true"}, mountArgs...)
+	args = append(args, mountArgs...)
 	m.cmd = exec.Command(bin, args...)
 	m.cmd.Stdout, m.cmd.Stderr = out, out
 	m.cmd.Env = append(os.Environ(), "GOTRACEBACK=all")

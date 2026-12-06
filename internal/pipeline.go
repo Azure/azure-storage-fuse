@@ -7,10 +7,39 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 
 	"github.com/Azure/azure-storage-fuse/v2/common"
 	"github.com/Azure/azure-storage-fuse/v2/common/log"
 )
+
+type mountReadinessKey struct{}
+
+type mountReadiness struct {
+	done   <-chan struct{}
+	signal func()
+}
+
+// WithMountReadiness lets components coordinate with the FUSE init callback.
+func WithMountReadiness(ctx context.Context) context.Context {
+	done := make(chan struct{})
+	return context.WithValue(ctx, mountReadinessKey{}, mountReadiness{
+		done:   done,
+		signal: sync.OnceFunc(func() { close(done) }),
+	})
+}
+
+// MountReady returns nil if this context does not track mount readiness.
+func MountReady(ctx context.Context) <-chan struct{} {
+	ready, _ := ctx.Value(mountReadinessKey{}).(mountReadiness)
+	return ready.done
+}
+
+// MountReadyNotifier returns the callback to run when FUSE is ready, if tracked.
+func MountReadyNotifier(ctx context.Context) func() {
+	ready, _ := ctx.Value(mountReadinessKey{}).(mountReadiness)
+	return ready.signal
+}
 
 // Pipeline: Base pipeline structure holding list of components deployed along with the head of pipeline
 type Pipeline struct {
