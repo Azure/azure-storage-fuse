@@ -9,7 +9,7 @@ This release includes all changes of [2.5.7-preview.1](https://github.com/Azure/
 
 **Bug Fixes**
 - Fix mounts on libfuse 3.12 and later, such as Ubuntu 24.04 and 26.04, Debian 12, RHEL 10 and Azure Linux 3.0, serving at most 10 requests at a time. While writes waited for slow uploads, `ls`, `stat` and reads of other files stalled for seconds to minutes. Workloads with many parallel reads could be several times slower than on Ubuntu 22.04. ([Issue #2513](https://github.com/Azure/azure-storage-fuse/issues/2513), [PR #2530](https://github.com/Azure/azure-storage-fuse/pull/2530))
-- Fix pipeline startup continuing to mount FUSE after a lower component fails to start, and prevent panics when `BaseLogger` or `StatsCollector` receives concurrent writes or duplicate `Destroy` calls during teardown. Also fix daemonized mounts to preserve and clean up the exact parent-created `.trace` file, propagate startup failures as non-zero exit codes, and stop the dynamic pprof HTTP server on exit.
+- Fix pipeline startup continuing to mount FUSE after a lower component fails to start, and prevent panics when `BaseLogger` or `StatsCollector` receives concurrent writes or duplicate `Destroy` calls during teardown. Also fix daemonized mounts to preserve and clean up the exact parent-created `.trace` file, propagate startup failures as non-zero exit codes, and stop the dynamic pprof HTTP server on exit. ([PR #2535](https://github.com/Azure/azure-storage-fuse/pull/2535))
 
 **Other Changes**
 
