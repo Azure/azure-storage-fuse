@@ -524,3 +524,57 @@ func TestLogRotateDoesNotWaitForCompression(t *testing.T) {
 		t.Fatal("LogRotate waited for in-flight compression")
 	}
 }
+
+func TestBaseLoggerDestroyIsIdempotentAndSafeWithConcurrentLogs(t *testing.T) {
+	logFile := filepath.Join(t.TempDir(), "concurrent.log")
+	logger, err := newBaseLogger(LogFileConfig{
+		LogFile:      logFile,
+		LogSize:      10 * 1024 * 1024,
+		LogFileCount: 2,
+		LogLevel:     common.ELogLevel.LOG_DEBUG(),
+		LogTag:       "test",
+	})
+	assert.NoError(t, err)
+
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for j := range 200 {
+				logger.Info("worker %d message %d", id, j)
+			}
+		}(i)
+	}
+
+	// Destroy concurrently from multiple goroutines while writers are still active.
+	var destroyWg sync.WaitGroup
+	for range 3 {
+		destroyWg.Add(1)
+		go func() {
+			defer destroyWg.Done()
+			assert.NoError(t, logger.Destroy())
+		}()
+	}
+
+	destroyWg.Wait()
+	wg.Wait()
+
+	// Post-destroy log calls and extra Destroy calls must be safe no-ops.
+	logger.Crit("after destroy")
+	assert.NoError(t, logger.Destroy())
+}
+
+func TestBaseLoggerInitWithInvalidLevelDoesNotBlock(t *testing.T) {
+	logFile := filepath.Join(t.TempDir(), "invalid_level.log")
+	logger, err := newBaseLogger(LogFileConfig{
+		LogFile:      logFile,
+		LogSize:      1024 * 1024,
+		LogFileCount: 2,
+		LogLevel:     common.ELogLevel.INVALID(),
+		LogTag:       "test",
+	})
+	assert.NoError(t, err)
+	assert.Equal(t, common.ELogLevel.LOG_DEBUG(), logger.GetLogLevel())
+	assert.NoError(t, logger.Destroy())
+}

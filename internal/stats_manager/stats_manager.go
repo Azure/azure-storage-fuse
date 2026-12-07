@@ -19,9 +19,12 @@ import (
 )
 
 type StatsCollector struct {
-	channel    chan ChannelMsg
-	workerDone sync.WaitGroup
-	compIdx    int
+	channel     chan ChannelMsg
+	chMu        sync.RWMutex
+	closed      bool
+	destroyOnce sync.Once
+	workerDone  sync.WaitGroup
+	compIdx     int
 }
 
 type PipeMsg struct {
@@ -105,58 +108,82 @@ func (sc *StatsCollector) Init() {
 }
 
 func (sc *StatsCollector) Destroy() {
-	if common.MonitorBfs() {
+	if sc == nil {
+		return
+	}
+	sc.destroyOnce.Do(func() {
+		sc.chMu.Lock()
+		sc.closed = true
+		if sc.channel == nil {
+			sc.chMu.Unlock()
+			return
+		}
 		close(sc.channel)
+		sc.chMu.Unlock()
 		sc.workerDone.Wait()
+	})
+}
+
+func (sc *StatsCollector) enqueue(msg ChannelMsg) {
+	if sc == nil {
+		return
+	}
+	sc.chMu.RLock()
+	defer sc.chMu.RUnlock()
+	if sc.closed || sc.channel == nil {
+		return
+	}
+	select {
+	case sc.channel <- msg:
+	default:
+		// Channel is full: drop one oldest entry and retry without blocking the caller.
+		select {
+		case <-sc.channel:
+		default:
+		}
+		select {
+		case sc.channel <- msg:
+		default:
+		}
 	}
 }
 
 func (sc *StatsCollector) PushEvents(op string, path string, mp map[string]any) {
-	if common.MonitorBfs() {
-		event := Events{
-			Timestamp: time.Now().Format(time.RFC3339),
-			Operation: op,
-			Path:      path,
-		}
-
-		if mp != nil {
-			event.Value = make(map[string]any)
-			maps.Copy(event.Value, mp)
-		}
-
-		// check if the channel is full
-		if len(sc.channel) == cap(sc.channel) {
-			// remove the first element from the channel
-			<-sc.channel
-		}
-
-		sc.channel <- ChannelMsg{
-			IsEvent: true,
-			CompMsg: event,
-		}
+	if sc == nil || !common.MonitorBfs() {
+		return
 	}
+	event := Events{
+		Timestamp: time.Now().Format(time.RFC3339),
+		Operation: op,
+		Path:      path,
+	}
+
+	if mp != nil {
+		event.Value = make(map[string]any)
+		maps.Copy(event.Value, mp)
+	}
+
+	sc.enqueue(ChannelMsg{
+		IsEvent: true,
+		CompMsg: event,
+	})
 }
 
 func (sc *StatsCollector) UpdateStats(op string, key string, val any) {
-	if common.MonitorBfs() {
-		st := Stats{
-			Timestamp: time.Now().Format(time.RFC3339),
-			Operation: op,
-			Key:       key,
-			Value:     val,
-		}
-
-		// check if the channel is full
-		if len(sc.channel) == cap(sc.channel) {
-			// remove the first element from the channel
-			<-sc.channel
-		}
-
-		sc.channel <- ChannelMsg{
-			IsEvent: false,
-			CompMsg: st,
-		}
+	if sc == nil || !common.MonitorBfs() {
+		return
 	}
+	st := Stats{
+		Timestamp: time.Now().Format(time.RFC3339),
+		Operation: op,
+		Key:       key,
+		Value:     val,
+	}
+
+	sc.enqueue(ChannelMsg{
+		IsEvent: false,
+		CompMsg: st,
+	})
 }
 
 func (sc *StatsCollector) statsDumper() {

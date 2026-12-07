@@ -31,8 +31,12 @@ type LogFileConfig struct {
 }
 
 type BaseLogger struct {
-	channel    chan (string)
-	workerDone sync.WaitGroup
+	channel     chan (string)
+	chMu        sync.RWMutex
+	closed      bool
+	destroyOnce sync.Once
+	destroyErr  error
+	workerDone  sync.WaitGroup
 
 	logger        *log.Logger
 	logFileHandle io.WriteCloser
@@ -173,7 +177,7 @@ func (l *BaseLogger) init() error {
 		}
 	}
 	if l.fileConfig.LogLevel == common.ELogLevel.INVALID() {
-		l.SetLogLevel(common.ELogLevel.LOG_DEBUG())
+		l.fileConfig.LogLevel = common.ELogLevel.LOG_DEBUG()
 	}
 	if l.fileConfig.LogSize == 0 {
 		l.SetMaxLogSize(common.DefaultMaxLogFileSize)
@@ -210,21 +214,27 @@ func (l *BaseLogger) init() error {
 }
 
 func (l *BaseLogger) Destroy() error {
-	close(l.channel)
-	l.workerDone.Wait()
+	l.destroyOnce.Do(func() {
+		l.chMu.Lock()
+		l.closed = true
+		if l.channel != nil {
+			close(l.channel)
+		}
+		l.chMu.Unlock()
 
-	// wait for any in-flight async compression to finish before closing the handle
-	l.compressWg.Wait()
+		l.workerDone.Wait()
 
-	// Never close os.Stdout/os.Stderr; the descriptors are owned by the process.
-	if l.streamOutput {
-		return nil
-	}
+		// wait for any in-flight async compression to finish before closing the handle
+		l.compressWg.Wait()
 
-	if err := l.logFileHandle.Close(); err != nil {
-		return err
-	}
-	return nil
+		// Never close os.Stdout/os.Stderr; the descriptors are owned by the process.
+		if l.streamOutput || l.logFileHandle == nil {
+			return
+		}
+
+		l.destroyErr = l.logFileHandle.Close()
+	})
+	return l.destroyErr
 }
 
 // logEvent : Enqueue the log to the channel
@@ -250,7 +260,13 @@ func (l *BaseLogger) logEvent(lvl string, format string, args ...any) {
 		msg = fmt.Sprintf("%s%s", base, remaining)
 	}
 
+	l.chMu.RLock()
+	if l.closed || l.channel == nil {
+		l.chMu.RUnlock()
+		return
+	}
 	l.channel <- msg
+	l.chMu.RUnlock()
 }
 
 // logDumper : logEvent just enqueues an event in the channel, this thread dumps that log to the file
