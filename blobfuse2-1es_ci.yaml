@@ -129,6 +129,19 @@ extends:
             displayName: 'File cache loopback mount E2E'
             workingDirectory: $(WORK_DIR)
 
+          # Run the libfuse worker thread tests and benchmarks with every libfuse version from 3.10.5 (Ubuntu 22.04) to
+          # 3.18.2 (Ubuntu 26.04), built from source, see test/scripts/libfuse_runtime_matrix.sh. The worker threads of a
+          # mount depend on the libfuse it loads: these agents have libfuse 3.10, which starts them on demand, so the
+          # cap of libfuse 3.12 and later that starved mounts on Ubuntu 24.04 (issue #2513) shows only with the others.
+          # Fails if a test fails with any version, or if the latency-bound read throughput of a version is below half
+          # of the best version's.
+          - script: |
+              OUT_DIR="$(Agent.TempDirectory)/libfuse-runtimes" CACHE_DIR="$(Agent.TempDirectory)/libfuse-cache" \
+                test/scripts/libfuse_runtime_matrix.sh
+            displayName: 'libfuse worker threads with libfuse 3.10 to 3.18'
+            condition: and(succeeded(), eq(variables['distro_version'], 'ubuntu_22_x86'))
+            workingDirectory: $(WORK_DIR)
+
           # Compare the libfuse read/write callback benchmarks with the base of the change, and fail if they got
           # slower by more than 10%, see test/scripts/libfuse_bench_compare.sh. Runs only for changes to libfuse or
           # its dependencies. A change that accepts a measured regression on purpose says so with

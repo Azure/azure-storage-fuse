@@ -46,7 +46,9 @@ type Libfuse struct {
 	directIO                bool
 	umask                   uint32
 	disableKernelCache      bool
-	maxBackground           uint32 // libfuse max_background: max pending background requests
+	maxFuseThreads          uint32 // max-fuse-threads: most libfuse worker threads, see "Worker threads"
+	workerCap               bool   // the loaded libfuse caps its worker threads (libfuse 3.12 and later), see "Worker threads"
+	maxBackground           uint32 // kernel max_background: most background requests in flight, see backgroundLimit
 	kernelListCacheTtlInSec uint32
 	kernelListCacheTracker  *kernelListCacheTracker
 }
@@ -68,9 +70,7 @@ type LibfuseOptions struct {
 	nonEmptyMount           bool   `config:"nonempty" yaml:"nonempty,omitempty"`
 	Uid                     uint32 `config:"uid" yaml:"uid,omitempty"`
 	Gid                     uint32 `config:"gid" yaml:"gid,omitempty"`
-	// MaxBackground is exposed via config as "max-fuse-threads" for backward compatibility.
-	// Internally renamed to reflect it maps to libfuse max_background (pending I/O requests, not threads).
-	MaxBackground           uint32 `config:"max-fuse-threads" yaml:"max-fuse-threads,omitempty"`
+	MaxFuseThreads          uint32 `config:"max-fuse-threads" yaml:"max-fuse-threads,omitempty"`
 	DirectIO                bool   `config:"direct-io" yaml:"direct-io,omitempty"`
 	Umask                   uint32 `config:"umask" yaml:"umask,omitempty"`
 	KernelListCacheTtlInSec uint32 `config:"kernel-list-cache-expiration-sec" yaml:"kernel-list-cache-expiration-sec,omitempty"`
@@ -82,9 +82,42 @@ const defaultAttrExpiration = 120
 const defaultNegativeEntryExpiration = 120
 const defaultKernelListCacheTtlInSec = 120
 
-// defaultMaxBackground is the libfuse max_background parameter default (max pending requests, not threads)
-// It controls how many async I/O requests the FUSE kernel module keeps outstanding to FUSE userspace.
-const defaultMaxBackground = 128
+/*
+Worker threads
+
+libfuse serves each request on a worker thread, which a blobfuse2 callback keeps busy for as long as its storage calls
+take. fuse2 and libfuse up to 3.11 start another worker whenever all of them are busy. libfuse 3.12 and later start at
+most max_threads workers, 10 unless "-o max_threads" sets it. Ten are too few for blobfuse2: a few uploads waiting for
+bandwidth could occupy them all, and every other request, even a stat, waited behind them (issue #2513).
+
+So with libfuse 3.12 and later, populateFuseArgs passes max-fuse-threads as "-o max_threads", and backgroundLimit keeps
+the kernel's limit on background requests below it. Older libfuse rejects the option as unknown, so it is passed only
+to 3.12 and later. The fuse_main() of upstream libfuse 3.12.0 to 3.14.0 parses the option but ignores it, fixed in
+3.14.1 (libfuse commit ab5ca07af0). Debian 12 and Ubuntu 24.04 ship 3.14.0 with that fix; with an unpatched build of
+those versions, a mount keeps 10 workers.
+*/
+
+// defaultMaxFuseThreads is the default of max-fuse-threads, the most worker threads that libfuse 3.12 and later start.
+// Workers are started only when all others are busy, so an idle mount has few of them. libfuse keeps a worker once it
+// started, with a request buffer of max_write (1 MiB), which a write fills: about 140 MB for 128 workers.
+const defaultMaxFuseThreads = 128
+
+// maxFuseThreadsLimit bounds max-fuse-threads. It is libfuse's own bound on worker thread settings
+// (FUSE_LOOP_MT_MAX_THREADS), far more threads than a mount can use.
+const maxFuseThreadsLimit = 100000
+
+// backgroundLimit returns the kernel's max_background for a mount with maxThreads workers. The kernel sends readahead,
+// writeback and asynchronous direct I/O as background requests, which no thread waits for, and keeps at most
+// max_background of them in flight. When libfuse caps its workers (workerCap), the limit is 3/4 of them: background
+// requests stuck in a slow storage call then cannot occupy every worker, and the others still serve the synchronous
+// requests that applications wait for, such as lookup, getattr and open (issue #2513). Without a cap, libfuse starts
+// workers on demand, and the limit is maxThreads, as it was before max-fuse-threads capped the workers.
+func backgroundLimit(maxThreads uint32, workerCap bool) uint32 {
+	if !workerCap {
+		return maxThreads
+	}
+	return max(maxThreads*3/4, 1)
+}
 
 var fuseFS *Libfuse
 
@@ -249,10 +282,15 @@ func (lf *Libfuse) Validate(opt *LibfuseOptions) error {
 	}
 
 	if config.IsSet(compName + ".max-fuse-threads") {
-		lf.maxBackground = opt.MaxBackground
+		lf.maxFuseThreads = opt.MaxFuseThreads
 	} else {
-		lf.maxBackground = defaultMaxBackground
+		lf.maxFuseThreads = defaultMaxFuseThreads
 	}
+	if lf.maxFuseThreads < 1 || lf.maxFuseThreads > maxFuseThreadsLimit {
+		return fmt.Errorf("max-fuse-threads must be between 1 and %d, not %d", maxFuseThreadsLimit, lf.maxFuseThreads)
+	}
+	lf.workerCap = workerCapSupported()
+	lf.maxBackground = backgroundLimit(lf.maxFuseThreads, lf.workerCap)
 
 	log.Info("Libfuse::Validate : UID %v, GID %v", lf.ownerUID, lf.ownerGID)
 
@@ -345,8 +383,8 @@ func (lf *Libfuse) Configure(_ bool) error {
 		lf.traceEnable = false
 	}
 
-	log.Crit("Libfuse::Configure : read-only %t, allow-other %t, allow-root %t, default-perm %d, entry-timeout %d, attr-time %d, negative-timeout %d, ignore-open-flags %t, nonempty %t, direct_io %t, max_background %d, fuse-trace %t, extension %s, disable-writeback-cache %t, dirPermission %v, mountPath %v, umask %v, disableKernelCache %v, kernelListCacheExpirationSec %v",
-		lf.readOnly, lf.allowOther, lf.allowRoot, lf.filePermission, lf.entryExpiration, lf.attributeExpiration, lf.negativeTimeout, lf.ignoreOpenFlags, lf.nonEmptyMount, lf.directIO, lf.maxBackground, lf.traceEnable, lf.extensionPath, lf.disableWritebackCache, lf.dirPermission, lf.mountPath, lf.umask, lf.disableKernelCache, lf.kernelListCacheTtlInSec)
+	log.Crit("Libfuse::Configure : read-only %t, allow-other %t, allow-root %t, default-perm %d, entry-timeout %d, attr-time %d, negative-timeout %d, ignore-open-flags %t, nonempty %t, direct_io %t, max-fuse-threads %d, worker-threads-capped %t, max_background %d, fuse-trace %t, extension %s, disable-writeback-cache %t, dirPermission %v, mountPath %v, umask %v, disableKernelCache %v, kernelListCacheExpirationSec %v",
+		lf.readOnly, lf.allowOther, lf.allowRoot, lf.filePermission, lf.entryExpiration, lf.attributeExpiration, lf.negativeTimeout, lf.ignoreOpenFlags, lf.nonEmptyMount, lf.directIO, lf.maxFuseThreads, lf.workerCap, lf.maxBackground, lf.traceEnable, lf.extensionPath, lf.disableWritebackCache, lf.dirPermission, lf.mountPath, lf.umask, lf.disableKernelCache, lf.kernelListCacheTtlInSec)
 
 	return nil
 }

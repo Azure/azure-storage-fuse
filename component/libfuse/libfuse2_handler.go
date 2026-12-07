@@ -146,6 +146,11 @@ func (lf *Libfuse) initFuse() error {
 	return nil
 }
 
+// workerCapSupported reports whether libfuse caps its worker threads. fuse2 starts them on demand.
+func workerCapSupported() bool {
+	return false
+}
+
 // populateFuseArgs adds the libfuse arguments for start_fuse to args. It returns the error of fuse_opt_add_arg if an
 // argument cannot be added, and 0 otherwise.
 func populateFuseArgs(opts *C.fuse_options_t, args *C.fuse_args_t) C.int {
@@ -256,7 +261,8 @@ func libfuse2_init(conn *C.fuse_conn_info_t) (res unsafe.Pointer) {
 		conn.want |= C.FUSE_CAP_SPLICE_WRITE
 	}
 
-	// Max background requests on the fuse layer
+	// Most background requests (readahead, writeback) in flight. fuse2 starts workers on demand, so this is
+	// max-fuse-threads, see backgroundLimit.
 	conn.max_background = C.uint(fuseFS.maxBackground)
 
 	// While reading a file let kernel do readahed for better perf
