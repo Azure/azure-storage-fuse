@@ -157,6 +157,34 @@ func (suite *libfuseTestSuite) TestLibfuseVersionAtLeast() {
 	}
 }
 
+func (suite *libfuseTestSuite) TestConfigureWritebackCache() {
+	defer suite.cleanupTest()
+	for _, tc := range []struct {
+		name             string
+		readOnly         bool
+		directIO         bool
+		disableWriteback bool
+		capable          C.uint
+		initialWant      C.uint
+		want             C.uint
+	}{
+		{name: "read-write enables writeback", capable: C.FUSE_CAP_WRITEBACK_CACHE, want: C.FUSE_CAP_WRITEBACK_CACHE},
+		{name: "read-only clears writeback", readOnly: true, capable: C.FUSE_CAP_WRITEBACK_CACHE, initialWant: C.FUSE_CAP_WRITEBACK_CACHE},
+		{name: "direct IO skips writeback", directIO: true, capable: C.FUSE_CAP_WRITEBACK_CACHE},
+		{name: "explicit opt-out skips writeback", disableWriteback: true, capable: C.FUSE_CAP_WRITEBACK_CACHE},
+		{name: "kernel lacks writeback support"},
+	} {
+		suite.Run(tc.name, func() {
+			suite.libfuse.readOnly = tc.readOnly
+			suite.libfuse.directIO = tc.directIO
+			suite.libfuse.disableWritebackCache = tc.disableWriteback
+			conn := C.fuse_conn_info_t{capable: tc.capable, want: tc.initialWant}
+			suite.libfuse.configureWritebackCache(&conn)
+			suite.Equal(tc.want, conn.want)
+		})
+	}
+}
+
 func testMkDir(suite *libfuseTestSuite) {
 	defer suite.cleanupTest()
 	name := "path"
@@ -839,6 +867,24 @@ func testOpenAppendFlagDisableWritebackCache(suite *libfuseTestSuite) {
 
 	err = libfuse_open(path, info)
 	suite.assert.Equal(C.int(0), err)
+}
+
+func (suite *libfuseTestSuite) TestOpenReadOnlyWithAppendFlag() {
+	defer suite.cleanupTest()
+	suite.libfuse.readOnly = true
+	suite.libfuse.ignoreOpenFlags = false
+
+	path := C.CString("/path")
+	defer C.free(unsafe.Pointer(path))
+	info := &C.fuse_file_info_t{flags: C.O_RDONLY | C.O_APPEND}
+	handle := handlemap.NewHandle("path")
+	suite.mock.EXPECT().OpenFile(internal.OpenFileOptions{
+		Name: "path", Flags: C.O_RDONLY, Mode: fs.FileMode(suite.libfuse.filePermission),
+	}).Return(handle, nil)
+
+	suite.Require().Zero(libfuse_open(path, info))
+	suite.mock.EXPECT().ReleaseFile(internal.ReleaseFileOptions{Handle: handle}).Return(nil)
+	suite.assert.Zero(libfuse_release(path, info))
 }
 
 func testOpenAppendFlagIgnoreAppendFlag(suite *libfuseTestSuite) {

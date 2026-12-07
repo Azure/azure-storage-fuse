@@ -641,6 +641,10 @@ func libfuse_open(path *C.char, fi *C.fuse_file_info_t) C.int {
 		fi.flags = fi.flags &^ C.O_SYNC
 		fi.flags = fi.flags &^ C.__O_DIRECT
 	}
+	// O_APPEND has no effect on reads but makes block_cache prepare for writes.
+	if fuseFS.readOnly && fi.flags&C.O_ACCMODE == C.O_RDONLY {
+		fi.flags &^= C.O_APPEND
+	}
 
 	handle, err := fuseFS.NextComponent().OpenFile(
 		internal.OpenFileOptions{

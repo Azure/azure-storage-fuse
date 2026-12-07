@@ -44,7 +44,7 @@ components:
   - file_cache
   - loopbackfs
 libfuse:
-  direct-io: true
+  direct-io: %t
   attribute-expiration-sec: 0
   entry-expiration-sec: 0
   negative-entry-expiration-sec: 0
@@ -61,7 +61,7 @@ loopbackfs:
 // reused names. Every close and rename queues local cache cleanup. The test fails if file operations
 // stop making progress, and reports the hung daemon's file-cache goroutines.
 func TestFileCacheCloseRenameDoesNotHang(t *testing.T) {
-	m := mountLoopback(t)
+	m := mountLoopback(t, true)
 
 	w := &workload{root: m.dir, stable: filepath.Join(m.dir, "stable"), stop: make(chan struct{})}
 	if err := os.WriteFile(w.stable, []byte(stableData), 0644); err != nil {
@@ -103,6 +103,30 @@ func TestFileCacheCloseRenameDoesNotHang(t *testing.T) {
 		t.Error(err)
 	}
 	t.Logf("completed %d file operations in %v", w.progress.Load(), *runDuration)
+}
+
+func TestReadOnlyMountRefreshesFileSize(t *testing.T) {
+	m := mountLoopback(t, false, "--read-only")
+	backendPath := filepath.Join(m.storage, "data")
+	mountPath := filepath.Join(m.dir, "data")
+	if err := os.WriteFile(backendPath, []byte("short"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	checkSize := func(want int64) {
+		t.Helper()
+		info, err := os.Stat(mountPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Size() != want {
+			t.Fatalf("stat through read-only mount: got %d bytes, want %d", info.Size(), want)
+		}
+	}
+	checkSize(5)
+	if err := os.Truncate(backendPath, 20); err != nil {
+		t.Fatal(err)
+	}
+	checkSize(20)
 }
 
 type workload struct {
@@ -271,6 +295,7 @@ func writeSynced(path string, data []byte) error {
 
 type loopbackMount struct {
 	dir        string
+	storage    string
 	output     string
 	log        string
 	fusermount string
@@ -279,7 +304,7 @@ type loopbackMount struct {
 }
 
 // mountLoopback runs blobfuse2 in the foreground over a temporary loopbackfs directory.
-func mountLoopback(t *testing.T) *loopbackMount {
+func mountLoopback(t *testing.T, directIO bool, mountArgs ...string) *loopbackMount {
 	t.Helper()
 	if _, err := os.Stat("/dev/fuse"); err != nil {
 		t.Skipf("FUSE is not available: %v", err)
@@ -304,19 +329,20 @@ func mountLoopback(t *testing.T) *loopbackMount {
 	}
 	m := &loopbackMount{
 		dir:        filepath.Join(base, "mnt"),
+		storage:    filepath.Join(base, "storage"),
 		output:     filepath.Join(base, "blobfuse2.out"),
 		log:        filepath.Join(base, "blobfuse2.log"),
 		fusermount: fusermount,
 		exited:     make(chan struct{}),
 	}
-	cache, storage := filepath.Join(base, "cache"), filepath.Join(base, "storage")
-	for _, dir := range []string{m.dir, cache, storage} {
+	cache := filepath.Join(base, "cache")
+	for _, dir := range []string{m.dir, cache, m.storage} {
 		if err := os.Mkdir(dir, 0755); err != nil {
 			t.Fatal(err)
 		}
 	}
 	configPath := filepath.Join(base, "config.yaml")
-	config := fmt.Sprintf(configTemplate, m.log, cache, storage)
+	config := fmt.Sprintf(configTemplate, m.log, directIO, cache, m.storage)
 	if err := os.WriteFile(configPath, []byte(config), 0644); err != nil {
 		t.Fatal(err)
 	}
@@ -325,7 +351,8 @@ func mountLoopback(t *testing.T) *loopbackMount {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m.cmd = exec.Command(bin, "mount", m.dir, "--config-file="+configPath, "--foreground=true", "--disable-version-check=true")
+	args := append([]string{"mount", m.dir, "--config-file=" + configPath, "--foreground=true", "--disable-version-check=true"}, mountArgs...)
+	m.cmd = exec.Command(bin, args...)
 	m.cmd.Stdout, m.cmd.Stderr = out, out
 	m.cmd.Env = append(os.Environ(), "GOTRACEBACK=all")
 	if err := m.cmd.Start(); err != nil {
