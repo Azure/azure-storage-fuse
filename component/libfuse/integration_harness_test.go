@@ -18,6 +18,8 @@ import (
 	"github.com/Azure/azure-storage-fuse/v2/common/config"
 	"github.com/Azure/azure-storage-fuse/v2/common/log"
 	"github.com/Azure/azure-storage-fuse/v2/internal"
+
+	"github.com/stretchr/testify/assert"
 )
 
 // integrationHarness manages a live FUSE mount for integration tests.
@@ -179,10 +181,36 @@ func allowOtherUnavailable(lf *Libfuse) string {
 		return ""
 	}
 	data, _ := os.ReadFile("/etc/fuse.conf")
-	for _, line := range strings.Split(string(data), "\n") {
-		if strings.TrimSpace(line) == "user_allow_other" {
-			return ""
-		}
+	if fuseConfAllowsOther(string(data)) {
+		return ""
 	}
 	return "allow-other requires root or 'user_allow_other' in /etc/fuse.conf"
+}
+
+// fuseConfAllowsOther reports whether conf, the contents of /etc/fuse.conf, enables user_allow_other. As fusermount3
+// does, it ignores what follows a '#' and the white space around a directive.
+func fuseConfAllowsOther(conf string) bool {
+	for _, line := range strings.Split(conf, "\n") {
+		directive, _, _ := strings.Cut(line, "#")
+		if strings.TrimSpace(directive) == "user_allow_other" {
+			return true
+		}
+	}
+	return false
+}
+
+// TestFuseConfAllowsOther checks that the harness reads /etc/fuse.conf as fusermount3 does
+func TestFuseConfAllowsOther(t *testing.T) {
+	for _, tc := range []struct {
+		conf   string
+		allows bool
+	}{
+		{"user_allow_other\n", true},
+		{"mount_max = 1000\n\tuser_allow_other  \n", true},
+		{"user_allow_other # shared mounts\n", true},
+		{"#user_allow_other\n", false},
+		{"", false},
+	} {
+		assert.Equal(t, tc.allows, fuseConfAllowsOther(tc.conf), "%q", tc.conf)
+	}
 }

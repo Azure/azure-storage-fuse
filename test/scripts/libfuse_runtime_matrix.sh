@@ -218,12 +218,15 @@ for version in $versions; do
 done
 unset LD_LIBRARY_PATH
 
-# Median of every benchmark metric per version, and the versions whose throughput is below min_ratio of the best
+# Median of every benchmark metric per version, and the versions whose throughput is missing or below min_ratio of the
+# best
 if ! python3 - "$out_dir" "$min_ratio" $versions <<'EOF' | tee "$out_dir/summary.txt"; then
 import collections, re, statistics, sys
 
 out_dir, min_ratio, versions = sys.argv[1], float(sys.argv[2]), sys.argv[3:]
 throughput = {"reads/s", "MiB/s"}
+# Checked even without results, so that a benchmark that was skipped, renamed or not run fails instead of passing
+required = {("LatencyBoundReads/direct", "reads/s"), ("LatencyBoundReads/buffered", "MiB/s")}
 # BenchmarkLatencyBoundReads/direct-32   14025   84782 ns/op   128.0 reads-in-flight   11795 reads/s
 result = re.compile(r"^Benchmark(\S+?)(-\d+)?\s+\d+\s+(.+)$")
 samples = collections.defaultdict(list)  # (benchmark, metric, version) -> values
@@ -239,7 +242,7 @@ for version in versions:
             except ValueError:
                 pass
 
-rows = sorted({(name, metric) for name, metric, _ in samples if metric not in ("ns/op", "B/op", "allocs/op")})
+rows = sorted(required | {(name, metric) for name, metric, _ in samples if metric not in ("ns/op", "B/op", "allocs/op")})
 print(f"{'benchmark':32} {'metric':16}" + "".join(f"{v:>12}" for v in versions))
 slow = []
 for name, metric in rows:
@@ -250,13 +253,14 @@ for name, metric in rows:
         slow += [f"{name} {metric} with libfuse {v}: {m:.1f}, below {min_ratio} of {best:.1f}"
                  for v, m in medians.items() if m < min_ratio * best]
     elif metric in throughput:
-        slow.append(f"{name} {metric}: no result for every libfuse version")
+        missing = " ".join(v for v in versions if v not in medians)
+        slow.append(f"{name} {metric}: no result with libfuse {missing}")
 
 if slow:
-    print("\nThroughput too low:\n" + "\n".join(slow))
+    print("\nThroughput too low or missing:\n" + "\n".join(slow))
     sys.exit(1)
 EOF
-    failed+=("throughput differs too much between libfuse versions")
+    failed+=("throughput is missing or differs too much between libfuse versions")
 fi
 
 echo "Results are in $out_dir"
