@@ -17,6 +17,7 @@ import (
 	"github.com/Azure/azure-storage-fuse/v2/common"
 	"github.com/Azure/azure-storage-fuse/v2/common/config"
 
+	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/suite"
 )
 
@@ -222,6 +223,28 @@ func (suite *libfuseTestSuite) TestMaxFuseThreads() {
 		suite.Require().NoError(config.ReadConfigFromReader(strings.NewReader("libfuse:\n  max-fuse-threads: " + maxThreads + "\n")))
 		err := NewLibfuseComponent().Configure(true)
 		suite.assert.ErrorContains(err, "max-fuse-threads must be between 1 and 100000", maxThreads)
+	}
+}
+
+// TestMaxFuseThreadsFlag checks that the --max-fuse-threads mount flag sets max-fuse-threads, also over the config file,
+// for mounts configured only on the command line, such as those of the Azure Blob CSI driver
+func (suite *libfuseTestSuite) TestMaxFuseThreadsFlag() {
+	defer suite.cleanupTest()
+	// The mount command parses the flags of the components the same way, see config.AttachToFlagSet in cmd/mount.go
+	flags := pflag.NewFlagSet("mount", pflag.ContinueOnError)
+	config.AttachToFlagSet(flags)
+	flag := flags.Lookup("max-fuse-threads")
+	suite.Require().NotNil(flag, "no --max-fuse-threads flag")
+	suite.T().Cleanup(func() {
+		flag.Changed = false
+		_ = flag.Value.Set(flag.DefValue)
+	})
+	suite.Require().NoError(flags.Parse([]string{"--max-fuse-threads=16"}))
+
+	for _, cfg := range []string{emptyConfig, "libfuse:\n  max-fuse-threads: 64\n"} {
+		suite.cleanupTest()
+		suite.setupTestHelper(cfg)
+		suite.assert.Equal(uint32(16), suite.libfuse.maxFuseThreads, cfg)
 	}
 }
 

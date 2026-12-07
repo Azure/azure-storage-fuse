@@ -5,6 +5,7 @@ This release includes all changes of [2.5.7-preview.1](https://github.com/Azure/
 - With libfuse 3.12 and later, `max-fuse-threads` in the `libfuse` section now sets the maximum number of libfuse threads (default 128), and the kernel's `max_background`, the number of background reads and writes in flight, to 3/4 of it (96 by default). It used to set only `max_background`. Each thread that has served a write keeps a 1 MiB buffer, up to about 140 MB with 128 threads, so lower `max-fuse-threads` on systems with little memory. With older libfuse and fuse2, it still sets only `max_background`. ([Issue #2513](https://github.com/Azure/azure-storage-fuse/issues/2513), [PR #2530](https://github.com/Azure/azure-storage-fuse/pull/2530))
 
 **Features**
+- Add the `--max-fuse-threads` mount option, which sets `libfuse.max-fuse-threads` on the command line, for example in the mount options of the Azure Blob CSI driver. ([PR #2531](https://github.com/Azure/azure-storage-fuse/pull/2531))
 
 **Bug Fixes**
 - Fix mounts on libfuse 3.12 and later, such as Ubuntu 24.04 and 26.04, Debian 12, RHEL 10 and Azure Linux 3.0, serving at most 10 requests at a time. While writes waited for slow uploads, `ls`, `stat` and reads of other files stalled for seconds to minutes. Workloads with many parallel reads could be several times slower than on Ubuntu 22.04. ([Issue #2513](https://github.com/Azure/azure-storage-fuse/issues/2513), [PR #2530](https://github.com/Azure/azure-storage-fuse/pull/2530))
