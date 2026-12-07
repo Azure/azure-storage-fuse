@@ -60,14 +60,16 @@ declare -A ninja_zip=(
     [aarch64]="ninja-linux-aarch64.zip 5c25c6570b0155e95fce5918cb95f1ad9870df5768653afe128db822301a05a1"
 )
 
-# Unmount what the tests left mounted if they were killed, for example by -test.timeout
-mounts_before="$(awk '$5 ~ "^/tmp/blobfuse-integration-" {print $5}' /proc/self/mountinfo)"
+# The tests mount in a directory of their own, the TMPDIR they get below, so that the cleanup can unmount what they left
+# mounted if they were killed, for example by -test.timeout, without touching the mounts of other test runs
+mount_dir="$(mktemp -d --tmpdir libfuse-runtimes.XXXXXX)"
+mount_dir="$(cd "$mount_dir" && pwd -P)"
 cleanup() {
-    for mount in $(awk '$5 ~ "^/tmp/blobfuse-integration-" {print $5}' /proc/self/mountinfo); do
-        if ! grep -qxF "$mount" <<< "$mounts_before"; then
-            fusermount3 -u -z "$mount" || true
-        fi
+    for mount in $(awk -v dir="$mount_dir/" 'index($5, dir) == 1 {print $5}' /proc/self/mountinfo); do
+        fusermount3 -u -z "$mount" || true
     done
+    # --one-file-system: never delete files through a mount that could not be unmounted
+    rm -rf --one-file-system "$mount_dir"
 }
 trap cleanup EXIT
 
@@ -191,7 +193,7 @@ for version in $versions; do
     export LD_LIBRARY_PATH="$cache_dir/$version/lib"
 
     echo "=== libfuse $version: tests"
-    if ! "$binary" -test.run '^TestWorkerThreadsIntegration$' -test.v -test.count 1 -test.timeout 10m 2>&1 |
+    if ! TMPDIR="$mount_dir" "$binary" -test.run '^TestWorkerThreadsIntegration$' -test.v -test.count 1 -test.timeout 10m 2>&1 |
         tee "$out_dir/$version-tests.txt"; then
         failed+=("libfuse $version: tests failed")
     elif grep -q -- '--- SKIP' "$out_dir/$version-tests.txt"; then
@@ -200,7 +202,7 @@ for version in $versions; do
 
     echo "=== libfuse $version: benchmarks"
     # libfuse logs to stderr, which is kept apart so that it cannot break up the result lines of the benchmarks
-    if ! "$binary" -test.run '^$' -test.bench '^BenchmarkLatencyBoundReads$' -test.count "$count" -test.timeout 20m \
+    if ! TMPDIR="$mount_dir" "$binary" -test.run '^$' -test.bench '^BenchmarkLatencyBoundReads$' -test.count "$count" -test.timeout 20m \
         2> "$out_dir/$version-bench-stderr.txt" | tee "$out_dir/$version-bench.txt"; then
         failed+=("libfuse $version: benchmarks failed")
     fi

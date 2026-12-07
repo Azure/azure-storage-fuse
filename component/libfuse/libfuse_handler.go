@@ -137,7 +137,9 @@ func (lf *Libfuse) initFuse() error {
 	C.set_root_uid_gid(opts.uid, opts.gid)
 
 	if lf.workerCap {
-		log.Info("Libfuse::initFuse : Mounting with fuse3 library %s, at most %d worker threads", libfuseVersion(), lf.maxFuseThreads)
+		// Upstream libfuse 3.12.0 to 3.14.0 ignore max_threads, and the version does not tell whether a distribution
+		// added the fix (see "Worker threads" in libfuse.go), so this is the limit requested, not necessarily the one used
+		log.Info("Libfuse::initFuse : Mounting with fuse3 library %s, requested worker thread limit %d", libfuseVersion(), lf.maxFuseThreads)
 	} else {
 		log.Info("Libfuse::initFuse : Mounting with fuse3 library %s, which starts worker threads on demand", libfuseVersion())
 	}
@@ -150,7 +152,7 @@ func (lf *Libfuse) initFuse() error {
 	return nil
 }
 
-// workerCapSupported reports whether the loaded libfuse caps its worker threads at "-o max_threads", which
+// workerCapSupported reports whether the loaded libfuse caps its worker threads and accepts "-o max_threads", which
 // populateFuseArgs sets to max-fuse-threads: libfuse 3.12 and later do. See "Worker threads" in libfuse.go.
 func workerCapSupported() bool {
 	return libfuseVersionAtLeast(libfuseVersion(), 3, 12, 0)

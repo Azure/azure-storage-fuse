@@ -47,7 +47,7 @@ type Libfuse struct {
 	umask                   uint32
 	disableKernelCache      bool
 	maxFuseThreads          uint32 // max-fuse-threads: most libfuse worker threads, see "Worker threads"
-	workerCap               bool   // the loaded libfuse caps its worker threads at maxFuseThreads (libfuse 3.12 and later)
+	workerCap               bool   // the loaded libfuse caps its worker threads (libfuse 3.12 and later), see "Worker threads"
 	maxBackground           uint32 // kernel max_background: most background requests in flight, see backgroundLimit
 	kernelListCacheTtlInSec uint32
 	kernelListCacheTracker  *kernelListCacheTracker
