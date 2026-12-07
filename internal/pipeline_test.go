@@ -5,8 +5,10 @@ package internal
 
 import (
 	"context"
+	"errors"
 	"testing"
 
+	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/suite"
 )
@@ -110,6 +112,23 @@ func (s *pipelineTestSuite) TestStartStopCreateNewPipeline() {
 
 	err = p.Stop()
 	s.assert.NoError(err)
+}
+
+func (s *pipelineTestSuite) TestStartFailureDoesNotStartHigherComponents() {
+	ctrl := gomock.NewController(s.T())
+	fuse := NewMockComponent(ctrl)
+	cache := NewMockComponent(ctrl)
+	storage := NewMockComponent(ctrl)
+	startErr := errors.New("cache already in use")
+	fuse.EXPECT().SetNextComponent(cache)
+	cache.EXPECT().SetNextComponent(storage)
+	gomock.InOrder(
+		storage.EXPECT().Start(gomock.Any()).Return(nil),
+		cache.EXPECT().Start(gomock.Any()).Return(startErr),
+		storage.EXPECT().Stop().Return(nil),
+	)
+	p := &Pipeline{components: []Component{fuse, cache, storage}}
+	s.assert.ErrorIs(p.Start(context.Background()), startErr)
 }
 
 func (s *pipelineTestSuite) TestStreamToBlockCacheConfig() {

@@ -706,7 +706,9 @@ func (suite *mountTestSuite) TestCleanUpOnStartFlag() {
 	config.Set(comps[1]+".path", testPath2)
 	config.Set(comps[2]+".path", testPath3)
 
-	for i, comp := range comps {
+	// FileCache handles cleanup under its own directory lock.
+	for i := 1; i < len(comps); i++ {
+		comp := comps[i]
 		// Set up test component
 		testComponent := comp
 		options.Components = []string{testComponent}

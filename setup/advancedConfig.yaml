@@ -114,6 +114,7 @@ block_cache:
 # Disk cache related configuration
 file_cache:
   # Required
+  # Use a separate local cache directory per mount. A second process cannot use it while the first still holds it.
   path: <path to local disk cache>
 
   # Optional 

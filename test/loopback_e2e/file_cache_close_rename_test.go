@@ -7,6 +7,7 @@ package loopback_e2e
 
 import (
 	"bytes"
+	"context"
 	"flag"
 	"fmt"
 	"io"
@@ -127,6 +128,89 @@ func TestReadOnlyMountRefreshesFileSize(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkSize(20)
+}
+
+func TestDaemonMountRejectsBusyFileCache(t *testing.T) {
+	owner := mountLoopback(t, false)
+	base := filepath.Dir(owner.dir)
+	marker := filepath.Join(base, "cache", "cached")
+	if err := os.WriteFile(marker, []byte(stableData), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	second := &loopbackMount{dir: filepath.Join(t.TempDir(), "mnt"), fusermount: owner.fusermount}
+	if err := os.Mkdir(second.dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	work := t.TempDir()
+	pidPath := filepath.Join(work, strings.ReplaceAll(second.dir, "/", "_")+".pid")
+	t.Cleanup(func() {
+		if !second.mounted() {
+			return
+		}
+		if err := exec.Command(second.fusermount, "-u", second.dir).Run(); err != nil {
+			second.detach()
+		}
+		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); {
+			if _, err := os.Stat(pidPath); os.IsNotExist(err) {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Errorf("daemon did not release its PID file after unmounting %s", second.dir)
+	})
+	mount := func() ([]byte, error) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		return exec.CommandContext(ctx, *blobfuseBinary, "mount", second.dir,
+			"--config-file="+filepath.Join(base, "config.yaml"), "--default-working-dir="+work,
+			"--cleanup-on-start=true", "--disable-version-check=true", "--wait-for-mount=15s").CombinedOutput()
+	}
+
+	out, err := mount()
+	if err == nil || !strings.Contains(string(out), "is already in use") || second.mounted() {
+		t.Fatalf("expected cache ownership failure without a mount: %v\n%s", err, out)
+	}
+	if data, err := os.ReadFile(marker); err != nil || string(data) != stableData {
+		t.Fatalf("contending mount changed the live cache: %q, %v", data, err)
+	}
+
+	owner.unmount()
+	pidFile, err := os.OpenFile(pidPath, os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pidFile.Close()
+	if err := syscall.Flock(int(pidFile.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Fatal(err)
+	}
+	pidInfo, err := pidFile.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err = mount()
+	if err == nil || !strings.Contains(string(out), "PID file is locked") || second.mounted() {
+		t.Fatalf("expected PID ownership failure without a mount: %v\n%s", err, out)
+	}
+	if info, err := os.Stat(pidPath); err != nil || !os.SameFile(pidInfo, info) {
+		t.Fatalf("contending mount replaced the locked PID file: %v", err)
+	}
+	if err := syscall.Flock(int(pidFile.Fd()), syscall.LOCK_UN); err != nil {
+		t.Fatal(err)
+	}
+	out, err = mount()
+	if err != nil || !second.mounted() {
+		t.Fatalf("replacement should mount once both locks are available: %v\n%s", err, out)
+	}
+	cache, err := os.Open(filepath.Join(base, "cache"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cache.Close()
+	if err := syscall.Flock(int(cache.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != syscall.EWOULDBLOCK {
+		t.Fatalf("daemon should still own its cache after the launcher exits; flock returned %v", err)
+	}
 }
 
 type workload struct {

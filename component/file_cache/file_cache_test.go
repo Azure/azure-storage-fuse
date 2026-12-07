@@ -31,10 +31,59 @@ import (
 
 	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 )
 
 var home_dir, _ = os.UserHomeDir()
+
+func TestFileCacheDirectoryOwnership(t *testing.T) {
+	require.NoError(t, log.SetDefaultLogger("silent", common.LogConfig{}))
+	t.Cleanup(config.ResetConfig)
+	path := t.TempDir()
+	alias := filepath.Join(t.TempDir(), "alias")
+	require.NoError(t, os.Symlink(path, alias))
+	newCache := func(cfg string) internal.Component {
+		t.Helper()
+		require.NoError(t, config.ReadConfigFromReader(strings.NewReader(cfg)))
+		fc := NewFileCacheComponent()
+		require.NoError(t, fc.Configure(true))
+		return fc
+	}
+	ctx := context.Background()
+	owner := newCache(fmt.Sprintf("file_cache:\n  path: %s\n", path))
+	require.NoError(t, owner.Start(ctx))
+	ownerRunning := true
+	t.Cleanup(func() {
+		if ownerRunning {
+			assert.NoError(t, owner.Stop())
+		}
+	})
+
+	marker := filepath.Join(path, "cached")
+	require.NoError(t, os.WriteFile(marker, []byte("old cache"), 0600))
+	for _, cfg := range []string{
+		fmt.Sprintf("cleanup-on-start: true\nfile_cache:\n  path: %s\n", path),
+		fmt.Sprintf("file_cache:\n  path: %s\n  cleanup-on-start: true\n", alias),
+	} {
+		contender := newCache(cfg)
+		require.ErrorIs(t, contender.Start(ctx), syscall.EWOULDBLOCK)
+		require.FileExists(t, marker)
+	}
+
+	require.NoError(t, owner.Stop())
+	ownerRunning = false
+	require.NoFileExists(t, marker)
+	require.NoError(t, os.WriteFile(marker, []byte("leftover"), 0600))
+
+	strict := newCache(fmt.Sprintf("file_cache:\n  path: %s\n", path))
+	require.ErrorContains(t, strict.Start(ctx), "temp directory not empty")
+	require.FileExists(t, marker)
+	replacement := newCache(fmt.Sprintf("file_cache:\n  path: %s\n  cleanup-on-start: true\n", alias))
+	require.NoError(t, replacement.Start(ctx))
+	t.Cleanup(func() { assert.NoError(t, replacement.Stop()) })
+	require.NoFileExists(t, marker)
+}
 
 type fileCacheTestSuite struct {
 	suite.Suite
@@ -91,6 +140,7 @@ func (suite *fileCacheTestSuite) SetupTest() {
 
 func (suite *fileCacheTestSuite) setupTestHelper(configuration string) {
 	suite.assert = assert.New(suite.T())
+	suite.stopComponents()
 	suite.configString = configuration
 
 	err := config.ReadConfigFromReader(strings.NewReader(configuration))
@@ -106,14 +156,19 @@ func (suite *fileCacheTestSuite) setupTestHelper(configuration string) {
 
 }
 
-func (suite *fileCacheTestSuite) cleanupTest() {
-	err := suite.loopback.Stop()
-	suite.assert.NoError(err)
-	err = suite.fileCache.Stop()
-	if err != nil {
-		panic(fmt.Sprintf("Unable to stop file cache [%s]", err.Error()))
+func (suite *fileCacheTestSuite) stopComponents() {
+	if suite.fileCache != nil {
+		suite.Require().NoError(suite.fileCache.Stop())
+		suite.fileCache = nil
 	}
+	if suite.loopback != nil {
+		suite.Require().NoError(suite.loopback.Stop())
+		suite.loopback = nil
+	}
+}
 
+func (suite *fileCacheTestSuite) cleanupTest() {
+	suite.stopComponents()
 	// Delete the temp directories created
 	os.RemoveAll(suite.cache_path)
 	os.RemoveAll(suite.fake_storage_path)
@@ -2647,6 +2702,7 @@ func (suite *fileCacheTestSuite) TestZZMountPathConflict() {
 	err := config.ReadConfigFromReader(strings.NewReader(configuration))
 	suite.assert.NoError(err)
 	config.Set("mount-path", suite.cache_path)
+	defer config.Set("mount-path", "")
 	err = fileCache.Configure(true)
 	suite.assert.Error(err)
 	suite.assert.Contains(err.Error(), "[tmp-path is same as mount path]")
