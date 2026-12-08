@@ -377,6 +377,49 @@ func (suite *utilTestSuite) TestExpandPath() {
 	suite.assert.Contains(path, "$web")
 }
 
+func (suite *utilTestSuite) TestExpandPathForCleanup() {
+	t := suite.T()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("BLOBFUSE_TEST_CACHE", "cache")
+	t.Setenv("BLOBFUSE_TEST_NESTED", "tenant/node")
+	t.Setenv("BLOBFUSE_TEST_EMPTY", "")
+	t.Setenv("BLOBFUSE_TEST_UNSET", "")
+	suite.Require().NoError(os.Unsetenv("BLOBFUSE_TEST_UNSET"))
+	for _, key := range []string{"web", "logs", "changefeed"} {
+		t.Setenv(key, "not-the-container")
+	}
+	for _, tc := range []struct {
+		name    string
+		path    string
+		want    string
+		wantErr string
+	}{
+		{name: "home and variable", path: "~/${BLOBFUSE_TEST_CACHE}", want: filepath.Join(home, "cache")},
+		{name: "unambiguous parent traversal", path: "~/$BLOBFUSE_TEST_CACHE/../cache", want: filepath.Join(home, "cache")},
+		{name: "ambiguous parent traversal", path: "~/$BLOBFUSE_TEST_NESTED/../cache", wantErr: "ambiguous cache path"},
+		{name: "reserved container names", path: "/cache/${web}/$logs/$changefeed", want: "/cache/$web/$logs/$changefeed"},
+		{name: "literal trailing dollar", path: "/cache/$", want: "/cache/$"},
+		{name: "unset variable", path: "/cache/$BLOBFUSE_TEST_UNSET", wantErr: `"BLOBFUSE_TEST_UNSET" is unset or empty`},
+		{name: "empty variable", path: "/cache/${BLOBFUSE_TEST_EMPTY}", wantErr: `"BLOBFUSE_TEST_EMPTY" is unset or empty`},
+		{name: "unset variable before parent traversal", path: "~/$BLOBFUSE_TEST_UNSET/..", wantErr: `"BLOBFUSE_TEST_UNSET" is unset or empty`},
+		{name: "empty braces", path: "/cache/${}", wantErr: "malformed environment variable reference"},
+		{name: "unclosed braces", path: "/cache/${BLOBFUSE_TEST_CACHE", wantErr: "malformed environment variable reference"},
+	} {
+		suite.Run(tc.name, func() {
+			got, err := ExpandPathForCleanup(tc.path)
+			if tc.wantErr != "" {
+				suite.ErrorContains(err, tc.wantErr)
+				suite.Empty(got, "invalid input must not yield a cleanup path")
+				return
+			}
+			suite.NoError(err)
+			suite.Equal(tc.want, got)
+		})
+	}
+	suite.Equal(filepath.Join(home, "cache"), ExpandPath("~/$BLOBFUSE_TEST_NESTED/../cache"))
+}
+
 func (suite *utilTestSuite) TestGetUSage() {
 	pwd, err := os.Getwd()
 	if err != nil {

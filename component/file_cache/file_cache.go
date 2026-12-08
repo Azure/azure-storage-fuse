@@ -253,7 +253,14 @@ func (fc *FileCache) Configure(_ bool) error {
 		return fmt.Errorf("read cleanup-on-start: %w", err)
 	}
 	conf.CleanupOnStart = conf.CleanupOnStart || cleanupOnStart
-	fc.tmpPath = common.ExpandPath(conf.TmpPath)
+	if conf.CleanupOnStart {
+		fc.tmpPath, err = common.ExpandPathForCleanup(conf.TmpPath)
+		if err != nil {
+			return fmt.Errorf("invalid file-cache path for startup cleanup: %w", err)
+		}
+	} else {
+		fc.tmpPath = common.ExpandPath(conf.TmpPath)
+	}
 	if fc.tmpPath == "" {
 		log.Err("FileCache: config error [tmp-path not set]")
 		return fmt.Errorf("config error in %s error [tmp-path not set]", fc.Name())
@@ -289,17 +296,6 @@ func (fc *FileCache) Configure(_ bool) error {
 	cacheInfo, err := os.Stat(fc.tmpPath)
 	if err != nil {
 		return fmt.Errorf("check file cache directory %q: %w", fc.tmpPath, err)
-	}
-	if conf.CleanupOnStart && conf.TmpPath != fc.tmpPath {
-		// The old startup cleanup used the literal config path. Do not extend
-		// deletion to a different directory just because the cache path expands.
-		literalInfo, err := os.Stat(conf.TmpPath)
-		if err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return fmt.Errorf("check literal file cache directory %q: %w", conf.TmpPath, err)
-		}
-		if err != nil || !os.SameFile(literalInfo, cacheInfo) {
-			return fmt.Errorf("startup cleanup requires an explicit file cache path: %q resolves to %q", conf.TmpPath, fc.tmpPath)
-		}
 	}
 	ancestor, err := findCacheAncestor(cacheInfo, workDir)
 	if err != nil {

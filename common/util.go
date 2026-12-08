@@ -18,6 +18,7 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -359,30 +360,72 @@ func MonitorBfs() bool {
 
 // convert ~ to $HOME in path
 func ExpandPath(path string) string {
+	expanded, _ := expandPath(path, false)
+	return expanded
+}
+
+// ExpandPathForCleanup rejects unresolved variables and ambiguous paths rather
+// than silently selecting a different directory for deletion.
+func ExpandPathForCleanup(path string) (string, error) {
+	return expandPath(path, true)
+}
+
+func expandPath(path string, strict bool) (string, error) {
 	if path == "" {
-		return path
+		return "", nil
 	}
 
+	var expandedFirst string
 	if strings.HasPrefix(path, "~/") {
 		homeDir, err := os.UserHomeDir()
 		if err != nil {
-			return path
+			return path, err
+		}
+		if strict {
+			// Expand before cleaning as well, so Join can't hide a reference
+			// or silently select a different cleanup directory.
+			expandedFirst, err = expandPathEnv(homeDir+string(filepath.Separator)+path[2:], true)
+			if err != nil {
+				return "", err
+			}
 		}
 		path = filepath.Join(homeDir, path[2:])
 	}
 
-	path, _ = filepath.Abs(ExpandPathEnv(path))
-	return path
+	expanded, err := expandPathEnv(path, strict)
+	if err != nil {
+		return "", err
+	}
+	if expandedFirst != "" && filepath.Clean(expandedFirst) != filepath.Clean(expanded) {
+		return "", fmt.Errorf("ambiguous cache path: expanding environment variables before simplifying the path selects a different directory; use an explicit cache path")
+	}
+	return filepath.Abs(expanded)
 }
 
 // ExpandPathEnv substitutes environment variables without cleaning the path.
 func ExpandPathEnv(path string) string {
-	return os.Expand(path, func(key string) string {
+	expanded, _ := expandPathEnv(path, false)
+	return expanded
+}
+
+var malformedPathVariable = regexp.MustCompile(`\$\{(?:\}|[^}]*$)`)
+
+func expandPathEnv(path string, strict bool) (string, error) {
+	if strict && malformedPathVariable.MatchString(path) {
+		return "", fmt.Errorf("malformed environment variable reference")
+	}
+	var expansionErr error
+	expanded := os.Expand(path, func(key string) string {
 		if azureSpecialContainers[key] {
-			return "$" + key // Keep it as is
+			return "$" + key
 		}
-		return os.Getenv(key) // Expand normally
+		value := os.Getenv(key)
+		if strict && value == "" && expansionErr == nil {
+			expansionErr = fmt.Errorf("environment variable %q is unset or empty", key)
+		}
+		return value
 	})
+	return expanded, expansionErr
 }
 
 // NotifyMountToParent : Send a signal to parent process about successful mount

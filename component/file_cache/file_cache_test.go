@@ -37,18 +37,59 @@ import (
 
 var home_dir, _ = os.UserHomeDir()
 
-func TestFileCacheStartupCleanupRequiresExplicitPath(t *testing.T) {
+func TestFileCacheStartupCleanupRejectsUnsafeExpansion(t *testing.T) {
 	require.NoError(t, log.SetDefaultLogger("silent", common.LogConfig{}))
 	t.Cleanup(config.ResetConfig)
-	cache := t.TempDir()
-	t.Setenv("BLOBFUSE_TEST_CACHE", cache)
-	marker := filepath.Join(cache, "keep")
-	require.NoError(t, os.WriteFile(marker, nil, 0600))
-	cfg := "file_cache:\n  path: \"$BLOBFUSE_TEST_CACHE\"\n  cleanup-on-start: true\n"
+	parent := t.TempDir()
+	sibling := filepath.Join(parent, "sibling")
+	require.NoError(t, os.Mkdir(sibling, 0700))
+	marker := filepath.Join(sibling, "keep")
+	require.NoError(t, os.WriteFile(marker, []byte("keep"), 0600))
+	t.Setenv("HOME", parent)
+	t.Setenv("BLOBFUSE_CLEANUP_TEST_INSTANCE", "")
+	t.Setenv("BLOBFUSE_CLEANUP_TEST_NESTED", "tenant/node")
+	const unset = "BLOBFUSE_CLEANUP_TEST_UNSET_INSTANCE"
+	t.Setenv(unset, "")
+	require.NoError(t, os.Unsetenv(unset))
+
+	for _, tc := range []struct {
+		name, path, cleanupConfig, want string
+	}{
+		{"unset variable, global cleanup", parent + "/${" + unset + "}", "cleanup-on-start: true\n", unset},
+		{"empty variable, component cleanup", parent + "/$BLOBFUSE_CLEANUP_TEST_INSTANCE", "", "BLOBFUSE_CLEANUP_TEST_INSTANCE"},
+		{"ambiguous path", "~/$BLOBFUSE_CLEANUP_TEST_NESTED/../sibling", "", "ambiguous cache path"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := fmt.Sprintf("%sfile_cache:\n  path: %q\n  cleanup-on-start: %t\n",
+				tc.cleanupConfig, tc.path, tc.cleanupConfig == "")
+			require.NoError(t, config.ReadConfigFromReader(strings.NewReader(cfg)))
+			fc := NewFileCacheComponent()
+			require.ErrorContains(t, fc.Configure(true), tc.want)
+			data, err := os.ReadFile(marker)
+			require.NoError(t, err)
+			require.Equal(t, "keep", string(data))
+		})
+	}
+}
+
+func TestFileCacheStartupCleanupPreservesContainerNames(t *testing.T) {
+	require.NoError(t, log.SetDefaultLogger("silent", common.LogConfig{}))
+	t.Cleanup(config.ResetConfig)
+	base := t.TempDir()
+	t.Setenv("CACHE_BASE", base)
+	t.Setenv("web", "other")
+	for _, name := range []string{"$web", "other"} {
+		require.NoError(t, os.Mkdir(filepath.Join(base, name), 0700))
+		require.NoError(t, os.WriteFile(filepath.Join(base, name, "marker"), nil, 0600))
+	}
+	cfg := "file_cache:\n  path: \"$CACHE_BASE/$web\"\n  cleanup-on-start: true\n"
 	require.NoError(t, config.ReadConfigFromReader(strings.NewReader(cfg)))
 	fc := NewFileCacheComponent()
-	require.ErrorContains(t, fc.Configure(true), "startup cleanup requires an explicit file cache path")
-	require.FileExists(t, marker)
+	require.NoError(t, fc.Configure(true))
+	require.NoError(t, fc.Start(context.Background()))
+	t.Cleanup(func() { assert.NoError(t, fc.Stop()) })
+	require.NoFileExists(t, filepath.Join(base, "$web", "marker"))
+	require.FileExists(t, filepath.Join(base, "other", "marker"))
 }
 
 func TestFileCacheRejectsAncestorOfMount(t *testing.T) {
