@@ -114,13 +114,19 @@ block_cache:
 # Disk cache related configuration
 file_cache:
   # Required
+  # Use separate, non-nested local cache directories. A second process cannot use a directory while the first holds its lock.
+  # The mount point and any symlinks used to reach it must be outside the cache directory, even with startup cleanup disabled.
+  # The BlobFuse2 working directory (--default-working-dir) must also be outside the cache directory.
+  # Unmount before moving or replacing the cache directory or repointing a symlink used to reach it.
+  # If BlobFuse2 creates this directory, it respects the launcher process's umask.
+  # With startup cleanup enabled, use an explicit path if expansion would select a different directory.
   path: <path to local disk cache>
 
   # Optional 
   timeout-sec: <default cache eviction timeout (in sec). Default - 120 sec>
   max-size-mb: <maximum cache size allowed. Default - 80% of free disk space>
   allow-non-empty-temp: true|false <allow non empty temp directory at startup>
-  cleanup-on-start: true|false <cleanup the temp directory on startup, if its not empty. Default - false>
+  cleanup-on-start: true|false <clear the file-cache directory at startup. Default - false>
   sync-to-flush: true|false <sync call to a file will force upload of the contents to storage account>
   refresh-sec: <number of seconds after which compare lmt of file in local cache and container and refresh file if container has the latest copy>
   ignore-sync: true|false <sync call will be ignored and locally cached file will not be deleted>

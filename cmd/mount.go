@@ -510,8 +510,7 @@ var mountCmd = &cobra.Command{
 			}
 		}
 
-		// Clean up any cache directory if cleanup-on-start is set from the cli parameter or specified in parameter in
-		// config file for a specific component for file-cache, block-cache, xload.
+		// FileCache cleans its directory after acquiring exclusive ownership in Start.
 		err = options.tempCacheCleanup()
 		if err != nil {
 			return err
@@ -558,18 +557,14 @@ var mountCmd = &cobra.Command{
 				}()
 			}
 
-		retry:
-			// If the .pid file is locked and there no blobfuse process owning it then we need to try
-			// a cleanup of the .pid file. If cleanup goes through then retry the daemonization.
 			child, err := dmnCtx.Reborn()
 			if err != nil {
-				log.Err("mount : failed to daemonize application [%s], trying auto cleanup", err.Error())
-				rmErr := os.Remove(pidFileName)
-				if rmErr != nil {
-					log.Err("mount : auto cleanup failed [%v]", rmErr.Error())
-					return fmt.Errorf("failed to daemonize application [%s]", err.Error())
+				// An unlocked PID file can be reused. Unlinking a locked one would
+				// let another daemon acquire a lock on a different inode.
+				if errors.Is(err, daemon.ErrWouldBlock) {
+					return fmt.Errorf("mount %s: PID file is locked by another process: %w", options.MountPath, err)
 				}
-				goto retry
+				return fmt.Errorf("failed to daemonize application: %w", err)
 			}
 
 			log.Debug("mount: foreground disabled, child = %v", daemon.WasReborn())
@@ -601,7 +596,7 @@ var mountCmd = &cobra.Command{
 						}
 					}
 				}()
-
+				return err
 			} else { // execute in parent only
 
 				childDone := make(chan struct{})
@@ -620,8 +615,10 @@ var mountCmd = &cobra.Command{
 					if err != nil {
 						log.Err("mount: failed to read child [%v] failure logs [%s]", child.Pid, err.Error())
 						err = fmt.Errorf("failed to mount, please check logs [%s]", err.Error())
-					} else {
+					} else if len(bytes.TrimSpace(buff)) != 0 {
 						err = fmt.Errorf("%s", string(buff))
+					} else {
+						err = fmt.Errorf("mount process %d exited before mounting %s; check BlobFuse2 logs", child.Pid, options.MountPath)
 					}
 
 					// Safe to delete the temp file.
@@ -758,7 +755,7 @@ func (opt *mountOptions) tempCacheCleanup() error {
 	var cleanupOnStart bool
 	_ = config.UnmarshalKey("cleanup-on-start", &cleanupOnStart)
 
-	components := []string{"file_cache", "block_cache", "xload"}
+	components := []string{"block_cache", "xload"}
 
 	for _, component := range components {
 		if common.ComponentInPipeline(options.Components, component) {
