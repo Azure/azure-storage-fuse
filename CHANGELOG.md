@@ -3,7 +3,7 @@ This release includes all changes of [2.5.7-preview.1](https://github.com/Azure/
 
 **Breaking Changes**
 - File-cache mounts reject a cache directory that contains the mount point or BlobFuse2 working directory, preventing cleanup from deleting the mount point or daemon state files. ([PR #2538](https://github.com/Azure/azure-storage-fuse/pull/2538))
-- With file-cache startup cleanup enabled, BlobFuse2 rejects cache paths containing unset or empty environment variables or ambiguous `~/` paths where expansion and path simplification select different directories. Azure container names `$web`, `$logs` and `$changefeed` remain literal.
+- With file-cache startup cleanup enabled, BlobFuse2 rejects cache paths containing unset or empty environment variables or ambiguous `~/` paths where expansion and path simplification select different directories. Azure container names `$web`, `$logs` and `$changefeed` remain literal. ([PR #2539](https://github.com/Azure/azure-storage-fuse/pull/2539))
 - With libfuse 3.12 and later, `max-fuse-threads` in the `libfuse` section now sets the maximum number of libfuse threads (default 128), and the kernel's `max_background`, the number of background reads and writes in flight, to 3/4 of it (96 by default). It used to set only `max_background`. Each thread that has served a write keeps a 1 MiB buffer, up to about 140 MB with 128 threads, so lower `max-fuse-threads` on systems with little memory. With older libfuse and fuse2, it still sets only `max_background`. ([Issue #2513](https://github.com/Azure/azure-storage-fuse/issues/2513), [PR #2530](https://github.com/Azure/azure-storage-fuse/pull/2530))
 
 **Features**
