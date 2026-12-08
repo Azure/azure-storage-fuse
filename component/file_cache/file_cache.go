@@ -5,6 +5,7 @@ package file_cache
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -25,6 +26,7 @@ type FileCache struct {
 	internal.BaseComponent
 
 	tmpPath  string
+	cacheDir *lockedCacheDirectory
 	local    *localStore
 	files    *fileTable
 	policy   cachePolicy
@@ -47,11 +49,21 @@ type FileCache struct {
 	hardLimit         bool
 	diskHighWaterMark float64
 
-	options fileCacheConfigSnapshot // mount-time settings for comparison on reload
+	options        fileCacheConfigSnapshot // mount-time settings for comparison on reload
+	cleanupOnStart bool                    // file_cache.cleanup-on-start or the global --cleanup-on-start flag
 
 	lazyWrite    bool
 	fileCloseOpt sync.WaitGroup
 	bgWG         sync.WaitGroup
+}
+
+type lockedCacheDirectory struct {
+	*os.File
+	root *os.Root
+}
+
+func (dir *lockedCacheDirectory) Close() error {
+	return errors.Join(dir.root.Close(), dir.File.Close())
 }
 
 const (
@@ -84,8 +96,12 @@ func (fc *FileCache) Priority() internal.ComponentPriority {
 func (fc *FileCache) Start(ctx context.Context) error {
 	log.Trace("Starting component : %s", fc.Name())
 
-	if fc.policy == nil {
-		return fmt.Errorf("config error in %s error [cache policy missing]", fc.Name())
+	dir, err := fc.lockCacheDirectory()
+	if err != nil {
+		return err
+	}
+	if err := fc.prepareCache(dir); err != nil {
+		return errors.Join(err, dir.Close())
 	}
 
 	if fc.allowNonEmpty {
@@ -95,12 +111,12 @@ func (fc *FileCache) Start(ctx context.Context) error {
 	// Create stats collector before starting background policy goroutines so policy reads see it without races.
 	fc.statsMgr = stats_manager.NewStatsCollector(fc.Name())
 
-	err := fc.policy.StartPolicy()
-	if err != nil {
+	if err := fc.policy.StartPolicy(); err != nil {
 		fc.statsMgr.Destroy()
 		fc.statsMgr = nil
-		return fmt.Errorf("config error in %s error [fail to start policy]", fc.Name())
+		return errors.Join(fmt.Errorf("start file cache policy: %w", err), dir.Close())
 	}
+	fc.cacheDir = dir
 
 	return nil
 }
@@ -108,6 +124,9 @@ func (fc *FileCache) Start(ctx context.Context) error {
 // Stop : Stop the component functionality and kill all threads started
 func (fc *FileCache) Stop() error {
 	log.Trace("Stopping component : %s", fc.Name())
+	if fc.cacheDir == nil {
+		return nil
+	}
 
 	// Wait for all async upload to complete if any
 	if fc.lazyWrite {
@@ -117,17 +136,17 @@ func (fc *FileCache) Stop() error {
 
 	fc.bgWG.Wait()
 
-	if fc.policy != nil {
-		_ = fc.policy.ShutdownPolicy()
-	}
-	_ = common.TempCacheCleanup(fc.tmpPath)
+	policyErr := fc.policy.ShutdownPolicy()
+	cleanupErr := fc.clearCacheDirectory(fc.cacheDir)
 
 	if fc.statsMgr != nil {
 		fc.statsMgr.Destroy()
 		fc.statsMgr = nil
 	}
 
-	return nil
+	closeErr := fc.cacheDir.Close()
+	fc.cacheDir = nil
+	return errors.Join(policyErr, cleanupErr, closeErr)
 }
 
 func (fc *FileCache) updateStats(op string, key string, val any) {

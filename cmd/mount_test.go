@@ -665,7 +665,8 @@ func TestMountWorkDirPermissions(t *testing.T) {
 func (suite *mountTestSuite) TestCleanUpOnStartFlag() {
 	defer suite.cleanupTest()
 	comps := []string{"file_cache", "block_cache", "xload"}
-	for _, comp := range comps {
+	// FileCache handles cleanup under its own directory lock.
+	for _, comp := range comps[1:] {
 		for _, tc := range []struct {
 			name      string
 			global    bool

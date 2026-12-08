@@ -35,6 +35,134 @@ import (
 	"github.com/stretchr/testify/suite"
 )
 
+// resetTestConfig clears config values without dropping the flags that init registered.
+func resetTestConfig() {
+	_ = config.ReadConfigFromReader(strings.NewReader(""))
+}
+
+func TestFileCacheStartupCleanupRequiresExplicitPath(t *testing.T) {
+	require.NoError(t, log.SetDefaultLogger("silent", common.LogConfig{}))
+	t.Cleanup(resetTestConfig)
+	cache := t.TempDir()
+	t.Setenv("BLOBFUSE_TEST_CACHE", cache)
+	marker := filepath.Join(cache, "keep")
+	require.NoError(t, os.WriteFile(marker, nil, 0600))
+	cfg := "file_cache:\n  path: \"$BLOBFUSE_TEST_CACHE\"\n  cleanup-on-start: true\n"
+	require.NoError(t, config.ReadConfigFromReader(strings.NewReader(cfg)))
+	fc := NewFileCacheComponent()
+	require.ErrorContains(t, fc.Configure(true), "startup cleanup requires an explicit file cache path")
+	require.FileExists(t, marker)
+}
+
+func TestFileCacheRejectsAncestorOfMount(t *testing.T) {
+	require.NoError(t, log.SetDefaultLogger("silent", common.LogConfig{}))
+	t.Cleanup(resetTestConfig)
+	for _, tc := range []struct {
+		name       string
+		aliased    bool
+		linkInside bool
+		chained    bool
+		cleanup    bool
+	}{
+		{name: "direct parent", cleanup: true},
+		{name: "ancestor through symlinks", aliased: true, cleanup: true},
+		{name: "mount symlink inside cache", linkInside: true, cleanup: true},
+		{name: "intermediate symlink inside cache", linkInside: true, chained: true, cleanup: true},
+		{name: "unsafe shutdown cleanup"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cache := t.TempDir()
+			mount := filepath.Join(cache, "mount")
+			if tc.aliased {
+				mount = filepath.Join(cache, "nested", "mount")
+			}
+			if tc.linkInside {
+				require.NoError(t, os.Symlink(t.TempDir(), mount))
+			} else {
+				require.NoError(t, os.MkdirAll(mount, 0700))
+			}
+			sibling := filepath.Join(cache, "keep")
+			require.NoError(t, os.WriteFile(sibling, []byte("keep"), 0600))
+			if tc.aliased {
+				alias := t.TempDir()
+				require.NoError(t, os.Symlink(cache, filepath.Join(alias, "cache")))
+				require.NoError(t, os.Symlink(mount, filepath.Join(alias, "mount")))
+				cache, mount = filepath.Join(alias, "cache"), filepath.Join(alias, "mount")
+			}
+			if tc.chained {
+				outside := t.TempDir()
+				target, err := filepath.Rel(outside, mount)
+				require.NoError(t, err)
+				mount = filepath.Join(outside, "mount")
+				require.NoError(t, os.Symlink(target, mount))
+			}
+			cfg := fmt.Sprintf("mount-path: %q\nfile_cache:\n  path: %q\n  cleanup-on-start: %t\n  allow-non-empty-temp: true\n", mount, cache, tc.cleanup)
+			require.NoError(t, config.ReadConfigFromReader(strings.NewReader(cfg)))
+			fc := NewFileCacheComponent()
+			require.NoError(t, fc.Configure(true))
+			err := fc.Start(context.Background())
+			if err == nil {
+				t.Cleanup(func() { assert.NoError(t, fc.Stop()) })
+			}
+			require.ErrorContains(t, err, "contains the mount directory")
+			info, err := os.Stat(mount)
+			require.NoError(t, err)
+			require.True(t, info.IsDir())
+			data, err := os.ReadFile(sibling)
+			require.NoError(t, err)
+			require.Equal(t, "keep", string(data))
+		})
+	}
+}
+
+func TestFileCacheDirectoryOwnership(t *testing.T) {
+	require.NoError(t, log.SetDefaultLogger("silent", common.LogConfig{}))
+	t.Cleanup(resetTestConfig)
+	path := t.TempDir()
+	alias := filepath.Join(t.TempDir(), "alias")
+	require.NoError(t, os.Symlink(path, alias))
+	newCache := func(cfg string) internal.Component {
+		t.Helper()
+		require.NoError(t, config.ReadConfigFromReader(strings.NewReader(cfg)))
+		fc := NewFileCacheComponent()
+		require.NoError(t, fc.Configure(true))
+		return fc
+	}
+	ctx := context.Background()
+	owner := newCache(fmt.Sprintf("file_cache:\n  path: %s\n", path))
+	require.NoError(t, owner.Start(ctx))
+	ownerRunning := true
+	t.Cleanup(func() {
+		if ownerRunning {
+			assert.NoError(t, owner.Stop())
+		}
+	})
+
+	marker := filepath.Join(path, "cached")
+	require.NoError(t, os.WriteFile(marker, []byte("old cache"), 0600))
+	for _, cfg := range []string{
+		fmt.Sprintf("cleanup-on-start: true\nfile_cache:\n  path: %s\n", path),
+		fmt.Sprintf("file_cache:\n  path: %s\n  cleanup-on-start: true\n", alias),
+	} {
+		contender := newCache(cfg)
+		require.ErrorIs(t, contender.Start(ctx), syscall.EWOULDBLOCK)
+		require.FileExists(t, marker)
+	}
+
+	require.NoError(t, owner.Stop())
+	ownerRunning = false
+	require.NoFileExists(t, marker)
+	require.NoError(t, os.WriteFile(marker, []byte("leftover"), 0600))
+
+	strict := newCache(fmt.Sprintf("file_cache:\n  path: %s\n", path))
+	require.ErrorContains(t, strict.Start(ctx), "temp directory not empty")
+	require.FileExists(t, marker)
+	replacement := newCache(fmt.Sprintf("file_cache:\n  path: %s\n  cleanup-on-start: true\n", alias))
+	require.NoError(t, replacement.Start(ctx))
+	t.Cleanup(func() { assert.NoError(t, replacement.Stop()) })
+	require.NoFileExists(t, marker)
+}
+
 type fileCacheTestSuite struct {
 	suite.Suite
 	assert            *assert.Assertions
@@ -227,7 +355,7 @@ func (suite *fileCacheTestSuite) TestStartupLogging() {
 		{name: "empty cache", message: "cache directory is empty"},
 		{name: "reused cache", populated: true, message: "reusing non-empty cache directory"},
 		{name: "before eviction policy startup", populated: true, trace: true, message: "reusing non-empty cache directory"},
-		{name: "cache directory removed before start", missing: true, message: "unable to inspect cache directory"},
+		{name: "cache directory removed before start", missing: true},
 	} {
 		suite.Run(tc.name, func() {
 			t := suite.T()
@@ -258,10 +386,15 @@ func (suite *fileCacheTestSuite) TestStartupLogging() {
 				require.NoError(t, fc.Configure(true))
 				if tc.missing {
 					require.NoError(t, os.Remove(cachePath))
+					require.ErrorIs(t, fc.Start(context.Background()), fs.ErrNotExist)
+					return
 				}
 				require.NoError(t, fc.Start(context.Background()))
 				assert.NoError(t, fc.Stop())
 			}()
+			if tc.missing {
+				return
+			}
 			output, err := os.ReadFile(logPath)
 			require.NoError(t, err)
 			message := fmt.Sprintf("FileCache::Start : %s [%s]", tc.message, cachePath)
@@ -275,17 +408,17 @@ func (suite *fileCacheTestSuite) TestStartupLogging() {
 }
 
 func (suite *fileCacheTestSuite) TestNegativeCacheSize() {
-	var cacheSize float64 = -100
-
-	configStr := fmt.Sprintf("file_cache:\n  path: %s\n  max-size-mb: %f\n", suite.cache_path, cacheSize)
-
-	err := config.ReadConfigFromReader(strings.NewReader(configStr))
-	suite.assert.NoError(err)
+	cacheSize := -100.0
+	cache := suite.T().TempDir()
+	marker := filepath.Join(cache, "cached")
+	suite.Require().NoError(os.WriteFile(marker, []byte("cached"), 0600))
+	configStr := fmt.Sprintf("file_cache:\n  path: %s\n  max-size-mb: %f\n  cleanup-on-start: true\n", cache, cacheSize)
+	suite.Require().NoError(config.ReadConfigFromReader(strings.NewReader(configStr)))
 
 	fc := NewFileCacheComponent()
-	err = fc.Configure(true)
-	suite.assert.Error(err)
-	suite.assert.Contains(err.Error(), fmt.Sprintf("max-size-mb: %f must be greater than 0", cacheSize))
+	suite.Require().NoError(fc.Configure(true))
+	suite.ErrorContains(fc.Start(context.Background()), fmt.Sprintf("max-size-mb: %f must be greater than 0", cacheSize))
+	suite.FileExists(marker)
 }
 
 func (suite *fileCacheTestSuite) TestDefaultCacheSize() {
@@ -3546,6 +3679,7 @@ func (suite *fileCacheTestSuite) TestZZMountPathConflict() {
 	err := config.ReadConfigFromReader(strings.NewReader(configuration))
 	suite.assert.NoError(err)
 	config.Set("mount-path", suite.cache_path)
+	defer config.Set("mount-path", "")
 	err = fileCache.Configure(true)
 	suite.assert.Error(err)
 	suite.assert.Contains(err.Error(), "[tmp-path is same as mount path]")
