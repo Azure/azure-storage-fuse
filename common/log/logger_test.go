@@ -565,6 +565,27 @@ func TestBaseLoggerDestroyIsIdempotentAndSafeWithConcurrentLogs(t *testing.T) {
 	assert.NoError(t, logger.Destroy())
 }
 
+func TestBaseLoggerDestroyFlushesBufferedLogs(t *testing.T) {
+	logFile := filepath.Join(t.TempDir(), "flushed.log")
+	logger, err := newBaseLogger(LogFileConfig{
+		LogFile:      logFile,
+		LogSize:      10 * 1024 * 1024,
+		LogFileCount: 2,
+		LogLevel:     common.ELogLevel.LOG_DEBUG(),
+		LogTag:       "test",
+	})
+	assert.NoError(t, err)
+
+	logger.Info("first buffered entry")
+	logger.Crit("final buffered entry")
+	assert.NoError(t, logger.Destroy())
+
+	data, err := os.ReadFile(logFile)
+	assert.NoError(t, err)
+	assert.Contains(t, string(data), "first buffered entry")
+	assert.Contains(t, string(data), "final buffered entry")
+}
+
 func TestBaseLoggerInitWithInvalidLevelDoesNotBlock(t *testing.T) {
 	logFile := filepath.Join(t.TempDir(), "invalid_level.log")
 	logger, err := newBaseLogger(LogFileConfig{

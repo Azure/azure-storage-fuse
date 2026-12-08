@@ -31,12 +31,11 @@ type LogFileConfig struct {
 }
 
 type BaseLogger struct {
-	channel     chan (string)
-	chMu        sync.RWMutex
-	closed      bool
+	logCh       chan string
+	stopCh      chan struct{}
 	destroyOnce sync.Once
 	destroyErr  error
-	workerDone  sync.WaitGroup
+	dumperWg    sync.WaitGroup
 
 	logger        *log.Logger
 	logFileHandle io.WriteCloser
@@ -205,24 +204,22 @@ func (l *BaseLogger) init() error {
 	// init the log
 	l.logger = log.New(l.logFileHandle, "", 0)
 
-	// create channel for the dumper thread and start thread
-	l.channel = make(chan string, 100000)
-	l.workerDone.Add(1)
-	go l.logDumper(1, l.channel)
+	// create channels for the dumper goroutine and start it
+	l.logCh = make(chan string, 100000)
+	l.stopCh = make(chan struct{})
+	l.dumperWg.Add(1)
+	go l.logDumper()
 
 	return nil
 }
 
 func (l *BaseLogger) Destroy() error {
 	l.destroyOnce.Do(func() {
-		l.chMu.Lock()
-		l.closed = true
-		if l.channel != nil {
-			close(l.channel)
+		if l.stopCh != nil {
+			close(l.stopCh)
 		}
-		l.chMu.Unlock()
 
-		l.workerDone.Wait()
+		l.dumperWg.Wait()
 
 		// wait for any in-flight async compression to finish before closing the handle
 		l.compressWg.Wait()
@@ -239,6 +236,10 @@ func (l *BaseLogger) Destroy() error {
 
 // logEvent : Enqueue the log to the channel
 func (l *BaseLogger) logEvent(lvl string, format string, args ...any) {
+	if l.logCh == nil {
+		return
+	}
+
 	// Only log if the log level matches the log request
 	_, fn, ln, _ := runtime.Caller(3)
 	msg := fmt.Sprintf(format, args...)
@@ -260,26 +261,46 @@ func (l *BaseLogger) logEvent(lvl string, format string, args ...any) {
 		msg = fmt.Sprintf("%s%s", base, remaining)
 	}
 
-	l.chMu.RLock()
-	if l.closed || l.channel == nil {
-		l.chMu.RUnlock()
+	// Prefer dropping immediately once Destroy has signaled shutdown.
+	select {
+	case <-l.stopCh:
 		return
+	default:
 	}
-	l.channel <- msg
-	l.chMu.RUnlock()
+
+	select {
+	case l.logCh <- msg:
+	case <-l.stopCh:
+	}
 }
 
 // logDumper : logEvent just enqueues an event in the channel, this thread dumps that log to the file
-func (l *BaseLogger) logDumper(id int, channel <-chan string) {
-	defer l.workerDone.Done()
+func (l *BaseLogger) logDumper() {
+	defer l.dumperWg.Done()
 
-	for j := range channel {
-		l.logger.Println(j)
-
-		l.fileConfig.currentLogSize += (uint64)(len(j))
-		if !l.streamOutput && l.fileConfig.currentLogSize > l.fileConfig.LogSize {
-			_ = l.LogRotate()
+	for {
+		select {
+		case msg := <-l.logCh:
+			l.writeLog(msg)
+		case <-l.stopCh:
+			for {
+				select {
+				case msg := <-l.logCh:
+					l.writeLog(msg)
+				default:
+					return
+				}
+			}
 		}
+	}
+}
+
+func (l *BaseLogger) writeLog(msg string) {
+	l.logger.Println(msg)
+
+	l.fileConfig.currentLogSize += uint64(len(msg))
+	if !l.streamOutput && l.fileConfig.currentLogSize > l.fileConfig.LogSize {
+		_ = l.LogRotate()
 	}
 }
 
