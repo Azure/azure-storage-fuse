@@ -119,14 +119,15 @@ file_cache:
   # The BlobFuse2 working directory (--default-working-dir) must also be outside the cache directory.
   # Unmount before moving or replacing the cache directory or repointing a symlink used to reach it.
   # If BlobFuse2 creates this directory, it respects the launcher process's umask.
-  # With startup cleanup enabled, use an explicit path if expansion would select a different directory.
+  # $web, $logs and $changefeed are literal Azure container names, including during cleanup.
+  # With startup cleanup enabled, use an explicit path if expanding a ~/ path before or after simplifying .. would select different directories.
   path: <path to local disk cache>
 
   # Optional 
   timeout-sec: <default cache eviction timeout (in sec). Default - 120 sec>
   max-size-mb: <maximum cache size allowed. Default - 80% of free disk space>
   allow-non-empty-temp: true|false <allow non empty temp directory at startup>
-  cleanup-on-start: true|false <clear the file-cache directory at startup. Default - false>
+  cleanup-on-start: true|false <clear the file-cache directory at startup. With cleanup enabled here or via the CLI, all environment variables referenced by the path must be set and non-empty. Default - false>
   sync-to-flush: true|false <sync call to a file will force upload of the contents to storage account>
   refresh-sec: <number of seconds after which compare lmt of file in local cache and container and refresh file if container has the latest copy>
   ignore-sync: true|false <sync call will be ignored and locally cached file will not be deleted>
