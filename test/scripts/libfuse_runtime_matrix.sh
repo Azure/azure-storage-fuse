@@ -1,5 +1,6 @@
 #!/bin/bash
-# Runs the libfuse worker thread tests and benchmarks (component/libfuse/worker_threads_integration_test.go) with the
+# Runs the libfuse worker thread and shutdown integration tests and benchmarks
+# (component/libfuse/worker_threads_integration_test.go, component/libfuse/shutdown_integration_test.go) with the
 # libfuse versions of the distributions blobfuse2 supports. Fails if a test fails with any version, or if the read
 # throughput with a version is below MIN_RATIO of the best version's.
 #
@@ -193,7 +194,7 @@ for version in $versions; do
     export LD_LIBRARY_PATH="$cache_dir/$version/lib"
 
     echo "=== libfuse $version: tests"
-    if ! TMPDIR="$mount_dir" "$binary" -test.run '^TestWorkerThreadsIntegration$' -test.v -test.count 1 -test.timeout 10m 2>&1 |
+    if ! TMPDIR="$mount_dir" "$binary" -test.run '^(TestWorkerThreadsIntegration|TestShutdownIntegration)$' -test.v -test.count 1 -test.timeout 10m 2>&1 |
         tee "$out_dir/$version-tests.txt"; then
         failed+=("libfuse $version: tests failed")
     elif grep -q -- '--- SKIP' "$out_dir/$version-tests.txt"; then

@@ -225,6 +225,10 @@ func (lf *Libfuse) destroyFuse() error {
 	return nil
 }
 
+func exitFuseLoop() bool {
+	return C.exit_fuse() == 0
+}
+
 //export libfuse2_init
 func libfuse2_init(conn *C.fuse_conn_info_t) (res unsafe.Pointer) {
 	log.Trace("Libfuse::libfuse2_init : init")
@@ -236,13 +240,13 @@ func libfuse2_init(conn *C.fuse_conn_info_t) (res unsafe.Pointer) {
 
 	log.Info("Libfuse::libfuse2_init : Kernel FUSE version: %d.%d, Kernel Caps : 0x%x", conn.proto_major, conn.proto_minor, conn.capable)
 
+	// Capture fuse instance pointer for graceful loop shutdown
+	C.capture_fuse_context_ptr()
+
 	if fuseFS.kernelListCacheTtlInSec > 0 {
 		log.Warn("Libfuse::libfuse2_init : kernel-list-cache not supported on fuse2, disabling")
 		fuseFS.kernelListCacheTtlInSec = 0
-		if fuseFS.kernelListCacheTracker != nil {
-			fuseFS.kernelListCacheTracker.stop()
-			fuseFS.kernelListCacheTracker = nil
-		}
+		fuseFS.stopKernelListCacheTracker()
 	}
 
 	if (conn.capable & C.FUSE_CAP_ASYNC_READ) != 0 {
@@ -271,12 +275,16 @@ func libfuse2_init(conn *C.fuse_conn_info_t) (res unsafe.Pointer) {
 	log.Info("Libfuse::libfuse2_init : want: 0x%x, max_readahead: %d, max_background: %d",
 		conn.want, conn.max_readahead, conn.max_background)
 
+	fuseFS.markMountReady()
+
 	return nil
 }
 
 //export libfuse_destroy
 func libfuse_destroy(data unsafe.Pointer) {
 	log.Trace("Libfuse::libfuse2_destroy : destroy")
+	fuseFS.stopKernelListCacheTracker()
+	C.set_fuse_ptr(nil)
 }
 
 // fillStat fills stbuf with the attributes of a file or directory

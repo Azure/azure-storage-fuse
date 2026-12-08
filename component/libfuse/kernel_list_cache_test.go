@@ -6,6 +6,7 @@
 package libfuse
 
 import (
+	"sync"
 	"testing"
 	"time"
 
@@ -190,6 +191,26 @@ func (s *kernelListCacheTestSuite) TestStartStop() {
 	t := newTestTracker(50 * time.Millisecond)
 	t.start()
 	t.stop()
+}
+
+// TestStopIdempotentAndConcurrent verifies that repeated and concurrent stop calls
+// (such as libfuse_destroy racing with Libfuse.Stop) never panic on closing stopCh.
+func (s *kernelListCacheTestSuite) TestStopIdempotentAndConcurrent() {
+	tracker := newTestTracker(20 * time.Millisecond)
+	tracker.start()
+	fuseFS.kernelListCacheTracker.Store(tracker)
+
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			fuseFS.stopKernelListCacheTracker()
+			tracker.stop()
+		}()
+	}
+	wg.Wait()
+	s.assert.Nil(fuseFS.kernelListCacheTracker.Load())
 }
 
 // TestSweeperGoroutineEvictsEntries is an integration test that runs the sweeper

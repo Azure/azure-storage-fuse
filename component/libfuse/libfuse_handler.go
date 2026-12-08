@@ -241,6 +241,10 @@ func (lf *Libfuse) destroyFuse() error {
 	return nil
 }
 
+func exitFuseLoop() bool {
+	return C.exit_fuse() == 0
+}
+
 func (lf *Libfuse) configureWritebackCache(conn *C.fuse_conn_info_t) {
 	// Read-only mounts have no writes to buffer and must accept refreshed file sizes.
 	if lf.readOnly {
@@ -265,8 +269,8 @@ func libfuse_init(conn *C.fuse_conn_info_t, cfg *C.fuse_config_t) (res unsafe.Po
 
 	log.Info("Libfuse::libfuse_init : Kernel FUSE version: %d.%d, Kernel Caps : 0x%x", conn.proto_major, conn.proto_minor, conn.capable)
 
-	// Capture fuse instance pointer for later use in kernel list cache invalidation
-	C.set_fuse_ptr(C.fuse_get_context().fuse)
+	// Capture fuse instance pointer for later use in kernel list cache invalidation and shutdown
+	C.capture_fuse_context_ptr()
 
 	if fuseFS.kernelListCacheTtlInSec > 0 {
 		kernelListCacheSupport := C.kernel_supports_dir_cache(conn)
@@ -289,10 +293,7 @@ func libfuse_init(conn *C.fuse_conn_info_t, cfg *C.fuse_config_t) (res unsafe.Po
 				conn.proto_major, conn.proto_minor, fuseFS.kernelListCacheTtlInSec)
 		} else {
 			fuseFS.kernelListCacheTtlInSec = 0
-			if fuseFS.kernelListCacheTracker != nil {
-				fuseFS.kernelListCacheTracker.stop()
-				fuseFS.kernelListCacheTracker = nil
-			}
+			fuseFS.stopKernelListCacheTracker()
 		}
 	}
 
@@ -359,6 +360,8 @@ func libfuse_init(conn *C.fuse_conn_info_t, cfg *C.fuse_config_t) (res unsafe.Po
 	log.Info("Libfuse::libfuse_init : want: 0x%x, max_read: %d, max_write: %d, max_readahead: %d, max_background: %d",
 		conn.want, conn.max_read, conn.max_write, conn.max_readahead, conn.max_background)
 
+	fuseFS.markMountReady()
+
 	return nil
 }
 
@@ -368,13 +371,10 @@ func libfuse_destroy(data unsafe.Pointer) {
 	// Stop the TTL sweeper goroutine before clearing g_fuse to eliminate the race
 	// where the sweeper reads a non-nil g_fuse, then calls fuse_invalidate_path
 	// after the FUSE instance has been freed.
-	if fuseFS != nil && fuseFS.kernelListCacheTracker != nil {
-		fuseFS.kernelListCacheTracker.stop()
-		fuseFS.kernelListCacheTracker = nil
-	}
+	fuseFS.stopKernelListCacheTracker()
 	// Clear the fuse instance pointer so that any post-destroy call to
-	// fuse_invalidate_path (e.g. from a stale pointer) safely returns -1
-	// instead of dereferencing a freed libfuse struct.
+	// fuse_invalidate_path or exit_fuse safely returns -1 instead of
+	// dereferencing a freed libfuse struct.
 	C.set_fuse_ptr(nil)
 }
 
@@ -502,7 +502,7 @@ func libfuse_opendir(path *C.char, fi *C.fuse_file_info_t) C.int {
 
 	log.Trace("Libfuse::libfuse_opendir : %s, handle: %d", name, handle.ID)
 
-	if tracker := fuseFS.kernelListCacheTracker; tracker != nil {
+	if tracker := fuseFS.kernelListCacheTracker.Load(); tracker != nil {
 		// FUSE_CAP_AUTO_INVAL_DATA (enabled by the kernel by default) causes the kernel
 		// to compare the directory's mtime from GETATTR against the mtime it saw when it
 		// cached the listing.  If the mtime has changed, the kernel discards the cached
