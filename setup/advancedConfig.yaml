@@ -13,10 +13,10 @@
 #   5. For non-HNS (flat namespace) accounts blobfuse expects special directory marker files to 
 #      exists in container to identify a directory. 
 #      If these files do not exist in container, then 'virtual-directory: true' in 'azstorage' section is required
-#   6. By default 'writeback-cache' is enabled for libfuse3 and this may result in append/write operations to fail.
-#      Either you can disable 'writeback-cache', which might hurt the performance
-#      or you can configure blobfuse2 to ignore open flags given by user and make it work with ''writeback-cache'.
-#      'libfuse' sectoin below has both the configurations.
+#   6. FUSE 3 writeback caching is disabled on read-only mounts. On read-write mounts it is enabled
+#      by default when supported by the kernel and direct I/O is off. It buffers writes and can affect
+#      O_APPEND and O_WRONLY opens. Set 'libfuse.disable-writeback-cache: true' to disable writeback
+#      (which can reduce write performance), or use '--ignore-open-flags=true' to ignore those flags.
 #   7. If are you using 'allow-other: true' config then make sure user_allow_other is enabled in /etc/fuse.conf file as 
 #      well otherwise mount will fail. By default /etc/fuse.conf will have this option disabled we just need to 
 #      enable it and save the file.
@@ -25,9 +25,11 @@
 #      flag to false in mount command.
 #   9. If you are using 'file_cache' component then make sure you have enough disk space available for cache.
 #  10. 'sdk-trace' has been removed with v2.3.0 release and setting log level to log_debug will auto enable these logs.
-#  11. If blobs can be modified outside Blobfuse2, set 'disable-kernel-cache: true' and configure
-#      'attr_cache.timeout-sec' for the required attribute freshness. FUSE writeback caching otherwise
-#      retains the kernel's size, mtime, and ctime values even when Blobfuse2 returns updated attributes.
+#  11. On read-write mounts, writeback caching can retain the kernel's size, mtime, and ctime
+#      even when Blobfuse2 reports updated attributes. Disabling writeback lets the kernel accept
+#      refreshed attributes without disabling read caching. For external blob updates that also
+#      require bypassing kernel caches, set 'disable-kernel-cache: true' and configure
+#      'attr_cache.timeout-sec' for the required attribute freshness.
 # -----------------------------------------------------------------------------------------------------------------------
 
 
@@ -37,7 +39,7 @@ foreground: true|false <run blobfuse2 in foreground or background>
 # Common configurations
 allow-other: true|false <allow other users to access the mounted directory - used for FUSE and File Cache>
 nonempty: true|false <allow mounting on non-empty directory>
-disable-kernel-cache: true|false <disable kernel cache but keep Blobfuse2 cache. Required when blobs can be modified outside Blobfuse2; configure attr_cache.timeout-sec for attribute freshness. Default - false>
+disable-kernel-cache: true|false <disable kernel cache but keep Blobfuse2 cache; configure attr_cache.timeout-sec for attribute freshness. Default - false>
 
 # Dynamic profiler related configuration. This helps to root-cause high memory/cpu usage related issues.
 dynamic-profile: true|false <allows to turn on dynamic profiler for cpu/memory usage monitoring. Only for debugging, shall not be used in production>
@@ -67,6 +69,7 @@ components:
 
 # Libfuse configuration
 libfuse:
+  disable-writeback-cache: true|false <disable FUSE 3 kernel write buffering on read-write mounts. Default - false>
   default-permission: 0777|0666|0644|0444 <default permissions to be presented for block blobs>
   attribute-expiration-sec: <time kernel can cache inode attributes (in sec). Default - 120 sec>
   entry-expiration-sec: <time kernel can cache directory listing attributes (in sec). Default - 120 sec>

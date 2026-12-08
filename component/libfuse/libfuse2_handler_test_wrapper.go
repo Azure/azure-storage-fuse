@@ -818,6 +818,23 @@ func testOpenAppendFlagDisableWritebackCache(suite *libfuseTestSuite) {
 	suite.assert.Equal(C.int(0), err)
 }
 
+func (suite *libfuseTestSuite) TestOpenReadOnlyWithAppendFlag() {
+	defer suite.cleanupTest()
+	suite.libfuse.readOnly = true
+
+	path := C.CString("/path")
+	defer C.free(unsafe.Pointer(path))
+	info := &C.fuse_file_info_t{flags: C.O_RDONLY | C.O_APPEND}
+	handle := handlemap.NewHandle("path")
+	suite.mock.EXPECT().OpenFile(internal.OpenFileOptions{
+		Name: "path", Flags: C.O_RDONLY, Mode: fs.FileMode(suite.libfuse.filePermission),
+	}).Return(handle, nil)
+
+	suite.Require().Zero(libfuse_open(path, info))
+	suite.mock.EXPECT().ReleaseFile(internal.ReleaseFileOptions{Handle: handle}).Return(nil)
+	suite.assert.Zero(libfuse_release(path, info))
+}
+
 func testOpenAppendFlagIgnoreAppendFlag(suite *libfuseTestSuite) {
 	defer suite.cleanupTest()
 	suite.cleanupTest() // clean up the default libfuse generated
