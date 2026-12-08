@@ -196,15 +196,16 @@ func (suite *fileCacheTestSuite) TestStartupLogging() {
 	suite.cleanupTest()
 
 	for _, tc := range []struct {
-		name        string
-		populated   bool
-		missing     bool
-		warningsOff bool
+		name      string
+		populated bool
+		missing   bool
+		trace     bool
+		message   string
 	}{
-		{name: "empty cache"},
-		{name: "reused cache", populated: true},
-		{name: "warnings disabled", populated: true, warningsOff: true},
-		{name: "cache directory removed before start", missing: true},
+		{name: "empty cache", message: "cache directory is empty"},
+		{name: "reused cache", populated: true, message: "reusing non-empty cache directory"},
+		{name: "before eviction policy startup", populated: true, trace: true, message: "reusing non-empty cache directory"},
+		{name: "cache directory removed before start", missing: true, message: "unable to inspect cache directory"},
 	} {
 		suite.Run(tc.name, func() {
 			t := suite.T()
@@ -218,9 +219,9 @@ func (suite *fileCacheTestSuite) TestStartupLogging() {
 
 			logPath := filepath.Join(t.TempDir(), "blobfuse2.log")
 			func() {
-				level := common.ELogLevel.LOG_TRACE()
-				if tc.warningsOff {
-					level = common.ELogLevel.LOG_ERR()
+				level := common.ELogLevel.LOG_CRIT()
+				if tc.trace {
+					level = common.ELogLevel.LOG_TRACE()
 				}
 				require.NoError(t, log.SetDefaultLogger("base", common.LogConfig{
 					FilePath: logPath,
@@ -241,16 +242,11 @@ func (suite *fileCacheTestSuite) TestStartupLogging() {
 			}()
 			output, err := os.ReadFile(logPath)
 			require.NoError(t, err)
-			if tc.populated && !tc.warningsOff {
-				reuse := strings.Index(string(output), "reusing non-empty cache directory")
-				require.NotEqual(t, -1, reuse)
-				assert.Greater(t, strings.Index(string(output), "lruPolicy::StartPolicy"), reuse,
+			message := fmt.Sprintf("FileCache::Start : %s [%s]", tc.message, cachePath)
+			require.Contains(t, string(output), message)
+			if tc.trace {
+				assert.Greater(t, strings.Index(string(output), "lruPolicy::StartPolicy"), strings.Index(string(output), message),
 					"cache reuse should be reported before the eviction policy starts its disk-usage scan")
-			} else {
-				assert.NotContains(t, string(output), "reusing non-empty cache directory")
-			}
-			if tc.missing {
-				assert.Contains(t, string(output), "unable to inspect cache directory")
 			}
 		})
 	}

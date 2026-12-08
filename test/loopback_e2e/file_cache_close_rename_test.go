@@ -153,13 +153,20 @@ func checkFileCacheStartupLogs(t *testing.T, m *loopbackMount, cleanup bool) {
 	for {
 		log := readOutput(m.log)
 		if ready := strings.Index(log, "Notifying parent for successful mount"); ready >= 0 {
-			decision := strings.Index(log, fmt.Sprintf("cleanup-on-start enabled: %t for file cache [%s]", cleanup, cache))
+			decision := strings.Index(log, fmt.Sprintf("cleanup-on-start enabled: %t for file_cache [%s]", cleanup, cache))
 			if decision < 0 || decision >= ready {
 				t.Fatalf("expected the cleanup decision before the mount notification:\n%s", log)
 			}
 			reuse := strings.Index(log, "reusing non-empty cache directory ["+cache+"]")
-			if cleanup && reuse >= 0 || !cleanup && (reuse <= decision || reuse >= ready) {
-				t.Fatalf("unexpected cache reuse warning with startup cleanup %t:\n%s", cleanup, log)
+			state := reuse
+			if cleanup {
+				if reuse >= 0 {
+					t.Fatalf("unexpected cache reuse after startup cleanup:\n%s", log)
+				}
+				state = strings.Index(log, "cache directory is empty ["+cache+"]")
+			}
+			if state <= decision || state >= ready {
+				t.Fatalf("expected cache state after the cleanup decision and before mount notification:\n%s", log)
 			}
 			if cleanup {
 				if _, err := os.Stat(filepath.Join(cache, "cached")); !os.IsNotExist(err) {

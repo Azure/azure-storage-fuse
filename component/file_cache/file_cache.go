@@ -127,7 +127,7 @@ func (fc *FileCache) Start(ctx context.Context) error {
 		return fmt.Errorf("config error in %s error [cache policy missing]", fc.Name())
 	}
 
-	if fc.allowNonEmpty && log.GetLogLevel() >= common.ELogLevel.LOG_WARNING() {
+	if fc.allowNonEmpty {
 		fc.logCacheReuse()
 	}
 
@@ -432,13 +432,14 @@ func isLocalDirEmpty(path string) (bool, error) {
 func (fc *FileCache) logCacheReuse() {
 	empty, err := isLocalDirEmpty(fc.tmpPath)
 	if err != nil {
-		log.Warn("FileCache::Start : unable to inspect cache directory [%s]: %v", fc.tmpPath, err)
+		log.Crit("FileCache::Start : unable to inspect cache directory [%s]: %v", fc.tmpPath, err)
 		return
 	}
 	if empty {
+		log.Crit("FileCache::Start : cache directory is empty [%s]", fc.tmpPath)
 		return
 	}
-	log.Warn("FileCache::Start : reusing non-empty cache directory [%s]", fc.tmpPath)
+	log.Crit("FileCache::Start : reusing non-empty cache directory [%s]", fc.tmpPath)
 }
 
 // validateObjectName rejects names that would resolve outside the cache directory.

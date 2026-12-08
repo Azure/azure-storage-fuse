@@ -788,9 +788,7 @@ func cleanupCachePath(componentName string, globalCleanupFlag bool) error {
 
 	// Clean up if either global or component-specific flag is set
 	cleanupEnabled := globalCleanupFlag || componentCleanupFlag
-	if componentName == "file_cache" {
-		log.Crit("Mount::cleanupCachePath : cleanup-on-start enabled: %t for file cache [%s]", cleanupEnabled, cachePath)
-	}
+	log.Crit("Mount::cleanupCachePath : cleanup-on-start enabled: %t for %s [%s]", cleanupEnabled, componentName, cachePath)
 	if cleanupEnabled {
 		if err := common.TempCacheCleanup(cachePath); err != nil {
 			return fmt.Errorf("failed to cleanup temp cache path: %s for %s component: %v", cachePath, componentName, err)
