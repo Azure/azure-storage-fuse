@@ -240,6 +240,13 @@ func (l *BaseLogger) logEvent(lvl string, format string, args ...any) {
 		return
 	}
 
+	// Fast lock-free check: skip formatting and enqueueing once Destroy has signaled shutdown.
+	select {
+	case <-l.stopCh:
+		return
+	default:
+	}
+
 	// Only log if the log level matches the log request
 	_, fn, ln, _ := runtime.Caller(3)
 	msg := fmt.Sprintf(format, args...)
@@ -261,16 +268,15 @@ func (l *BaseLogger) logEvent(lvl string, format string, args ...any) {
 		msg = fmt.Sprintf("%s%s", base, remaining)
 	}
 
-	// Prefer dropping immediately once Destroy has signaled shutdown.
-	select {
-	case <-l.stopCh:
-		return
-	default:
-	}
-
+	// Fast path avoids runtime.selectgo (and stopCh lock contention) while logCh has space;
+	// fall back to a cancellable select if the buffer is full so Destroy cannot deadlock callers.
 	select {
 	case l.logCh <- msg:
-	case <-l.stopCh:
+	default:
+		select {
+		case l.logCh <- msg:
+		case <-l.stopCh:
+		}
 	}
 }
 

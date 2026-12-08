@@ -599,3 +599,30 @@ func TestBaseLoggerInitWithInvalidLevelDoesNotBlock(t *testing.T) {
 	assert.Equal(t, common.ELogLevel.LOG_DEBUG(), logger.GetLogLevel())
 	assert.NoError(t, logger.Destroy())
 }
+
+func TestBaseLoggerFullChannelUnblocksOnDestroy(t *testing.T) {
+	logger := &BaseLogger{
+		logCh:        make(chan string, 1),
+		stopCh:       make(chan struct{}),
+		streamOutput: true,
+		fileConfig: LogFileConfig{
+			LogLevel: common.ELogLevel.LOG_DEBUG(),
+			LogTag:   "test",
+		},
+	}
+	logger.logCh <- "buffer-full"
+
+	done := make(chan struct{})
+	go func() {
+		logger.Info("blocked-until-destroy")
+		close(done)
+	}()
+
+	// Close stopCh via Destroy (no dumper running, so logCh stays full) and confirm logEvent returns.
+	assert.NoError(t, logger.Destroy())
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("logEvent stayed blocked on full logCh after Destroy")
+	}
+}
