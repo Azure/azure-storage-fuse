@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Azure/azure-storage-fuse/v2/common"
@@ -600,29 +601,54 @@ func TestBaseLoggerInitWithInvalidLevelDoesNotBlock(t *testing.T) {
 	assert.NoError(t, logger.Destroy())
 }
 
+type signalingStringer struct {
+	called chan struct{}
+}
+
+func (s signalingStringer) String() string {
+	close(s.called)
+	return "blocked-until-destroy"
+}
+
 func TestBaseLoggerFullChannelUnblocksOnDestroy(t *testing.T) {
-	logger := &BaseLogger{
-		logCh:        make(chan string, 1),
-		stopCh:       make(chan struct{}),
-		streamOutput: true,
-		fileConfig: LogFileConfig{
-			LogLevel: common.ELogLevel.LOG_DEBUG(),
-			LogTag:   "test",
-		},
-	}
-	logger.logCh <- "buffer-full"
+	synctest.Test(t, func(t *testing.T) {
+		logger := &BaseLogger{
+			logCh:        make(chan string, 1),
+			stopCh:       make(chan struct{}),
+			streamOutput: true,
+			fileConfig: LogFileConfig{
+				LogLevel: common.ELogLevel.LOG_DEBUG(),
+				LogTag:   "test",
+			},
+		}
+		logger.logCh <- "buffer-full"
 
-	done := make(chan struct{})
-	go func() {
-		logger.Info("blocked-until-destroy")
-		close(done)
-	}()
+		enteredFormat := make(chan struct{})
+		done := make(chan struct{})
+		go func() {
+			logger.Info("%s", signalingStringer{called: enteredFormat})
+			close(done)
+		}()
 
-	// Close stopCh via Destroy (no dumper running, so logCh stays full) and confirm logEvent returns.
-	assert.NoError(t, logger.Destroy())
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("logEvent stayed blocked on full logCh after Destroy")
-	}
+		// Wait until logEvent has passed the initial stopCh check, formatted the message,
+		// and is durably blocked on the full-channel fallback select.
+		<-enteredFormat
+		synctest.Wait()
+
+		select {
+		case <-done:
+			t.Fatal("logEvent returned before Destroy while logCh was full")
+		default:
+		}
+
+		// Close stopCh via Destroy (no dumper running, so logCh stays full) and confirm logEvent unblocks.
+		assert.NoError(t, logger.Destroy())
+		synctest.Wait()
+
+		select {
+		case <-done:
+		default:
+			t.Fatal("logEvent stayed blocked on full logCh after Destroy")
+		}
+	})
 }
