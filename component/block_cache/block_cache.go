@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"container/list"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -25,6 +26,7 @@ import (
 	"github.com/Azure/azure-storage-fuse/v2/internal"
 	"github.com/Azure/azure-storage-fuse/v2/internal/handlemap"
 	"github.com/vibhansa-msft/tlru"
+	"golang.org/x/sys/unix"
 )
 
 /* NOTES:
@@ -38,10 +40,11 @@ import (
 type BlockCache struct {
 	internal.BaseComponent
 
-	blockSize       uint64          // Size of each block to be cached
-	memSize         uint64          // Mem size to be used for caching at the startup
-	mntPath         string          // Mount path
-	tmpPath         string          // Disk path where these blocks will be cached
+	blockSize       uint64 // Size of each block to be cached
+	memSize         uint64 // Mem size to be used for caching at the startup
+	mntPath         string // Mount path
+	tmpPath         string // Disk path where these blocks will be cached
+	root            *common.CacheRoot
 	diskSize        uint64          // Size of disk space allocated for the caching
 	diskTimeout     uint32          // Timeout for which disk blocks will be cached
 	workers         uint32          // Number of threads working to fetch the blocks
@@ -58,6 +61,9 @@ type BlockCache struct {
 	stream          *Stream
 	lazyWrite       bool           // Flag to indicate if lazy write is enabled
 	fileCloseOpt    sync.WaitGroup // Wait group to wait for all async close operations to complete
+	closeMu         sync.Mutex
+	stopping        bool
+	stopDone        chan struct{}
 }
 
 // Structure defining your config parameters
@@ -139,22 +145,24 @@ func (bc *BlockCache) Start(ctx context.Context) error {
 func (bc *BlockCache) Stop() error {
 	log.Trace("BlockCache::Stop : Stopping component %s", bc.Name())
 
-	if bc.lazyWrite {
-		// Wait for all async upload to complete if any
-		log.Info("BlockCache::Stop : Waiting for async close to complete")
-		bc.fileCloseOpt.Wait()
-	}
+	bc.closeMu.Lock()
+	bc.stopping = true
+	bc.closeMu.Unlock()
+	defer close(bc.stopDone)
+	bc.fileCloseOpt.Wait()
 
 	// Wait for thread pool to stop
 	bc.threadPool.Stop()
 
 	// Clear the disk cache on exit
-	if bc.tmpPath != "" {
+	var err error
+	if bc.root != nil {
 		_ = bc.diskPolicy.Stop()
-		_ = common.TempCacheCleanup(bc.tmpPath)
+		err = bc.root.Cleanup()
+		err = errors.Join(err, bc.root.Close())
 	}
 
-	return nil
+	return err
 }
 
 // GenConfig : Generate the default config for the component
@@ -258,6 +266,10 @@ func (bc *BlockCache) Configure(_ bool) error {
 	bc.tmpPath = common.ExpandPath(conf.TmpPath)
 
 	if bc.tmpPath != "" {
+		bc.tmpPath, err = filepath.Abs(bc.tmpPath)
+		if err != nil {
+			return err
+		}
 		//check mnt path is not same as temp path
 		err = config.UnmarshalKey("mount-path", &bc.mntPath)
 		if err != nil {
@@ -269,27 +281,6 @@ func (bc *BlockCache) Configure(_ bool) error {
 			log.Err("BlockCache: config error [tmp-path is same as mount path]")
 			return fmt.Errorf("config error in %s error [tmp-path is same as mount path]", bc.Name())
 		}
-
-		// Extract values from 'conf' and store them as you wish here
-		_, err = os.Stat(bc.tmpPath)
-		if os.IsNotExist(err) {
-			log.Info("BlockCache: config error [tmp-path does not exist. attempting to create tmp-path.]")
-			err := os.Mkdir(bc.tmpPath, os.FileMode(0755))
-			if err != nil {
-				log.Err("BlockCache: config error creating directory of temp path after clean [%s]", err.Error())
-				return fmt.Errorf("config error in %s [%s]", bc.Name(), err.Error())
-			}
-		}
-
-		if !common.IsDirectoryEmpty(bc.tmpPath) {
-			log.Err("BlockCache: config error %s directory is not empty", bc.tmpPath)
-			return fmt.Errorf("config error in %s [%s]", bc.Name(), "temp directory not empty")
-		}
-
-		bc.diskSize = bc.getDefaultDiskSize(bc.tmpPath)
-		if config.IsSet(compName + ".disk-size-mb") {
-			bc.diskSize = conf.DiskSize * _1MB
-		}
 	}
 
 	if (uint64(bc.prefetch) * uint64(bc.blockSize)) > bc.memSize {
@@ -298,11 +289,29 @@ func (bc *BlockCache) Configure(_ bool) error {
 	}
 
 	if bc.tmpPath != "" {
+		root, err := common.OpenCacheRoot(bc.tmpPath, true)
+		if err != nil {
+			return fmt.Errorf("config error in %s [%w]", bc.Name(), err)
+		}
+		entries, err := root.ReadDir(".")
+		if err != nil || len(entries) != 0 {
+			_ = root.Close()
+			if err != nil {
+				return fmt.Errorf("config error in %s [%w]", bc.Name(), err)
+			}
+			return fmt.Errorf("config error in %s [temp directory not empty]", bc.Name())
+		}
+		bc.diskSize = bc.getDefaultDiskSize(bc.tmpPath)
+		if config.IsSet(compName + ".disk-size-mb") {
+			bc.diskSize = conf.DiskSize * _1MB
+		}
 		bc.diskPolicy, err = tlru.New(uint32((bc.diskSize)/bc.blockSize), bc.diskTimeout, bc.diskEvict, 60, bc.checkDiskUsage)
 		if err != nil {
+			_ = root.Close()
 			log.Err("BlockCache::Configure : fail to create LRU for memory nodes [%s]", err.Error())
 			return fmt.Errorf("config error in %s [%s]", bc.Name(), err.Error())
 		}
+		bc.root = root
 	}
 
 	log.Crit("BlockCache::Configure : block size %v, mem size %v, worker %v, prefetch %v, disk path %v, max size %v, "+
@@ -336,6 +345,9 @@ func (bc *BlockCache) getDefaultMemSize() uint64 {
 
 // CreateFile: Create a new file
 func (bc *BlockCache) CreateFile(options internal.CreateFileOptions) (*handlemap.Handle, error) {
+	if !common.IsValidObjectName(options.Name) {
+		return nil, syscall.EINVAL
+	}
 	log.Trace("BlockCache::CreateFile : name=%s, mode=%d", options.Name, options.Mode)
 
 	_, err := bc.NextComponent().CreateFile(options)
@@ -357,6 +369,9 @@ func (bc *BlockCache) CreateFile(options internal.CreateFileOptions) (*handlemap
 
 // OpenFile: Create a handle for the file user has requested to open
 func (bc *BlockCache) OpenFile(options internal.OpenFileOptions) (*handlemap.Handle, error) {
+	if !common.IsValidObjectName(options.Name) {
+		return nil, syscall.EINVAL
+	}
 	log.Trace("BlockCache::OpenFile : name=%s, flags=%s, mode=%s",
 		options.Name, common.PrettyOpenFlags(options.Flags), options.Mode)
 
@@ -479,7 +494,15 @@ func (bc *BlockCache) FlushFile(options internal.FlushFileOptions) error {
 
 // ReleaseFile: File is closed by application so release all the blocks and submit back to blockPool
 func (bc *BlockCache) ReleaseFile(options internal.ReleaseFileOptions) error {
+	bc.closeMu.Lock()
+	if bc.stopping {
+		bc.closeMu.Unlock()
+		<-bc.stopDone
+		bc.releaseBuffers(options.Handle, false)
+		return syscall.EBADF
+	}
 	bc.fileCloseOpt.Add(1)
+	bc.closeMu.Unlock()
 	if !bc.lazyWrite {
 		// Sync close is called so wait till the upload completes
 		return bc.releaseFileInternal(options)
@@ -505,27 +528,34 @@ func (bc *BlockCache) releaseFileInternal(options internal.ReleaseFileOptions) e
 		}
 	}
 
+	bc.releaseBuffers(options.Handle, true)
+	return err
+}
+
+func (bc *BlockCache) releaseBuffers(handle *handlemap.Handle, wait bool) {
 	// Release the blocks that are in use and wipe out handle map
 	// If FlushFile failed above then unflushed data is lost
-	options.Handle.Cleanup()
+	handle.Cleanup()
 
 	// Release the buffers which are still under download after they have been written
-	blockList := options.Handle.Buffers.Cooking
+	blockList := handle.Buffers.Cooking
 	node := blockList.Front()
 	for ; node != nil; node = blockList.Front() {
 		// Due to prefetch there might be some downloads still going on
 		block := blockList.Remove(node).(*Block)
 
 		// Wait for download to complete and then free up this block
-		<-block.state
+		if wait {
+			<-block.state
+		}
 		block.node = nil
 		block.ReUse()
 		bc.blockPool.Release(block)
 	}
-	options.Handle.Buffers.Cooking = nil
+	handle.Buffers.Cooking = nil
 
 	// Release the blocks that are ready to be reused
-	blockList = options.Handle.Buffers.Cooked
+	blockList = handle.Buffers.Cooked
 	node = blockList.Front()
 	for ; node != nil; node = blockList.Front() {
 		block := blockList.Remove(node).(*Block)
@@ -534,9 +564,7 @@ func (bc *BlockCache) releaseFileInternal(options internal.ReleaseFileOptions) e
 		block.ReUse()
 		bc.blockPool.Release(block)
 	}
-	options.Handle.Buffers.Cooked = nil
-
-	return err
+	handle.Buffers.Cooked = nil
 }
 
 func (bc *BlockCache) getBlockSize(fileSize uint64, block *Block) uint64 {
@@ -979,43 +1007,43 @@ func (bc *BlockCache) download(item *workItem) {
 
 		// Check local file exists for this offset and file combination or not
 		localPath = filepath.Join(bc.tmpPath, fileName)
-		_, err := os.Stat(localPath)
+		_, err := bc.root.Stat(localPath)
 
 		if err == nil {
 			// If file exists then read the block from the local file
-			f, err := os.Open(localPath)
+			f, err := bc.root.Open(localPath)
 			if err != nil {
 				// On any disk failure we do not fail the download flow
 				log.Err("BlockCache::download : Failed to open file %s [%s]", fileName, err.Error())
-				_ = os.Remove(localPath)
+				_ = bc.root.Remove(localPath)
 			} else {
 				var successfulRead = true
 				numberOfBytes, err := f.Read(item.block.data)
 				if err != nil {
 					log.Err("BlockCache::download : Failed to read data from disk cache %s [%s]", fileName, err.Error())
 					successfulRead = false
-					_ = os.Remove(localPath)
+					_ = bc.root.Remove(localPath)
 				}
 
 				if numberOfBytes != int(bc.blockSize) && item.block.offset+uint64(numberOfBytes) != uint64(item.handle.Size) {
 					log.Err("BlockCache::download : Local data retrieved from disk size mismatch, Expected %v, OnDisk %v, fileSize %v", bc.getBlockSize(uint64(item.handle.Size), item.block), numberOfBytes, item.handle.Size)
 					successfulRead = false
-					_ = os.Remove(localPath)
+					_ = bc.root.Remove(localPath)
 				}
-
-				f.Close()
 
 				if successfulRead {
 					// If user has enabled consistency check then compute the md5sum and match it in xattr
-					successfulRead = checkBlockConsistency(bc, item, numberOfBytes, localPath, fileName)
+					successfulRead = checkBlockConsistency(bc, item, numberOfBytes, f, fileName)
 
 					// We have read the data from disk so there is no need to go over network
 					// Just mark the block that download is complete
 					if successfulRead {
+						_ = f.Close()
 						item.block.Ready(BlockStatusDownloaded)
 						return
 					}
 				}
+				_ = f.Close()
 			}
 		}
 	}
@@ -1061,32 +1089,10 @@ func (bc *BlockCache) download(item *workItem) {
 	}
 
 	if bc.tmpPath != "" {
-		err := os.MkdirAll(filepath.Dir(localPath), 0777)
-		if err != nil {
-			log.Err("BlockCache::download : error creating directory structure for file %s [%s]", localPath, err.Error())
-			return
-		}
-
-		// Dump this block to local disk cache
-		f, err := os.Create(localPath)
-		if err == nil {
-			_, err := f.Write(item.block.data[:n])
-			if err != nil {
-				log.Err("BlockCache::download : Failed to write %s to disk [%v]", localPath, err.Error())
-				_ = os.Remove(localPath)
-			}
-
-			f.Close()
+		if err := bc.writeDiskBlock(fileName, item.block.data[:n]); err == nil {
 			bc.diskPolicy.Refresh(diskNode.(*list.Element))
-
-			// If user has enabled consistency check then compute the md5sum and save it in xattr
-			if bc.consistency {
-				hash := common.GetCRC64(item.block.data, n)
-				err = syscall.Setxattr(localPath, "user.md5sum", hash, 0)
-				if err != nil {
-					log.Err("BlockCache::download : Failed to set md5sum for file %s [%v]", localPath, err.Error())
-				}
-			}
+		} else {
+			log.Err("BlockCache::download : Failed to cache block %s [%s]", fileName, err)
 		}
 	}
 
@@ -1094,7 +1100,7 @@ func (bc *BlockCache) download(item *workItem) {
 	item.block.Ready(BlockStatusDownloaded)
 }
 
-func checkBlockConsistency(blockCache *BlockCache, item *workItem, numberOfBytes int, localPath, fileName string) bool {
+func checkBlockConsistency(blockCache *BlockCache, item *workItem, numberOfBytes int, f *os.File, fileName string) bool {
 	if !blockCache.consistency {
 		return true
 	}
@@ -1103,19 +1109,44 @@ func checkBlockConsistency(blockCache *BlockCache, item *workItem, numberOfBytes
 
 	// Retrieve MD5 checksum from xattr
 	xattrHash := make([]byte, 8)
-	_, err := syscall.Getxattr(localPath, "user.md5sum", xattrHash)
+	_, err := unix.Fgetxattr(int(f.Fd()), "user.md5sum", xattrHash)
 	if err != nil {
 		log.Err("BlockCache::download : Failed to get md5sum for file %s [%v]", fileName, err.Error())
 	} else {
 		// Compare checksums
 		if !bytes.Equal(actualHash, xattrHash) {
 			log.Err("BlockCache::download : MD5 checksum mismatch for file %s, expected %v, got %v", fileName, xattrHash, actualHash)
-			_ = os.Remove(localPath)
+			_ = blockCache.root.Remove(fileName)
 			return false
 		}
 	}
 
 	return true
+}
+
+func (bc *BlockCache) writeDiskBlock(name string, data []byte) error {
+	if !common.IsValidObjectName(name) {
+		return syscall.EINVAL
+	}
+	if err := bc.root.MkdirAll(filepath.Dir(name), 0755); err != nil {
+		return err
+	}
+	f, err := bc.root.OpenFile(name, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if _, err = f.Write(data); err != nil {
+		_ = bc.root.Remove(name)
+		return err
+	}
+	if bc.consistency {
+		hash := common.GetCRC64(data, len(data))
+		if err = unix.Fsetxattr(int(f.Fd()), "user.md5sum", hash, 0); err != nil {
+			log.Err("BlockCache::writeDiskBlock : Failed to set checksum for %s [%s]", name, err)
+		}
+	}
+	return nil
 }
 
 // WriteFile: Write to the local file
@@ -1478,25 +1509,7 @@ func (bc *BlockCache) upload(item *workItem) {
 	}
 
 	if bc.tmpPath != "" {
-		localPath := filepath.Join(bc.tmpPath, fileName)
-
-		err := os.MkdirAll(filepath.Dir(localPath), 0777)
-		if err != nil {
-			log.Err("BlockCache::upload : error creating directory structure for file %s [%s]", localPath, err.Error())
-			goto return_safe
-		}
-
-		// Dump this block to local disk cache
-		f, err := os.Create(localPath)
-		if err == nil {
-			_, err := f.Write(item.block.data[0:blockSize])
-			if err != nil {
-				log.Err("BlockCache::upload : Failed to write %s to disk [%v]", localPath, err.Error())
-				_ = os.Remove(localPath)
-				goto return_safe
-			}
-
-			f.Close()
+		if err := bc.writeDiskBlock(fileName, item.block.data[:blockSize]); err == nil {
 			diskNode, found := bc.fileNodeMap.Load(fileName)
 			if !found {
 				diskNode = bc.diskPolicy.Add(fileName)
@@ -1504,19 +1517,11 @@ func (bc *BlockCache) upload(item *workItem) {
 			} else {
 				bc.diskPolicy.Refresh(diskNode.(*list.Element))
 			}
-
-			// If user has enabled consistency check then compute the md5sum and save it in xattr
-			if bc.consistency {
-				hash := common.GetCRC64(item.block.data, int(blockSize))
-				err = syscall.Setxattr(localPath, "user.md5sum", hash, 0)
-				if err != nil {
-					log.Err("BlockCache::download : Failed to set md5sum for file %s [%v]", localPath, err.Error())
-				}
-			}
+		} else {
+			log.Err("BlockCache::upload : Failed to cache block %s [%s]", fileName, err)
 		}
 	}
 
-return_safe:
 	item.block.flags.Set(BlockFlagSynced)
 	item.block.NoMoreDirty()
 	item.block.Ready(BlockStatusUploaded)
@@ -1751,8 +1756,7 @@ func (bc *BlockCache) diskEvict(node *list.Element) {
 
 	bc.fileNodeMap.Delete(fileName)
 
-	localPath := filepath.Join(bc.tmpPath, fileName)
-	_ = os.Remove(localPath)
+	_ = bc.root.Remove(fileName)
 }
 
 // checkDiskUsage : Callback to check usage of disk and decide whether eviction is needed
@@ -1785,12 +1789,14 @@ func (bc *BlockCache) invalidateDirectory(name string) {
 		return
 	}
 
-	localPath := filepath.Join(bc.tmpPath, name)
-	_ = os.RemoveAll(localPath)
+	_ = bc.root.RemoveAll(name)
 }
 
 // DeleteDir: Recursively invalidate the directory and its children
 func (bc *BlockCache) DeleteDir(options internal.DeleteDirOptions) error {
+	if !common.IsValidObjectName(options.Name) {
+		return syscall.EINVAL
+	}
 	log.Trace("BlockCache::DeleteDir : %s", options.Name)
 
 	err := bc.NextComponent().DeleteDir(options)
@@ -1805,6 +1811,9 @@ func (bc *BlockCache) DeleteDir(options internal.DeleteDirOptions) error {
 
 // RenameDir: Recursively invalidate the source directory and its children
 func (bc *BlockCache) RenameDir(options internal.RenameDirOptions) error {
+	if !common.IsValidObjectName(options.Src) || !common.IsValidObjectName(options.Dst) {
+		return syscall.EINVAL
+	}
 	log.Trace("BlockCache::RenameDir : src=%s, dst=%s", options.Src, options.Dst)
 
 	err := bc.NextComponent().RenameDir(options)
@@ -1819,6 +1828,9 @@ func (bc *BlockCache) RenameDir(options internal.RenameDirOptions) error {
 
 // DeleteFile: Invalidate the file in local cache.
 func (bc *BlockCache) DeleteFile(options internal.DeleteFileOptions) error {
+	if !common.IsValidObjectName(options.Name) {
+		return syscall.EINVAL
+	}
 	log.Trace("BlockCache::DeleteFile : name=%s", options.Name)
 
 	flock := bc.fileLocks.Get(options.Name)
@@ -1831,12 +1843,14 @@ func (bc *BlockCache) DeleteFile(options internal.DeleteFileOptions) error {
 		return err
 	}
 
-	localPath := filepath.Join(bc.tmpPath, options.Name)
-	files, err := filepath.Glob(localPath + "*")
+	if bc.root == nil {
+		return nil
+	}
+	files, err := bc.diskBlocks(options.Name)
 	if err == nil {
 		for _, f := range files {
-			if err := os.Remove(f); err != nil {
-				break
+			if err = bc.root.Remove(f); err != nil {
+				return err
 			}
 		}
 	}
@@ -1846,6 +1860,9 @@ func (bc *BlockCache) DeleteFile(options internal.DeleteFileOptions) error {
 
 // RenameFile: Invalidate the file in local cache.
 func (bc *BlockCache) RenameFile(options internal.RenameFileOptions) error {
+	if !common.IsValidObjectName(options.Src) || !common.IsValidObjectName(options.Dst) {
+		return syscall.EINVAL
+	}
 	log.Trace("BlockCache::RenameFile : src=%s, dst=%s", options.Src, options.Dst)
 
 	sflock := bc.fileLocks.Get(options.Src)
@@ -1862,13 +1879,13 @@ func (bc *BlockCache) RenameFile(options internal.RenameFileOptions) error {
 		return err
 	}
 
-	localSrcPath := filepath.Join(bc.tmpPath, options.Src)
-	localDstPath := filepath.Join(bc.tmpPath, options.Dst)
-
-	files, err := filepath.Glob(localSrcPath + "*")
+	if bc.root == nil {
+		return nil
+	}
+	files, err := bc.diskBlocks(options.Src)
 	if err == nil {
 		for _, f := range files {
-			err = os.Rename(f, strings.Replace(f, localSrcPath, localDstPath, 1))
+			err = bc.root.Rename(f, options.Dst+strings.TrimPrefix(f, options.Src))
 			if err != nil {
 				break
 			}
@@ -1876,6 +1893,24 @@ func (bc *BlockCache) RenameFile(options internal.RenameFileOptions) error {
 	}
 
 	return err
+}
+
+func (bc *BlockCache) diskBlocks(name string) ([]string, error) {
+	dir := filepath.Dir(name)
+	entries, err := bc.root.ReadDir(dir)
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var names []string
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), filepath.Base(name)+"::") {
+			names = append(names, filepath.Join(dir, entry.Name()))
+		}
+	}
+	return names, nil
 }
 
 func (bc *BlockCache) SyncFile(options internal.SyncFileOptions) error {
@@ -1941,6 +1976,7 @@ func (bc *BlockCache) StatFs() (*syscall.Statfs_t, bool, error) {
 func NewBlockCacheComponent() internal.Component {
 	comp := &BlockCache{
 		fileLocks: common.NewLockMap(),
+		stopDone:  make(chan struct{}),
 	}
 	comp.SetName(compName)
 	return comp

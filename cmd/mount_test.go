@@ -748,6 +748,22 @@ func (suite *mountTestSuite) TestCleanUpOnStartFlag() {
 	}
 }
 
+func (suite *mountTestSuite) TestCleanupOnStartRejectsSymlinkedCache() {
+	defer suite.cleanupTest()
+	outside := suite.T().TempDir()
+	marker := filepath.Join(outside, "marker")
+	suite.Require().NoError(os.WriteFile(marker, []byte("keep"), 0600))
+	link := filepath.Join(suite.T().TempDir(), "cache")
+	suite.Require().NoError(os.Symlink(outside, link))
+	for _, component := range []string{"file_cache", "block_cache", "xload"} {
+		config.Set(component+".path", link)
+		suite.Error(cleanupCachePath(component, true))
+		data, err := os.ReadFile(marker)
+		suite.Require().NoError(err)
+		suite.Equal("keep", string(data))
+	}
+}
+
 func TestSkipMountValidationCLIFlag(t *testing.T) {
 	flag := mountCmd.PersistentFlags().Lookup("skip-mount-validation")
 	assert.NotNil(t, flag)

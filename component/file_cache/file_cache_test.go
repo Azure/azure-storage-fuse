@@ -2654,33 +2654,13 @@ func (suite *fileCacheTestSuite) TestZZMountPathConflict() {
 
 func (suite *fileCacheTestSuite) TestCachePathSymlink() {
 	defer suite.cleanupTest()
-	// Setup
-	suite.cleanupTest()
-	err := os.Mkdir(suite.cache_path, 0777)
-	defer os.RemoveAll(suite.cache_path)
-	suite.assert.NoError(err)
-	symlinkPath := suite.cache_path + ".lnk"
-	err = os.Symlink(suite.cache_path, symlinkPath)
-	defer os.Remove(symlinkPath)
-	suite.assert.NoError(err)
+	symlinkPath := filepath.Join(suite.T().TempDir(), "cache-link")
+	suite.Require().NoError(os.Symlink(suite.cache_path, symlinkPath))
 	configuration := fmt.Sprintf("file_cache:\n  path: %s\n  offload-io: true\n\nloopbackfs:\n  path: %s",
 		symlinkPath, suite.fake_storage_path)
-	suite.setupTestHelper(configuration)
-
-	file := "file39"
-	handle, _ := suite.fileCache.CreateFile(internal.CreateFileOptions{Name: file, Mode: 0777})
-	testData := "test data"
-	data := []byte(testData)
-	_, err = suite.fileCache.WriteFile(&internal.WriteFileOptions{Handle: handle, Offset: 0, Data: data})
-	suite.assert.NoError(err)
-	err = suite.fileCache.FlushFile(internal.FlushFileOptions{Handle: handle})
-	suite.assert.NoError(err)
-
-	handle, _ = suite.fileCache.OpenFile(internal.OpenFileOptions{Name: file, Mode: 0777})
-
-	d, err := suite.fileCache.ReadFile(internal.ReadFileOptions{Handle: handle})
-	suite.assert.NoError(err)
-	suite.assert.Equal(data, d)
+	suite.Require().NoError(config.ReadConfigFromReader(strings.NewReader(configuration)))
+	fileCache := NewFileCacheComponent()
+	suite.Error(fileCache.Configure(true))
 }
 
 func (suite *fileCacheTestSuite) TestZZOffloadIO() {

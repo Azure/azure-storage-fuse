@@ -7,6 +7,7 @@ package loopback_e2e
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"flag"
 	"fmt"
 	"io"
@@ -41,16 +42,16 @@ const configTemplate = `logging:
   file-path: %s
 components:
   - libfuse
-  - file_cache
+  - %s
   - loopbackfs
 libfuse:
   direct-io: %t
   attribute-expiration-sec: 0
   entry-expiration-sec: 0
   negative-entry-expiration-sec: 0
-file_cache:
+%s:
   path: %s
-  timeout-sec: 0
+%s
 loopbackfs:
   path: %s
 `
@@ -127,6 +128,77 @@ func TestReadOnlyMountRefreshesFileSize(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkSize(20)
+}
+
+func TestCachePathsRemainConfined(t *testing.T) {
+	for _, component := range []string{"file_cache", "block_cache"} {
+		t.Run(component, func(t *testing.T) {
+			m := mountLoopbackCache(t, true, component)
+			if err := os.WriteFile(filepath.Join(m.dir, "control"), []byte("control"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			data, err := os.ReadFile(filepath.Join(m.dir, "control"))
+			if err != nil || string(data) != "control" {
+				t.Fatalf("normal cache I/O: %q, %v", data, err)
+			}
+
+			outside := t.TempDir()
+			name := "marker"
+			leaf := "file"
+			if component == "block_cache" {
+				name += "::0"
+				leaf += "::0"
+			}
+			marker := filepath.Join(outside, name)
+			original := []byte("outside contents")
+			if err := os.WriteFile(marker, original, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(marker, filepath.Join(m.cache, leaf)); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(outside, filepath.Join(m.cache, "dir")); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(filepath.Join(m.storage, "dir"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(m.storage, "file"), []byte("remote"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			data, err = os.ReadFile(filepath.Join(m.dir, "file"))
+			if component == "file_cache" && err == nil {
+				t.Fatal("file-cache accepted a symlinked cache entry")
+			}
+			if component == "block_cache" && (err != nil || string(data) != "remote") {
+				t.Fatalf("block-cache did not fall back to storage: %q, %v", data, err)
+			}
+			// A planted intermediate link must not redirect either local writes
+			// or the subsequent upload, even if the storage directory is valid.
+			_ = os.WriteFile(filepath.Join(m.dir, "dir", "marker"), []byte("cached"), 0600)
+			_ = os.Truncate(filepath.Join(m.dir, "file"), 0)
+			_ = os.Chmod(filepath.Join(m.dir, "file"), 0777)
+
+			if err := os.Rename(m.cache, m.cache+"-pinned"); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(outside, m.cache); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(m.dir, "safe"), []byte("cached"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			m.unmount()
+			data, err = os.ReadFile(marker)
+			if err != nil || sha256.Sum256(data) != sha256.Sum256(original) {
+				t.Fatalf("outside marker changed across cache I/O and Stop: %q, %v", data, err)
+			}
+			entries, err := os.ReadDir(outside)
+			if err != nil || len(entries) != 1 {
+				t.Fatalf("cache wrote unexpected files outside its root: %v, %v", entries, err)
+			}
+		})
+	}
 }
 
 type workload struct {
@@ -295,6 +367,7 @@ func writeSynced(path string, data []byte) error {
 
 type loopbackMount struct {
 	dir        string
+	cache      string
 	storage    string
 	output     string
 	log        string
@@ -305,6 +378,11 @@ type loopbackMount struct {
 
 // mountLoopback runs blobfuse2 in the foreground over a temporary loopbackfs directory.
 func mountLoopback(t *testing.T, directIO bool, mountArgs ...string) *loopbackMount {
+	t.Helper()
+	return mountLoopbackCache(t, directIO, "file_cache", mountArgs...)
+}
+
+func mountLoopbackCache(t *testing.T, directIO bool, component string, mountArgs ...string) *loopbackMount {
 	t.Helper()
 	if _, err := os.Stat("/dev/fuse"); err != nil {
 		t.Skipf("FUSE is not available: %v", err)
@@ -329,20 +407,24 @@ func mountLoopback(t *testing.T, directIO bool, mountArgs ...string) *loopbackMo
 	}
 	m := &loopbackMount{
 		dir:        filepath.Join(base, "mnt"),
+		cache:      filepath.Join(base, "cache"),
 		storage:    filepath.Join(base, "storage"),
 		output:     filepath.Join(base, "blobfuse2.out"),
 		log:        filepath.Join(base, "blobfuse2.log"),
 		fusermount: fusermount,
 		exited:     make(chan struct{}),
 	}
-	cache := filepath.Join(base, "cache")
-	for _, dir := range []string{m.dir, cache, m.storage} {
+	for _, dir := range []string{m.dir, m.cache, m.storage} {
 		if err := os.Mkdir(dir, 0755); err != nil {
 			t.Fatal(err)
 		}
 	}
 	configPath := filepath.Join(base, "config.yaml")
-	config := fmt.Sprintf(configTemplate, m.log, directIO, cache, m.storage)
+	cacheOptions := "  timeout-sec: 0"
+	if component == "block_cache" {
+		cacheOptions = "  block-size-mb: 1\n  mem-size-mb: 8\n  prefetch: 0\n  parallelism: 2\n  disk-size-mb: 10\n  consistency: true"
+	}
+	config := fmt.Sprintf(configTemplate, m.log, component, directIO, component, m.cache, cacheOptions, m.storage)
 	if err := os.WriteFile(configPath, []byte(config), 0644); err != nil {
 		t.Fatal(err)
 	}

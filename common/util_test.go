@@ -403,7 +403,7 @@ func (suite *utilTestSuite) TestGetUSage() {
 }
 
 func (suite *utilTestSuite) TestDirectoryCleanup() {
-	dirName := "./TestDirectoryCleanup"
+	dirName := filepath.Join(suite.T().TempDir(), "cache")
 
 	// Directory does not exists
 	exists := DirectoryExists(dirName)
@@ -413,7 +413,7 @@ func (suite *utilTestSuite) TestDirectoryCleanup() {
 	suite.assert.NoError(err)
 
 	// Directory exists but is empty
-	_ = os.MkdirAll(dirName, 0777)
+	_ = os.MkdirAll(dirName, 0700)
 	exists = DirectoryExists(dirName)
 	suite.assert.True(exists)
 

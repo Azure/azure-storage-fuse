@@ -5,8 +5,8 @@ package file_cache
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"math"
 	"os"
@@ -31,6 +31,7 @@ type FileCache struct {
 	internal.BaseComponent
 
 	tmpPath   string
+	root      *common.CacheRoot
 	fileLocks *common.LockMap
 	policy    cachePolicy
 
@@ -54,6 +55,8 @@ type FileCache struct {
 
 	lazyWrite    bool
 	fileCloseOpt sync.WaitGroup
+	closeMu      sync.Mutex
+	stopping     bool
 }
 
 // Structure defining your config parameters
@@ -142,18 +145,28 @@ func (fc *FileCache) Start(ctx context.Context) error {
 func (fc *FileCache) Stop() error {
 	log.Trace("Stopping component : %s", fc.Name())
 
-	// Wait for all async upload to complete if any
-	if fc.lazyWrite {
-		log.Info("FileCache::Stop : Waiting for async close to complete")
-		fc.fileCloseOpt.Wait()
-	}
+	fc.closeMu.Lock()
+	fc.stopping = true
+	fc.closeMu.Unlock()
+	fc.fileCloseOpt.Wait()
 
 	_ = fc.policy.ShutdownPolicy()
-	_ = common.TempCacheCleanup(fc.tmpPath)
+	err := fc.root.Cleanup()
+	err = errors.Join(err, fc.root.Close())
 
 	fileCacheStatsCollector.Destroy()
 
-	return nil
+	return err
+}
+
+func (fc *FileCache) beginWork() bool {
+	fc.closeMu.Lock()
+	defer fc.closeMu.Unlock()
+	if fc.stopping {
+		return false
+	}
+	fc.fileCloseOpt.Add(1)
+	return true
 }
 
 // GenConfig : Generate default config for the component
@@ -233,6 +246,10 @@ func (fc *FileCache) Configure(_ bool) error {
 		log.Err("FileCache: config error [tmp-path not set]")
 		return fmt.Errorf("config error in %s error [tmp-path not set]", fc.Name())
 	}
+	fc.tmpPath, err = filepath.Abs(fc.tmpPath)
+	if err != nil {
+		return err
+	}
 
 	err = config.UnmarshalKey("mount-path", &fc.mountPath)
 	if err != nil {
@@ -244,16 +261,17 @@ func (fc *FileCache) Configure(_ bool) error {
 		return fmt.Errorf("config error in %s error [tmp-path is same as mount path]", fc.Name())
 	}
 
-	// Extract values from 'conf' and store them as you wish here
-	_, err = os.Stat(fc.tmpPath)
-	if os.IsNotExist(err) {
-		log.Err("FileCache: config error [tmp-path does not exist. attempting to create tmp-path.]")
-		err := os.MkdirAll(fc.tmpPath, os.FileMode(0755))
-		if err != nil {
-			log.Err("FileCache: config error creating directory after clean [%s]", err.Error())
-			return fmt.Errorf("config error in %s [%s]", fc.Name(), err.Error())
-		}
+	root, err := common.OpenCacheRoot(fc.tmpPath, true)
+	if err != nil {
+		return fmt.Errorf("config error in %s [%w]", fc.Name(), err)
 	}
+	configured := false
+	defer func() {
+		if !configured {
+			_ = root.Close()
+		}
+	}()
+	fc.root = root
 
 	var stat syscall.Statfs_t
 	err = syscall.Statfs(fc.tmpPath, &stat)
@@ -273,7 +291,11 @@ func (fc *FileCache) Configure(_ bool) error {
 		return fmt.Errorf("config error in %s error [max-size-mb: %f must be greater than 0]", fc.Name(), fc.maxCacheSizeMB)
 	}
 
-	if !isLocalDirEmpty(fc.tmpPath) && !fc.allowNonEmpty {
+	entries, err := root.ReadDir(".")
+	if err != nil {
+		return fmt.Errorf("config error in %s [%w]", fc.Name(), err)
+	}
+	if len(entries) != 0 && !fc.allowNonEmpty {
 		log.Err("FileCache: config error %s directory is not empty", fc.tmpPath)
 		return fmt.Errorf("config error in %s [%s]", fc.Name(), "temp directory not empty")
 	}
@@ -325,6 +347,7 @@ func (fc *FileCache) Configure(_ bool) error {
 		conf.CleanupOnStart, fc.policyTrace, fc.offloadIO, fc.syncToFlush, fc.syncToDelete, fc.defaultPermission,
 		fc.diskHighWaterMark, fc.maxCacheSizeMB, fc.lazyWrite, fc.mountPath)
 
+	configured = true
 	return nil
 }
 
@@ -391,6 +414,7 @@ func (fc *FileCache) GetPolicyConfig(conf FileCacheOptions) cachePolicyConfig {
 
 	cacheConfig := cachePolicyConfig{
 		tmpPath:       fc.tmpPath,
+		root:          fc.root,
 		maxEviction:   conf.MaxEviction,
 		highThreshold: float64(conf.HighThreshold),
 		lowThreshold:  float64(conf.LowThreshold),
@@ -401,15 +425,6 @@ func (fc *FileCache) GetPolicyConfig(conf FileCacheOptions) cachePolicyConfig {
 	}
 
 	return cacheConfig
-}
-
-// isLocalDirEmpty: Whether or not the local directory is empty.
-func isLocalDirEmpty(path string) bool {
-	f, _ := os.Open(path)
-	defer f.Close()
-
-	_, err := f.Readdirnames(1)
-	return err == io.EOF
 }
 
 // validateObjectName rejects names that would resolve outside the cache directory.
@@ -425,7 +440,7 @@ func (fc *FileCache) invalidateDirectory(name string) {
 	log.Trace("FileCache::invalidateDirectory : %s", name)
 
 	localPath := filepath.Join(fc.tmpPath, name)
-	_, err := os.Stat(localPath)
+	_, err := fc.root.Stat(localPath)
 	if os.IsNotExist(err) {
 		log.Info("FileCache::invalidateDirectory : %s does not exist in local cache.", name)
 		return
@@ -434,24 +449,21 @@ func (fc *FileCache) invalidateDirectory(name string) {
 		return
 	}
 	// TODO : wouldn't this cause a race condition? a thread might get the lock before we purge - and the file would be non-existent
-	err = filepath.WalkDir(localPath, func(path string, d fs.DirEntry, err error) error {
-		if err == nil && d != nil {
-			log.Debug("FileCache::invalidateDirectory : %s (%v) getting removed from cache", path, d.IsDir())
-			if !d.IsDir() {
-				fc.policy.CachePurge(path)
-			} else {
-				_ = deleteFile(path)
-			}
-		}
-		return nil
-	})
-
+	entries, err := fc.root.ReadDir(localPath)
 	if err != nil {
 		log.Debug("FileCache::invalidateDirectory : Failed to iterate directory %s [%s].", localPath, err.Error())
 		return
 	}
 
-	_ = deleteFile(localPath)
+	for _, entry := range entries {
+		path := filepath.Join(localPath, entry.Name())
+		if entry.IsDir() {
+			fc.invalidateDirectory(filepath.Join(name, entry.Name()))
+		} else {
+			fc.policy.CachePurge(path)
+		}
+	}
+	_ = fc.root.Remove(localPath)
 }
 
 // Note: The primary purpose of the file cache is to keep track of files that are opened by the user.
@@ -466,6 +478,9 @@ func (fc *FileCache) DeleteDir(options internal.DeleteDirOptions) error {
 		log.Err("FileCache::DeleteDir : invalid path %s", options.Name)
 		return err
 	}
+	if !fc.beginWork() {
+		return syscall.EBADF
+	}
 
 	err := fc.NextComponent().DeleteDir(options)
 	if err != nil {
@@ -474,7 +489,10 @@ func (fc *FileCache) DeleteDir(options internal.DeleteDirOptions) error {
 		// rest api delete will fail while we still need to cleanup the local cache for the same
 	}
 
-	go fc.invalidateDirectory(options.Name)
+	go func() {
+		defer fc.fileCloseOpt.Done()
+		fc.invalidateDirectory(options.Name)
+	}()
 	return err
 }
 
@@ -529,7 +547,7 @@ func (fc *FileCache) ReadDir(options internal.ReadDirOptions) ([]*internal.ObjAt
 
 	// To cover cases 2 and 3, grab entries from the local cache
 	localPath := filepath.Join(fc.tmpPath, options.Name)
-	dirents, err := os.ReadDir(localPath)
+	dirents, err := fc.root.ReadDir(localPath)
 
 	// If the local ReadDir fails it means the directory falls under case 1.
 	// The directory will not exist locally even if it exists in the container
@@ -540,7 +558,7 @@ func (fc *FileCache) ReadDir(options internal.ReadDirOptions) ([]*internal.ObjAt
 			entryPath := filepath.Join(options.Name, entry.Name())
 			entryCachePath := filepath.Join(fc.tmpPath, entryPath)
 
-			info, err := os.Stat(entryCachePath) // Grab local cache attributes
+			info, err := fc.root.Stat(entryCachePath) // Grab local cache attributes
 			// All directory operations are guaranteed to be synced with storage so they cannot be in a case 2 or 3 state.
 			if err == nil && !info.IsDir() {
 				idx, ok := pathToIndex[filepath.Join(options.Name, entry.Name())] // Grab the index of the corresponding storage attributes
@@ -580,7 +598,7 @@ func (fc *FileCache) StreamDir(options internal.StreamDirOptions) ([]*internal.O
 	if token == "" {
 		// This is the last set of objects retrieved from container so we need to add local files here
 		localPath := filepath.Join(fc.tmpPath, options.Name)
-		dirents, err := os.ReadDir(localPath)
+		dirents, err := fc.root.ReadDir(localPath)
 
 		if err == nil {
 			// Enumerate over the results from the local cache and add to attrs
@@ -588,7 +606,7 @@ func (fc *FileCache) StreamDir(options internal.StreamDirOptions) ([]*internal.O
 				entryPath := filepath.Join(options.Name, entry.Name())
 				entryCachePath := filepath.Join(fc.tmpPath, entryPath)
 
-				info, err := os.Stat(entryCachePath) // Grab local cache attributes
+				info, err := fc.root.Stat(entryCachePath) // Grab local cache attributes
 				// If local file is not locked then only use its attributes otherwise rely on container attributes
 				if err == nil && !info.IsDir() &&
 					!fc.fileLocks.Locked(entryPath) {
@@ -646,7 +664,7 @@ func (fc *FileCache) deleteEmptyDirs(options internal.DeleteDirOptions) (bool, e
 
 	log.Trace("FileCache::DeleteEmptyDirs : %s", localPath)
 
-	entries, err := os.ReadDir(localPath)
+	entries, err := fc.root.ReadDir(localPath)
 	if err != nil {
 		if err == syscall.ENOENT || os.IsNotExist(err) {
 			return true, nil
@@ -672,7 +690,7 @@ func (fc *FileCache) deleteEmptyDirs(options internal.DeleteDirOptions) (bool, e
 	}
 
 	if !strings.EqualFold(fc.tmpPath, localPath) {
-		err = os.Remove(localPath)
+		err = fc.root.Remove(localPath)
 		if err != nil {
 			return false, err
 		}
@@ -693,14 +711,21 @@ func (fc *FileCache) RenameDir(options internal.RenameDirOptions) error {
 		log.Err("FileCache::RenameDir : invalid dst path %s", options.Dst)
 		return err
 	}
+	if !fc.beginWork() {
+		return syscall.EBADF
+	}
 
 	err := fc.NextComponent().RenameDir(options)
 	if err != nil {
+		fc.fileCloseOpt.Done()
 		log.Err("FileCache::RenameDir : error %s [%s]", options.Src, err.Error())
 		return err
 	}
 
-	go fc.invalidateDirectory(options.Src)
+	go func() {
+		defer fc.fileCloseOpt.Done()
+		fc.invalidateDirectory(options.Src)
+	}()
 	// TLDR: Dst is guaranteed to be non-existent or empty.
 	// Note: We do not need to invalidate Dst due to the logic in our FUSE connector, see comments there.
 	return nil
@@ -736,14 +761,14 @@ func (fc *FileCache) CreateFile(options internal.CreateFileOptions) (*handlemap.
 	localPath := filepath.Join(fc.tmpPath, options.Name)
 	fc.policy.CacheValid(localPath)
 
-	err := os.MkdirAll(filepath.Dir(localPath), fc.defaultPermission)
+	err := fc.root.MkdirAll(filepath.Dir(localPath), fc.defaultPermission)
 	if err != nil {
 		log.Err("FileCache::CreateFile : unable to create local directory %s [%s]", options.Name, err.Error())
 		return nil, err
 	}
 
 	// Open the file and grab a shared lock to prevent deletion by the cache policy.
-	f, err := os.OpenFile(localPath, os.O_RDWR|os.O_CREATE|os.O_TRUNC, options.Mode)
+	f, err := fc.root.OpenFile(localPath, os.O_RDWR|os.O_CREATE|os.O_TRUNC, options.Mode)
 	if err != nil {
 		log.Err("FileCache::CreateFile : error opening local file %s [%s]", options.Name, err.Error())
 		return nil, err
@@ -789,10 +814,12 @@ func (fc *FileCache) validateStorageError(path string, err error, method string,
 				// Check if the file exists in the local cache
 				// (policy might not think the file exists if the file is merely marked for evication and not actually evicted yet)
 				localPath := filepath.Join(fc.tmpPath, path)
-				_, err := os.Stat(localPath)
+				_, err := fc.root.Stat(localPath)
 				if os.IsNotExist(err) { // If the file is not in the local cache, then the file does not exist.
 					log.Err("FileCache::%s : %s does not exist in local cache", method, path)
 					return syscall.ENOENT
+				} else if err != nil {
+					return err
 				} else {
 					if !recoverable {
 						log.Err("FileCache::%s : %s has not been closed/flushed yet, unable to recover this operation on close", method, path)
@@ -831,7 +858,7 @@ func (fc *FileCache) DeleteFile(options internal.DeleteFileOptions) error {
 	}
 
 	localPath := filepath.Join(fc.tmpPath, options.Name)
-	err = deleteFile(localPath)
+	err = fc.root.Remove(localPath)
 	if err != nil && !os.IsNotExist(err) {
 		log.Err("FileCache::DeleteFile : failed to delete local file %s [%s]", localPath, err.Error())
 	}
@@ -854,7 +881,7 @@ func (fc *FileCache) isDownloadRequired(localPath string, blobPath string, flock
 		downloadRequired = true
 	}
 
-	finfo, err := os.Stat(localPath)
+	finfo, err := fc.root.Stat(localPath)
 	if err == nil {
 		// The file exists in local cache
 		// The file needs to be downloaded if the cacheTimeout elapsed (check last change time and last modified time)
@@ -879,9 +906,8 @@ func (fc *FileCache) isDownloadRequired(localPath string, blobPath string, flock
 		log.Debug("FileCache::isDownloadRequired : %s not present in local cache", localPath)
 		downloadRequired = true
 	} else {
-		// Catch all, the file needs to be downloaded
 		log.Debug("FileCache::isDownloadRequired : error calling stat %s [%s]", localPath, err.Error())
-		downloadRequired = true
+		return false, false, nil, err
 	}
 
 	if fileExists && flock.Count() > 0 {
@@ -943,8 +969,7 @@ func (fc *FileCache) OpenFile(options internal.OpenFileOptions) (*handlemap.Hand
 	fc.policy.CacheValid(localPath)
 	downloadRequired, fileExists, attr, err := fc.isDownloadRequired(localPath, options.Name, flock)
 
-	// return err in case of authorization permission mismatch
-	if err != nil && err == syscall.EACCES {
+	if err != nil {
 		return nil, err
 	}
 
@@ -959,13 +984,13 @@ func (fc *FileCache) OpenFile(options internal.OpenFileOptions) (*handlemap.Hand
 		if fileExists {
 			log.Debug("FileCache::OpenFile : Delete cached file %s", options.Name)
 
-			err := deleteFile(localPath)
+			err := fc.root.Remove(localPath)
 			if err != nil && !os.IsNotExist(err) {
 				log.Err("FileCache::OpenFile : Failed to delete old file %s", options.Name)
 			}
 		} else {
 			// Create the file if if doesn't already exist.
-			err := os.MkdirAll(filepath.Dir(localPath), fc.defaultPermission)
+			err := fc.root.MkdirAll(filepath.Dir(localPath), fc.defaultPermission)
 			if err != nil {
 				log.Err("FileCache::OpenFile : error creating directory structure for file %s [%s]", options.Name, err.Error())
 				return nil, err
@@ -973,7 +998,7 @@ func (fc *FileCache) OpenFile(options internal.OpenFileOptions) (*handlemap.Hand
 		}
 
 		// Open the file in write mode.
-		f, err = os.OpenFile(localPath, os.O_CREATE|os.O_RDWR, options.Mode)
+		f, err = fc.root.OpenFile(localPath, os.O_CREATE|os.O_RDWR, options.Mode)
 		if err != nil {
 			log.Err("FileCache::OpenFile : error creating new file %s [%s]", options.Name, err.Error())
 			return nil, err
@@ -992,7 +1017,7 @@ func (fc *FileCache) OpenFile(options internal.OpenFileOptions) (*handlemap.Hand
 					if (currSize + float64(fileSize)) > fc.diskHighWaterMark {
 						log.Err("FileCache::OpenFile : cache size limit reached [%f] failed to open %s", currSize, options.Name)
 						_ = f.Close()
-						err = os.Remove(localPath)
+						err = fc.root.Remove(localPath)
 						if err != nil {
 							log.Err("FileCache::OpenFile : Failed to remove file %s [%s]", localPath, err.Error())
 						}
@@ -1013,7 +1038,7 @@ func (fc *FileCache) OpenFile(options internal.OpenFileOptions) (*handlemap.Hand
 				// File was created locally and now download has failed so we need to delete it back from local cache
 				log.Err("FileCache::OpenFile : error downloading file from storage %s [%s]", options.Name, err.Error())
 				_ = f.Close()
-				err2 := os.Remove(localPath)
+				err2 := fc.root.Remove(localPath)
 				if err2 != nil {
 					log.Err("FileCache::OpenFile : Failed to remove file %s [%s]", localPath, err2.Error())
 				}
@@ -1034,7 +1059,7 @@ func (fc *FileCache) OpenFile(options internal.OpenFileOptions) (*handlemap.Hand
 		}
 
 		// If user has selected some non default mode in config then every local file shall be created with that mode only
-		err = os.Chmod(localPath, fileMode)
+		err = fc.root.Chmod(localPath, fileMode)
 		if err != nil {
 			log.Err("FileCache::OpenFile : Failed to change mode of file %s [%s]", options.Name, err.Error())
 		}
@@ -1042,7 +1067,7 @@ func (fc *FileCache) OpenFile(options internal.OpenFileOptions) (*handlemap.Hand
 
 		if attr != nil {
 			// chtimes shall be the last api otherwise calling chmod/chown will update the last change time
-			err = os.Chtimes(localPath, attr.Atime, attr.Mtime)
+			err = fc.root.Chtimes(localPath, attr.Atime, attr.Mtime)
 			if err != nil {
 				log.Err("FileCache::OpenFile : Failed to change times of file %s [%s]", options.Name, err.Error())
 			}
@@ -1055,7 +1080,7 @@ func (fc *FileCache) OpenFile(options internal.OpenFileOptions) (*handlemap.Hand
 	}
 
 	// Open the file and grab a shared lock to prevent deletion by the cache policy.
-	f, err = os.OpenFile(localPath, options.Flags, options.Mode)
+	f, err = fc.root.OpenFile(localPath, options.Flags, options.Mode)
 	if err != nil {
 		log.Err("FileCache::OpenFile : error opening cached file %s [%s]", options.Name, err.Error())
 		return nil, err
@@ -1089,7 +1114,12 @@ func (fc *FileCache) ReleaseFile(options internal.ReleaseFileOptions) error {
 	log.Trace("FileCache::ReleaseFile : name=%s, handle=%d", options.Handle.Path, options.Handle.ID)
 
 	// Async close is called so schedule the upload and return here
-	fc.fileCloseOpt.Add(1)
+	if !fc.beginWork() {
+		if f := options.Handle.GetFileObject(); f != nil {
+			_ = f.Close()
+		}
+		return syscall.EBADF
+	}
 	defer fc.fileCloseOpt.Done()
 
 	localPath := filepath.Join(fc.tmpPath, options.Handle.Path)
@@ -1133,7 +1163,7 @@ func (fc *FileCache) ReleaseFile(options internal.ReleaseFileOptions) error {
 		// Another handle may still use this path, possibly for a new file created after a rename.
 		// In that case, leave deletion to the cache policy, which skips files with open handles.
 		if flock.Count() == 0 {
-			err = deleteFile(localPath)
+			err = fc.root.Remove(localPath)
 			if err != nil && !os.IsNotExist(err) {
 				log.Err("FileCache::releaseFileInternal : failed to delete local file %s [%s]", localPath, err.Error())
 			}
@@ -1376,16 +1406,19 @@ func (fc *FileCache) FlushFile(options internal.FlushFileOptions) error {
 	var orgMode fs.FileMode
 	modeChanged := false
 
-	uploadHandle, err := os.Open(localPath)
+	uploadHandle, err := fc.root.Open(localPath)
 	if err != nil {
 		if os.IsPermission(err) {
-			info, _ := os.Stat(localPath)
+			info, statErr := f.Stat()
+			if statErr != nil {
+				return statErr
+			}
 			orgMode = info.Mode()
 			newMode := orgMode | 0444
-			err = os.Chmod(localPath, newMode)
+			err = f.Chmod(newMode)
 			if err == nil {
 				modeChanged = true
-				uploadHandle, err = os.Open(localPath)
+				uploadHandle, err = fc.root.Open(localPath)
 				log.Info("FileCache::FlushFile : read mode added to file %s", options.Handle.Path)
 			}
 		}
@@ -1404,7 +1437,7 @@ func (fc *FileCache) FlushFile(options internal.FlushFileOptions) error {
 	uploadHandle.Close()
 
 	if modeChanged {
-		err1 := os.Chmod(localPath, orgMode)
+		err1 := f.Chmod(orgMode)
 		if err1 != nil {
 			log.Err("FileCache::FlushFile : Failed to remove read mode from file %s [%s]", options.Handle.Path, err1.Error())
 		}
@@ -1428,7 +1461,7 @@ func (fc *FileCache) FlushFile(options internal.FlushFileOptions) error {
 		// When chmod on container was missed, local file was updated with correct mode
 		// Here take the mode from local cache and update the container accordingly
 		localPath := filepath.Join(fc.tmpPath, options.Handle.Path)
-		info, err := os.Lstat(localPath)
+		info, err := fc.root.Stat(localPath)
 		if err == nil {
 			err = fc.Chmod(internal.ChmodOptions{Name: options.Handle.Path, Mode: info.Mode()})
 			if err != nil {
@@ -1473,7 +1506,10 @@ func (fc *FileCache) GetAttr(options internal.GetAttrOptions) (*internal.ObjAttr
 
 	// To cover cases 2 and 3, grab the attributes from the local cache
 	localPath := filepath.Join(fc.tmpPath, options.Name)
-	info, err := os.Lstat(localPath)
+	info, err := fc.root.Stat(localPath)
+	if err != nil && !os.IsNotExist(err) {
+		return &internal.ObjAttr{}, err
+	}
 	// All directory operations are guaranteed to be synced with storage so they cannot be in a case 2 or 3 state.
 	if (err == nil || os.IsExist(err)) && !info.IsDir() {
 		if exists { // Case 3 (file in storage and in local cache) so update the relevant attributes
@@ -1540,7 +1576,7 @@ func (fc *FileCache) RenameFile(options internal.RenameFileOptions) error {
 	// if we do not perform rename operation locally and those destination files are cached then next time they are read
 	// we will be serving the wrong content (as we did not rename locally, we still be having older destination files with
 	// stale content). We either need to remove dest file as well from cache or just run rename to replace the content.
-	err = os.Rename(localSrcPath, localDstPath)
+	err = fc.root.Rename(localSrcPath, localDstPath)
 	if err != nil && !os.IsNotExist(err) {
 		log.Err("FileCache::RenameFile : %s failed to rename local file %s [%s]", localSrcPath, localDstPath, err.Error())
 	}
@@ -1549,7 +1585,7 @@ func (fc *FileCache) RenameFile(options internal.RenameFileOptions) error {
 		// If there was a problem in local rename then delete the destination file
 		// it might happen that dest file was already there and local rename failed
 		// so deleting local dest file ensures next open of that will get the updated file from container
-		err = deleteFile(localDstPath)
+		err = fc.root.Remove(localDstPath)
 		if err != nil && !os.IsNotExist(err) {
 			log.Err("FileCache::RenameFile : failed to delete local file %s [%s]", localDstPath, err.Error())
 		}
@@ -1557,7 +1593,7 @@ func (fc *FileCache) RenameFile(options internal.RenameFileOptions) error {
 		fc.policy.CachePurge(localDstPath)
 	}
 
-	err = deleteFile(localSrcPath)
+	err = fc.root.Remove(localSrcPath)
 	if err != nil && !os.IsNotExist(err) {
 		log.Err("FileCache::RenameFile : failed to delete local file %s [%s]", localSrcPath, err.Error())
 	}
@@ -1629,12 +1665,15 @@ func (fc *FileCache) TruncateFile(options internal.TruncateFileOptions) error {
 
 	// Update the size of the file in the local cache
 	localPath := filepath.Join(fc.tmpPath, options.Name)
-	info, err := os.Stat(localPath)
+	info, err := fc.root.Stat(localPath)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
 	if err == nil || os.IsExist(err) {
 		fc.policy.CacheValid(localPath)
 
 		if info.Size() != options.NewSize {
-			err = os.Truncate(localPath, options.NewSize)
+			err = fc.root.Truncate(localPath, options.NewSize)
 			if err != nil {
 				log.Err("FileCache::TruncateFile : error truncating cached file %s [%s]", localPath, err.Error())
 				return err
@@ -1668,12 +1707,15 @@ func (fc *FileCache) Chmod(options internal.ChmodOptions) error {
 
 	// Update the mode of the file in the local cache
 	localPath := filepath.Join(fc.tmpPath, options.Name)
-	info, err := os.Stat(localPath)
+	info, err := fc.root.Stat(localPath)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
 	if err == nil || os.IsExist(err) {
 		fc.policy.CacheValid(localPath)
 
 		if info.Mode() != options.Mode {
-			err = os.Chmod(localPath, options.Mode)
+			err = fc.root.Chmod(localPath, options.Mode)
 			if err != nil {
 				log.Err("FileCache::Chmod : error changing mode on the cached path %s [%s]", localPath, err.Error())
 				return err
@@ -1703,11 +1745,14 @@ func (fc *FileCache) Chown(options internal.ChownOptions) error {
 
 	// Update the owner and group of the file in the local cache
 	localPath := filepath.Join(fc.tmpPath, options.Name)
-	_, err = os.Stat(localPath)
+	_, err = fc.root.Stat(localPath)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
 	if err == nil || os.IsExist(err) {
 		fc.policy.CacheValid(localPath)
 
-		err = os.Chown(localPath, options.Owner, options.Group)
+		err = fc.root.Chown(localPath, options.Owner, options.Group)
 		if err != nil {
 			log.Err("FileCache::Chown : error changing owner on the cached path %s [%s]", localPath, err.Error())
 			return err

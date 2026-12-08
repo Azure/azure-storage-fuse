@@ -49,15 +49,19 @@ func (suite *lruPolicyTestSuite) SetupTest() {
 }
 
 func (suite *lruPolicyTestSuite) setupTestHelper(config cachePolicyConfig) {
+	root, err := common.OpenCacheRoot(config.tmpPath, true)
+	suite.Require().NoError(err)
+	config.root = root
 	suite.policy = NewLRUPolicy(config).(*lruPolicy)
 
-	err := suite.policy.StartPolicy()
+	err = suite.policy.StartPolicy()
 	suite.assert.NoError(err)
 }
 
 func (suite *lruPolicyTestSuite) cleanupTest() {
 	err := suite.policy.ShutdownPolicy()
 	suite.assert.NoError(err)
+	suite.assert.NoError(suite.policy.root.Close())
 
 	os.RemoveAll(cache_path)
 }

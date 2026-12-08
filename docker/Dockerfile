@@ -26,7 +26,7 @@ RUN \
 	mkdir -p /mnt/blobfuse_mnt && \
 	mkdir -p /tmp/blobfuse_temp && \
 	chmod 777 /mnt/blobfuse_mnt && \
-	chmod 777 /tmp/blobfuse_temp
+	chmod 700 /tmp/blobfuse_temp
 
 
 # Create the mount script and set it to entry point once container start

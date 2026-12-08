@@ -5,7 +5,7 @@ package file_cache
 
 import (
 	"os"
-	"strings"
+	"path/filepath"
 	"sync"
 	"time"
 
@@ -462,14 +462,10 @@ func (p *lruPolicy) deleteExpiredNodes() {
 func (p *lruPolicy) deleteItem(name string) bool {
 	log.Trace("lruPolicy::deleteItem : Deleting %s", name)
 
-	azPath := strings.TrimPrefix(name, p.tmpPath)
-	if azPath == "" {
+	azPath, err := filepath.Rel(p.tmpPath, name)
+	if err != nil || !filepath.IsLocal(azPath) || azPath == "." {
 		log.Err("lruPolicy::DeleteItem : Empty file name formed name : %s, tmpPath : %s", name, p.tmpPath)
 		return true
-	}
-
-	if azPath[0] == '/' {
-		azPath = azPath[1:]
 	}
 
 	flock := p.fileLocks.Get(azPath)
@@ -487,7 +483,7 @@ func (p *lruPolicy) deleteItem(name string) bool {
 	}
 
 	// There are no open handles for this file so its safe to remove this
-	err := deleteFile(name)
+	err = deleteFile(p.root, name)
 	if err != nil && !os.IsNotExist(err) {
 		log.Err("lruPolicy::DeleteItem : failed to delete local file %s [%s]", name, err.Error())
 	}

@@ -92,7 +92,7 @@ docker run -d --name blobfuse2 \
     ghcr.io/azure/blobfuse2:latest
 ```
 
-[baseConfig.yaml](../setup/baseConfig.yaml) describes every setting. The storage account can be in the file or in environment variables, and paths in the file refer to the container. To keep the file cache on a host disk, mount a host directory at `/tmp/blobfuse_temp`, for example with `-v /mnt/blobfuse2cache:/tmp/blobfuse_temp`.
+[baseConfig.yaml](../setup/baseConfig.yaml) describes every setting. The storage account can be in the file or in environment variables, and paths in the file refer to the container. To keep the file cache on a host disk, mount a host directory at `/tmp/blobfuse_temp`, for example with `-v /mnt/blobfuse2cache:/tmp/blobfuse_temp`. The cache directory must be owned by the user running BlobFuse2 in the container, must not be group- or other-writable (use mode `0700`), and must not contain a symlink in its path.
 
 ## Build an image
 

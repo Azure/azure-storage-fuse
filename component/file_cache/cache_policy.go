@@ -16,6 +16,7 @@ const DefaultEvictTime = 10
 
 type cachePolicyConfig struct {
 	tmpPath      string
+	root         *common.CacheRoot
 	cacheTimeout uint32
 	maxEviction  uint32
 
@@ -73,22 +74,11 @@ func getUsagePercentage(path string, maxSizeMB float64) float64 {
 }
 
 // Delete a given file
-func deleteFile(name string) error {
+func deleteFile(root *common.CacheRoot, name string) error {
 	log.Debug("cachePolicy::deleteFile : attempting to delete %s", name)
 
-	err := os.Remove(name)
-	if err != nil && os.IsPermission(err) {
-		// File is not having delete permissions so change the mode and retry deletion
-		log.Warn("cachePolicy::deleteFile : failed to delete %s due to permission", name)
-
-		err = os.Chmod(name, os.FileMode(0666))
-		if err != nil {
-			log.Err("cachePolicy::deleteFile : %s failed to reset permissions", name)
-			return err
-		}
-
-		err = os.Remove(name)
-	} else if err != nil && os.IsNotExist(err) {
+	err := root.Remove(name)
+	if err != nil && os.IsNotExist(err) {
 		log.Debug("cachePolicy::deleteFile : %s does not exist in local cache", name)
 		return nil
 	}

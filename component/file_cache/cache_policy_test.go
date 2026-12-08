@@ -68,7 +68,10 @@ func (suite *cachePolicyTestSuite) TestGetUsagePercentage() {
 func (suite *cachePolicyTestSuite) TestDeleteFile() {
 	defer suite.cleanupTest()
 	f, _ := os.Create(cache_path + "/test")
-	result := deleteFile(f.Name() + "not_exist")
+	root, err := common.OpenCacheRoot(cache_path, false)
+	suite.Require().NoError(err)
+	defer root.Close()
+	result := deleteFile(root, f.Name()+"not_exist")
 	suite.assert.NoError(result)
 	f.Close()
 }
