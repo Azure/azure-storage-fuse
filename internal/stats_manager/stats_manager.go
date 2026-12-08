@@ -6,11 +6,13 @@ package stats_manager
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -18,13 +20,28 @@ import (
 	"github.com/Azure/azure-storage-fuse/v2/common/log"
 )
 
+var errCollectorStopped = errors.New("stats collector stopped")
+
+const (
+	fifoOpenInitialBackoff = 10 * time.Millisecond
+	fifoOpenMaxBackoff     = 500 * time.Millisecond
+)
+
 type StatsCollector struct {
-	channel     chan ChannelMsg
-	chMu        sync.RWMutex
-	closed      bool
-	destroyOnce sync.Once
-	workerDone  sync.WaitGroup
-	compIdx     int
+	channel          chan ChannelMsg
+	stopCh           chan struct{}
+	transferPipe     string
+	chMu             sync.RWMutex
+	closed           bool
+	destroyOnce      sync.Once
+	workerDone       sync.WaitGroup
+	compIdx          int
+	waitingForReader atomic.Bool
+
+	pipeMu       sync.Mutex
+	pipeFile     *os.File
+	pipeIsFIFO   bool
+	pipeCanceled bool
 }
 
 type PipeMsg struct {
@@ -60,18 +77,55 @@ type statsManagerOpt struct {
 	// This way a component's stat which was not updated is not pushed to the transfer pipe
 	cmpTimeMap  map[string]string
 	pollStarted bool
-	transferMtx sync.Mutex
+	transferSem chan struct{}
 	pollMtx     sync.Mutex
 	statsMtx    sync.Mutex
 }
 
 var stMgrOpt statsManagerOpt
 
+func acquireTransferLock(stopCh <-chan struct{}) bool {
+	if stopCh == nil {
+		stMgrOpt.transferSem <- struct{}{}
+		return true
+	}
+	// Fast path: acquire immediately if uncontended.
+	select {
+	case stMgrOpt.transferSem <- struct{}{}:
+		return true
+	default:
+	}
+	select {
+	case stMgrOpt.transferSem <- struct{}{}:
+		return true
+	case <-stopCh:
+		return false
+	}
+}
+
+func releaseTransferLock() {
+	<-stMgrOpt.transferSem
+}
+
+func isStopped(stopCh <-chan struct{}) bool {
+	if stopCh == nil {
+		return false
+	}
+	select {
+	case <-stopCh:
+		return true
+	default:
+		return false
+	}
+}
+
 func NewStatsCollector(componentName string) *StatsCollector {
 	sc := &StatsCollector{}
 
 	if common.MonitorBfs() {
 		sc.channel = make(chan ChannelMsg, 10000)
+		sc.stopCh = make(chan struct{})
+		sc.transferPipe = common.TransferPipe
 
 		stMgrOpt.statsMtx.Lock()
 
@@ -96,6 +150,12 @@ func NewStatsCollector(componentName string) *StatsCollector {
 }
 
 func (sc *StatsCollector) Init() {
+	if sc.stopCh == nil {
+		sc.stopCh = make(chan struct{})
+	}
+	if sc.transferPipe == "" {
+		sc.transferPipe = common.TransferPipe
+	}
 	sc.workerDone.Add(1)
 	go sc.statsDumper()
 
@@ -114,14 +174,81 @@ func (sc *StatsCollector) Destroy() {
 	sc.destroyOnce.Do(func() {
 		sc.chMu.Lock()
 		sc.closed = true
+		if sc.stopCh != nil {
+			close(sc.stopCh)
+		}
 		if sc.channel == nil {
 			sc.chMu.Unlock()
 			return
 		}
 		close(sc.channel)
 		sc.chMu.Unlock()
+
+		sc.cancelPipeWrite()
 		sc.workerDone.Wait()
 	})
+}
+
+func (sc *StatsCollector) setPipeFile(f *os.File, isFIFO bool) {
+	sc.pipeMu.Lock()
+	sc.pipeFile = f
+	sc.pipeIsFIFO = isFIFO
+	if isFIFO && sc.pipeCanceled {
+		_ = f.SetWriteDeadline(time.Now())
+	}
+	sc.pipeMu.Unlock()
+}
+
+func (sc *StatsCollector) clearPipeFile() {
+	sc.pipeMu.Lock()
+	sc.pipeFile = nil
+	sc.pipeIsFIFO = false
+	sc.pipeMu.Unlock()
+}
+
+func (sc *StatsCollector) cancelPipeWrite() {
+	sc.pipeMu.Lock()
+	sc.pipeCanceled = true
+	if sc.pipeFile != nil && sc.pipeIsFIFO {
+		_ = sc.pipeFile.SetWriteDeadline(time.Now())
+	}
+	sc.pipeMu.Unlock()
+}
+
+func (sc *StatsCollector) openTransferPipe(pipePath string) (*os.File, bool, error) {
+	backoff := fifoOpenInitialBackoff
+	defer sc.waitingForReader.Store(false)
+	for {
+		// O_NONBLOCK avoids blocking forever in open(2) when no reader (bfusemon) has opened the
+		// FIFO yet, and ensures Go registers the FIFO fd with the runtime poller so SetWriteDeadline
+		// can interrupt a blocked write during Destroy.
+		f, err := os.OpenFile(pipePath, os.O_WRONLY|syscall.O_NONBLOCK, 0)
+		if err == nil {
+			fi, statErr := f.Stat()
+			isFIFO := statErr == nil && fi.Mode()&os.ModeNamedPipe != 0
+			return f, isFIFO, nil
+		}
+		if !errors.Is(err, syscall.ENXIO) {
+			return nil, false, err
+		}
+
+		if isStopped(sc.stopCh) {
+			return nil, false, errCollectorStopped
+		}
+
+		sc.waitingForReader.Store(true)
+		timer := time.NewTimer(backoff)
+		select {
+		case <-sc.stopCh:
+			timer.Stop()
+			return nil, false, errCollectorStopped
+		case <-timer.C:
+		}
+
+		if backoff < fifoOpenMaxBackoff {
+			backoff = min(backoff*2, fifoOpenMaxBackoff)
+		}
+	}
 }
 
 func (sc *StatsCollector) enqueue(msg ChannelMsg) {
@@ -189,22 +316,34 @@ func (sc *StatsCollector) UpdateStats(op string, key string, val any) {
 func (sc *StatsCollector) statsDumper() {
 	defer sc.workerDone.Done()
 
-	err := createPipe(common.TransferPipe)
+	err := createPipe(sc.transferPipe)
 	if err != nil {
 		log.Err("stats_manager::statsDumper : [%v]", err)
 		disableMonitoring()
 		return
 	}
 
-	f, err := os.OpenFile(common.TransferPipe, os.O_CREATE|os.O_WRONLY, 0777)
+	f, isFIFO, err := sc.openTransferPipe(sc.transferPipe)
 	if err != nil {
+		if errors.Is(err, errCollectorStopped) {
+			return
+		}
 		log.Err("stats_manager::statsDumper : unable to open pipe file [%v]", err)
 		disableMonitoring()
 		return
 	}
-	defer f.Close()
+	sc.setPipeFile(f, isFIFO)
+	defer func() {
+		sc.clearPipeFile()
+		_ = f.Close()
+	}()
 
 	log.Info("stats_manager::statsDumper : opened transfer pipe file")
+
+	var lockStopCh <-chan struct{}
+	if isFIFO {
+		lockStopCh = sc.stopCh
+	}
 
 	for st := range sc.channel {
 		// log.Debug("stats_manager::statsDumper : stats: %v", st)
@@ -228,10 +367,15 @@ func (sc *StatsCollector) statsDumper() {
 
 			// log.Debug("stats_manager::statsDumper : stats: %v", string(msg))
 
-			stMgrOpt.transferMtx.Lock()
-			_, err = fmt.Fprintf(f, "%v\n", string(msg))
-			stMgrOpt.transferMtx.Unlock()
+			if !acquireTransferLock(lockStopCh) {
+				return
+			}
+			_, err = f.Write(append(msg, '\n'))
+			releaseTransferLock()
 			if err != nil {
+				if isFIFO && isStopped(sc.stopCh) {
+					return
+				}
 				log.Err("stats_manager::statsDumper : Unable to write to pipe [%v]", err)
 				disableMonitoring()
 				break
@@ -350,9 +494,9 @@ func statsPolling() {
 			// log.Debug("stats_manager::statsPolling : stats: %v", string(msg))
 
 			// send the stats collected so far to transfer pipe
-			stMgrOpt.transferMtx.Lock()
+			acquireTransferLock(nil)
 			_, err = fmt.Fprintf(tf, "%v\n", string(msg))
-			stMgrOpt.transferMtx.Unlock()
+			releaseTransferLock()
 			if err != nil {
 				log.Err("stats_manager::statsDumper : Unable to write to pipe [%v]", err)
 				disableMonitoring()
@@ -389,7 +533,8 @@ func disableMonitoring() {
 }
 
 func init() {
-	stMgrOpt = statsManagerOpt{}
-	stMgrOpt.pollStarted = false
-	stMgrOpt.cmpTimeMap = make(map[string]string)
+	stMgrOpt = statsManagerOpt{
+		cmpTimeMap:  make(map[string]string),
+		transferSem: make(chan struct{}, 1),
+	}
 }
