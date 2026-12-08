@@ -5,6 +5,7 @@ package file_cache
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -30,9 +31,11 @@ import (
 type FileCache struct {
 	internal.BaseComponent
 
-	tmpPath   string
-	fileLocks *common.LockMap
-	policy    cachePolicy
+	tmpPath        string
+	cacheDir       *lockedCacheDirectory
+	startupOptions FileCacheOptions
+	fileLocks      *common.LockMap
+	policy         cachePolicy
 
 	createEmptyFile bool
 	allowNonEmpty   bool
@@ -54,6 +57,15 @@ type FileCache struct {
 
 	lazyWrite    bool
 	fileCloseOpt sync.WaitGroup
+}
+
+type lockedCacheDirectory struct {
+	*os.File
+	root *os.Root
+}
+
+func (dir *lockedCacheDirectory) Close() error {
+	return errors.Join(dir.root.Close(), dir.File.Close())
 }
 
 // Structure defining your config parameters
@@ -123,14 +135,17 @@ func (fc *FileCache) Priority() internal.ComponentPriority {
 func (fc *FileCache) Start(ctx context.Context) error {
 	log.Trace("Starting component : %s", fc.Name())
 
-	if fc.policy == nil {
-		return fmt.Errorf("config error in %s error [cache policy missing]", fc.Name())
-	}
-
-	err := fc.policy.StartPolicy()
+	dir, err := fc.lockCacheDirectory()
 	if err != nil {
-		return fmt.Errorf("config error in %s error [fail to start policy]", fc.Name())
+		return err
 	}
+	if err := fc.prepareCache(dir); err != nil {
+		return errors.Join(err, dir.Close())
+	}
+	if err := fc.policy.StartPolicy(); err != nil {
+		return errors.Join(fmt.Errorf("start file cache policy: %w", err), dir.Close())
+	}
+	fc.cacheDir = dir
 
 	// create stats collector for file cache
 	fileCacheStatsCollector = stats_manager.NewStatsCollector(fc.Name())
@@ -141,6 +156,9 @@ func (fc *FileCache) Start(ctx context.Context) error {
 // Stop : Stop the component functionality and kill all threads started
 func (fc *FileCache) Stop() error {
 	log.Trace("Stopping component : %s", fc.Name())
+	if fc.cacheDir == nil {
+		return nil
+	}
 
 	// Wait for all async upload to complete if any
 	if fc.lazyWrite {
@@ -148,12 +166,14 @@ func (fc *FileCache) Stop() error {
 		fc.fileCloseOpt.Wait()
 	}
 
-	_ = fc.policy.ShutdownPolicy()
-	_ = common.TempCacheCleanup(fc.tmpPath)
+	policyErr := fc.policy.ShutdownPolicy()
+	cleanupErr := fc.clearCacheDirectory(fc.cacheDir)
 
 	fileCacheStatsCollector.Destroy()
 
-	return nil
+	closeErr := fc.cacheDir.Close()
+	fc.cacheDir = nil
+	return errors.Join(policyErr, cleanupErr, closeErr)
 }
 
 // GenConfig : Generate default config for the component
@@ -228,6 +248,11 @@ func (fc *FileCache) Configure(_ bool) error {
 		return fmt.Errorf("config error in %s [%s]", fc.Name(), err.Error())
 	}
 
+	var cleanupOnStart bool
+	if err := config.UnmarshalKey("cleanup-on-start", &cleanupOnStart); err != nil {
+		return fmt.Errorf("read cleanup-on-start: %w", err)
+	}
+	conf.CleanupOnStart = conf.CleanupOnStart || cleanupOnStart
 	fc.tmpPath = common.ExpandPath(conf.TmpPath)
 	if fc.tmpPath == "" {
 		log.Err("FileCache: config error [tmp-path not set]")
@@ -244,59 +269,212 @@ func (fc *FileCache) Configure(_ bool) error {
 		return fmt.Errorf("config error in %s error [tmp-path is same as mount path]", fc.Name())
 	}
 
-	// Extract values from 'conf' and store them as you wish here
-	_, err = os.Stat(fc.tmpPath)
-	if os.IsNotExist(err) {
-		log.Err("FileCache: config error [tmp-path does not exist. attempting to create tmp-path.]")
-		err := os.MkdirAll(fc.tmpPath, os.FileMode(0755))
+	fc.startupOptions = conf
+	if err := config.UnmarshalKey("allow-other", &fc.allowOther); err != nil {
+		return fmt.Errorf("read allow-other: %w", err)
+	}
+	fc.defaultPermission = common.DefaultFilePermissionBits
+	if fc.allowOther {
+		fc.defaultPermission = common.DefaultAllowOtherPermissionBits
+	}
+	// Configure runs before daemonization sets its own umask.
+	if err := os.MkdirAll(fc.tmpPath, 0755); err != nil {
+		return fmt.Errorf("create file cache directory %q: %w", fc.tmpPath, err)
+	}
+	// Match the path used for the daemon's PID and trace files.
+	workDir, err := filepath.Abs(os.ExpandEnv(common.DefaultWorkDir))
+	if err != nil {
+		return fmt.Errorf("resolve BlobFuse2 working directory: %w", err)
+	}
+	cacheInfo, err := os.Stat(fc.tmpPath)
+	if err != nil {
+		return fmt.Errorf("check file cache directory %q: %w", fc.tmpPath, err)
+	}
+	if conf.CleanupOnStart && conf.TmpPath != fc.tmpPath {
+		// The old startup cleanup used the literal config path. Do not extend
+		// deletion to a different directory just because the cache path expands.
+		literalInfo, err := os.Stat(conf.TmpPath)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("check literal file cache directory %q: %w", conf.TmpPath, err)
+		}
+		if err != nil || !os.SameFile(literalInfo, cacheInfo) {
+			return fmt.Errorf("startup cleanup requires an explicit file cache path: %q resolves to %q", conf.TmpPath, fc.tmpPath)
+		}
+	}
+	ancestor, err := findCacheAncestor(cacheInfo, workDir)
+	if err != nil {
+		// The CLI creates its working directory before constructing the pipeline.
+		// Other pipeline users may not have a working directory.
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("check BlobFuse2 working directory %q: %w", workDir, err)
+	}
+	if ancestor != "" {
+		return fmt.Errorf("BlobFuse2 working directory %q must be outside file cache %q", workDir, fc.tmpPath)
+	}
+	return nil
+}
+
+func (fc *FileCache) lockCacheDirectory() (*lockedCacheDirectory, error) {
+	root, err := os.OpenRoot(fc.tmpPath)
+	if err != nil {
+		return nil, fmt.Errorf("open file cache directory %q: %w", fc.tmpPath, err)
+	}
+	file, err := root.Open(".")
+	if err != nil {
+		return nil, errors.Join(fmt.Errorf("open file cache directory %q: %w", fc.tmpPath, err), root.Close())
+	}
+	dir := &lockedCacheDirectory{File: file, root: root}
+	// Lock the directory inode, and use the same root for cleanup even if a
+	// symlink in the configured path is later changed.
+	fd := int(dir.Fd())
+	for {
+		err = syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB)
+		if !errors.Is(err, syscall.EINTR) {
+			break
+		}
+	}
+	if errors.Is(err, syscall.EWOULDBLOCK) {
+		return nil, errors.Join(fmt.Errorf("file cache directory %q is already in use: %w", fc.tmpPath, err), dir.Close())
+	}
+	if err != nil {
+		return nil, errors.Join(fmt.Errorf("lock file cache directory %q: %w", fc.tmpPath, err), dir.Close())
+	}
+	return dir, nil
+}
+
+func (fc *FileCache) validateMountOutsideCache(dir *lockedCacheDirectory) error {
+	cacheInfo, err := dir.Stat()
+	if err != nil {
+		return fmt.Errorf("check file cache directory %q: %w", fc.tmpPath, err)
+	}
+	ancestor, err := findCacheAncestor(cacheInfo, fc.mountPath)
+	if err != nil {
+		return fmt.Errorf("check mount directory %q: %w", fc.mountPath, err)
+	}
+	if ancestor == fc.mountPath {
+		return fmt.Errorf("config error in %s [tmp-path is same as mount path]", fc.Name())
+	}
+	if ancestor != "" {
+		return fmt.Errorf("file cache %q contains the mount directory %q or a directory used to reach it", fc.tmpPath, fc.mountPath)
+	}
+	return nil
+}
+
+func findCacheAncestor(cacheInfo fs.FileInfo, path string) (string, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return "", err
+	}
+	if os.SameFile(cacheInfo, info) {
+		return path, nil
+	}
+	pending, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	const root = string(filepath.Separator)
+	rootInfo, err := os.Stat(root)
+	if err != nil {
+		return "", err
+	}
+	if os.SameFile(cacheInfo, rootInfo) {
+		return root, nil
+	}
+
+	// Walk each link target instead of retaining only the final resolved path.
+	// Cleanup can delete links in the middle of an otherwise external path.
+	dir := root
+	links := 0
+	for pending != "" {
+		var name string
+		name, pending, _ = strings.Cut(pending, root)
+		switch name {
+		case "", ".":
+			continue
+		case "..":
+			dir = filepath.Dir(dir)
+			continue
+		}
+		next := filepath.Join(dir, name)
+		info, err := os.Lstat(next)
 		if err != nil {
-			log.Err("FileCache: config error creating directory after clean [%s]", err.Error())
-			return fmt.Errorf("config error in %s [%s]", fc.Name(), err.Error())
+			return "", err
+		}
+		if os.SameFile(cacheInfo, info) {
+			return next, nil
+		}
+		if info.Mode()&os.ModeSymlink == 0 {
+			dir = next
+			continue
+		}
+		links++
+		if links > 40 {
+			return "", &os.PathError{Op: "resolve", Path: path, Err: syscall.ELOOP}
+		}
+		target, err := os.Readlink(next)
+		if err != nil {
+			return "", err
+		}
+		if filepath.IsAbs(target) {
+			dir = root
+		}
+		// Don't clean the target: a ".." after a symlink applies to its resolved location.
+		pending = target + root + pending
+	}
+	return "", nil
+}
+
+func (fc *FileCache) prepareCache(dir *lockedCacheDirectory) error {
+	if fc.mountPath != "" {
+		err := fc.validateMountOutsideCache(dir)
+		if err != nil {
+			return err
 		}
 	}
 
-	var stat syscall.Statfs_t
-	err = syscall.Statfs(fc.tmpPath, &stat)
-	if err != nil {
-		log.Err("FileCache::Configure : config error %s [%s]. Assigning a default value of 4GB or if any value is assigned to .disk-size-mb in config.", fc.Name(), err.Error())
-		fc.maxCacheSizeMB = 4192
-	} else {
-		fc.maxCacheSizeMB = (0.8 * float64(stat.Bavail) * float64(stat.Bsize)) / (MB)
+	conf := fc.startupOptions
+	explicitSize := config.IsSet(compName+".max-size-mb") && conf.MaxSizeMB != 0
+	if conf.CleanupOnStart && !explicitSize {
+		// Automatic sizing uses the free space after cleanup.
+		if err := fc.clearCacheDirectory(dir); err != nil {
+			return err
+		}
+	} else if !conf.CleanupOnStart && !fc.allowNonEmpty {
+		_, err := dir.Readdirnames(1)
+		if err == nil {
+			return fmt.Errorf("config error in %s [temp directory not empty: %s]", fc.Name(), fc.tmpPath)
+		}
+		if !errors.Is(err, io.EOF) {
+			return fmt.Errorf("read file cache directory %q: %w", fc.tmpPath, err)
+		}
 	}
 
-	if config.IsSet(compName+".max-size-mb") && conf.MaxSizeMB != 0 {
+	if explicitSize {
 		fc.maxCacheSizeMB = conf.MaxSizeMB
+	} else {
+		var stat syscall.Statfs_t
+		if err := syscall.Fstatfs(int(dir.Fd()), &stat); err != nil {
+			log.Err("FileCache::prepareCache : failed to read filesystem capacity for %q; using the default cache size [%s]", fc.tmpPath, err.Error())
+			fc.maxCacheSizeMB = 4192
+		} else {
+			fc.maxCacheSizeMB = (0.8 * float64(stat.Bavail) * float64(stat.Bsize)) / MB
+		}
 	}
 
 	if fc.maxCacheSizeMB <= 0 {
 		log.Err("FileCache: config error [max-size-mb must be greater than 0]")
 		return fmt.Errorf("config error in %s error [max-size-mb: %f must be greater than 0]", fc.Name(), fc.maxCacheSizeMB)
 	}
-
-	if !isLocalDirEmpty(fc.tmpPath) && !fc.allowNonEmpty {
-		log.Err("FileCache: config error %s directory is not empty", fc.tmpPath)
-		return fmt.Errorf("config error in %s [%s]", fc.Name(), "temp directory not empty")
-	}
-
-	err = config.UnmarshalKey("allow-other", &fc.allowOther)
-	if err != nil {
-		log.Err("FileCache::Configure : config error [unable to obtain allow-other]")
-		return fmt.Errorf("config error in %s [%s]", fc.Name(), err.Error())
-	}
-
-	if fc.allowOther {
-		fc.defaultPermission = common.DefaultAllowOtherPermissionBits
-	} else {
-		fc.defaultPermission = common.DefaultFilePermissionBits
+	if conf.CleanupOnStart && explicitSize {
+		if err := fc.clearCacheDirectory(dir); err != nil {
+			return err
+		}
 	}
 
 	cacheConfig := fc.GetPolicyConfig(conf)
 	fc.policy = NewLRUPolicy(cacheConfig)
-
-	if fc.policy == nil {
-		log.Err("FileCache::Configure : failed to create cache eviction policy")
-		return fmt.Errorf("config error in %s [%s]", fc.Name(), "failed to create cache policy")
-	}
 
 	if config.IsSet(compName + ".background-download") {
 		log.Warn("unsupported v1 CLI parameter: background-download is not supported in blobfuse2. Consider using the streaming component.")
@@ -316,7 +494,7 @@ func (fc *FileCache) Configure(_ bool) error {
 		fc.diskHighWaterMark = (((fc.maxCacheSizeMB * MB) * float64(cacheConfig.highThreshold)) / 100)
 	}
 
-	log.Crit("FileCache::Configure : create-empty %t, cache-timeout %d, tmp-path %s, max-size-mb %d, high-mark %d, "+
+	log.Crit("FileCache::Start : create-empty %t, cache-timeout %d, tmp-path %s, max-size-mb %d, high-mark %d, "+
 		"low-mark %d, refresh-sec %v, max-eviction %v, hard-limit %v, policy %s, allow-non-empty-temp %t, "+
 		"cleanup-on-start %t, policy-trace %t, offload-io %t, sync-to-flush %t, ignore-sync %t, defaultPermission %v, "+
 		"diskHighWaterMark %v, maxCacheSize %v, lazy-write %v, mountPath %v",
@@ -326,6 +504,26 @@ func (fc *FileCache) Configure(_ bool) error {
 		fc.diskHighWaterMark, fc.maxCacheSizeMB, fc.lazyWrite, fc.mountPath)
 
 	return nil
+}
+
+func (fc *FileCache) clearCacheDirectory(dir *lockedCacheDirectory) error {
+	if _, err := dir.Seek(0, io.SeekStart); err != nil {
+		return fmt.Errorf("rewind file cache directory %q for cleanup: %w", fc.tmpPath, err)
+	}
+	names, err := dir.Readdirnames(-1)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil // The directory itself was already removed.
+	}
+	if err != nil {
+		return fmt.Errorf("read file cache directory %q for cleanup: %w", fc.tmpPath, err)
+	}
+	var errs []error
+	for _, name := range names {
+		if err := dir.root.RemoveAll(name); err != nil {
+			errs = append(errs, fmt.Errorf("clean file cache directory %q, entry %q: %w", fc.tmpPath, name, err))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // OnConfigChange : If component has registered, on config file change this method is called
@@ -347,7 +545,9 @@ func (fc *FileCache) OnConfigChange() {
 	}
 	fc.syncToFlush = conf.SyncToFlush
 	fc.syncToDelete = !conf.SyncNoOp
-	_ = fc.policy.UpdateConfig(fc.GetPolicyConfig(conf))
+	if fc.policy != nil {
+		_ = fc.policy.UpdateConfig(fc.GetPolicyConfig(conf))
+	}
 }
 
 func (fc *FileCache) StatFs() (*syscall.Statfs_t, bool, error) {
@@ -401,15 +601,6 @@ func (fc *FileCache) GetPolicyConfig(conf FileCacheOptions) cachePolicyConfig {
 	}
 
 	return cacheConfig
-}
-
-// isLocalDirEmpty: Whether or not the local directory is empty.
-func isLocalDirEmpty(path string) bool {
-	f, _ := os.Open(path)
-	defer f.Close()
-
-	_, err := f.Readdirnames(1)
-	return err == io.EOF
 }
 
 // validateObjectName rejects names that would resolve outside the cache directory.

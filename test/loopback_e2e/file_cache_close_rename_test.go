@@ -7,6 +7,7 @@ package loopback_e2e
 
 import (
 	"bytes"
+	"context"
 	"flag"
 	"fmt"
 	"io"
@@ -127,6 +128,241 @@ func TestReadOnlyMountRefreshesFileSize(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkSize(20)
+}
+
+func TestUnmountSucceedsWhenFileCacheCleanupFails(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("requires a user that cannot remove files from a read-only directory")
+	}
+	m := mountLoopback(t, false)
+	cache := filepath.Join(filepath.Dir(m.dir), "cache")
+	for _, name := range []string{"first", "second"} {
+		if err := os.Mkdir(filepath.Join(cache, name), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dir, err := os.Open(cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	names, err := dir.Readdirnames(-1)
+	closeErr := dir.Close()
+	if err != nil || closeErr != nil || len(names) != 2 {
+		t.Fatalf("expected two cache entries: %v (read: %v, close: %v)", names, err, closeErr)
+	}
+	// Block the first entry in directory order so the second proves cleanup continues.
+	blocked, removable := filepath.Join(cache, names[0]), filepath.Join(cache, names[1])
+	marker := filepath.Join(blocked, "cached")
+	if err := os.WriteFile(marker, []byte(stableData), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(blocked, 0500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.Chmod(blocked, 0700); err != nil && !os.IsNotExist(err) {
+			t.Error(err)
+		}
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if out, err := exec.CommandContext(ctx, *blobfuseBinary, "unmount", m.dir).CombinedOutput(); err != nil {
+		t.Fatalf("unmount failed: %v\n%s", err, out)
+	}
+	if m.mounted() {
+		t.Fatal("unmount returned success but the mount is still present")
+	}
+	m.waitForExit(15 * time.Second)
+	if code := m.cmd.ProcessState.ExitCode(); code <= 0 {
+		t.Fatalf("expected the mount process to exit with a cleanup error, got %d:\n%s", code, readOutput(m.output))
+	}
+	log := readOutput(m.log)
+	for _, want := range []string{"unable to stop pipeline", "clean file cache directory", cache, "permission denied"} {
+		if !strings.Contains(log, want) {
+			t.Fatalf("mount log does not contain %q:\n%s", want, log)
+		}
+	}
+	if data, err := os.ReadFile(marker); err != nil || string(data) != stableData {
+		t.Fatalf("expected the file that couldn't be removed to remain: %q, %v", data, err)
+	}
+	if _, err := os.Stat(removable); !os.IsNotExist(err) {
+		t.Fatalf("expected cleanup to remove the other cache entry, got %v", err)
+	}
+}
+
+func TestDaemonMountReportsNonEmptyFileCache(t *testing.T) {
+	base := t.TempDir()
+	m := &loopbackMount{dir: filepath.Join(base, "mnt"), storage: filepath.Join(base, "storage")}
+	cache := filepath.Join(base, "cache")
+	for _, dir := range []string{m.dir, m.storage, cache} {
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	marker := filepath.Join(cache, "cached")
+	if err := os.WriteFile(marker, []byte(stableData), 0600); err != nil {
+		t.Fatal(err)
+	}
+	configPath := filepath.Join(base, "config.yaml")
+	cfg := fmt.Sprintf(configTemplate, filepath.Join(base, "blobfuse2.log"), false, cache, m.storage)
+	if err := os.WriteFile(configPath, []byte(cfg), 0600); err != nil {
+		t.Fatal(err)
+	}
+	work := t.TempDir()
+	t.Cleanup(func() {
+		if m.mounted() {
+			if out, err := exec.Command(*blobfuseBinary, "unmount", m.dir, "--lazy").CombinedOutput(); err != nil {
+				t.Errorf("could not unmount unexpected mount: %v\n%s", err, out)
+			}
+		}
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, *blobfuseBinary, "mount", m.dir,
+		"--config-file="+configPath, "--default-working-dir="+work, "--foreground=false",
+		"--cleanup-on-start=false", "--empty-dir-check=true", "--disable-version-check=true",
+		"--wait-for-mount=15s").CombinedOutput()
+	if _, ok := err.(*exec.ExitError); !ok || ctx.Err() != nil {
+		t.Fatalf("expected the launcher to exit nonzero before the deadline: %v\n%s", err, out)
+	}
+	if !strings.Contains(string(out), "temp directory not empty: "+cache) {
+		t.Fatalf("launcher did not report the non-empty cache path:\n%s", out)
+	}
+	if m.mounted() {
+		t.Fatal("mount succeeded despite a non-empty cache")
+	}
+	if data, err := os.ReadFile(marker); err != nil || string(data) != stableData {
+		t.Fatalf("failed mount changed the cache: %q, %v", data, err)
+	}
+
+	t.Run("working directory overlaps cache", func(t *testing.T) {
+		nested := filepath.Join(cache, "work")
+		if err := os.Mkdir(nested, 0700); err != nil {
+			t.Fatal(err)
+		}
+		alias := filepath.Join(base, "work-alias")
+		if err := os.Symlink(nested, alias); err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct{ name, workDir string }{
+			{"same directory", cache},
+			{"nested directory", nested},
+			{"symlink to nested directory", alias},
+		} {
+			if !t.Run(tc.name, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+				defer cancel()
+				out, err := exec.CommandContext(ctx, *blobfuseBinary, "mount", m.dir,
+					"--config-file="+configPath, "--default-working-dir="+tc.workDir, "--foreground=false",
+					"--cleanup-on-start=true", "--disable-version-check=true", "--wait-for-mount=15s").CombinedOutput()
+				if _, ok := err.(*exec.ExitError); !ok || ctx.Err() != nil ||
+					!strings.Contains(string(out), "must be outside file cache") || m.mounted() {
+					t.Fatalf("expected overlapping working directory to prevent mount: %v\n%s", err, out)
+				}
+				if data, err := os.ReadFile(marker); err != nil || string(data) != stableData {
+					t.Fatalf("failed mount changed the cache: %q, %v", data, err)
+				}
+			}) {
+				break
+			}
+		}
+	})
+}
+
+func TestDaemonMountRejectsBusyFileCache(t *testing.T) {
+	owner := mountLoopback(t, false)
+	base := filepath.Dir(owner.dir)
+	marker := filepath.Join(base, "cache", "cached")
+	if err := os.WriteFile(marker, []byte(stableData), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	second := &loopbackMount{dir: filepath.Join(t.TempDir(), "mnt"), fusermount: owner.fusermount}
+	if err := os.Mkdir(second.dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	work := t.TempDir()
+	pidPath := filepath.Join(work, strings.ReplaceAll(second.dir, "/", "_")+".pid")
+	t.Cleanup(func() {
+		if !second.mounted() {
+			return
+		}
+		if err := exec.Command(second.fusermount, "-u", second.dir).Run(); err != nil {
+			second.detach()
+		}
+		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); {
+			if _, err := os.Stat(pidPath); os.IsNotExist(err) {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Errorf("daemon did not release its PID file after unmounting %s", second.dir)
+	})
+	mount := func() ([]byte, error) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		return exec.CommandContext(ctx, "sh", "-c", `umask 077; exec "$@"`, "sh", *blobfuseBinary, "mount", second.dir,
+			"--config-file="+filepath.Join(base, "config.yaml"), "--default-working-dir="+work,
+			"--cleanup-on-start=true", "--disable-version-check=true", "--wait-for-mount=15s").CombinedOutput()
+	}
+
+	out, err := mount()
+	if err == nil || !strings.Contains(string(out), "is already in use") || second.mounted() {
+		t.Fatalf("expected cache ownership failure without a mount: %v\n%s", err, out)
+	}
+	if data, err := os.ReadFile(marker); err != nil || string(data) != stableData {
+		t.Fatalf("contending mount changed the live cache: %q, %v", data, err)
+	}
+
+	owner.unmount()
+	pidFile, err := os.OpenFile(pidPath, os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pidFile.Close()
+	if err := syscall.Flock(int(pidFile.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Fatal(err)
+	}
+	pidInfo, err := pidFile.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err = mount()
+	if err == nil || !strings.Contains(string(out), "PID file is locked") || second.mounted() {
+		t.Fatalf("expected PID ownership failure without a mount: %v\n%s", err, out)
+	}
+	if info, err := os.Stat(pidPath); err != nil || !os.SameFile(pidInfo, info) {
+		t.Fatalf("contending mount replaced the locked PID file: %v", err)
+	}
+	if err := syscall.Flock(int(pidFile.Fd()), syscall.LOCK_UN); err != nil {
+		t.Fatal(err)
+	}
+	cachePath := filepath.Join(base, "cache")
+	if err := os.Remove(cachePath); err != nil {
+		t.Fatal(err)
+	}
+	out, err = mount()
+	if err != nil || !second.mounted() {
+		t.Fatalf("replacement should mount once both locks are available: %v\n%s", err, out)
+	}
+	cache, err := os.Open(cachePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cache.Close()
+	info, err := cache.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := info.Mode().Perm(); got != 0700 {
+		t.Fatalf("cache directory created with mode %04o under umask 077; want 0700", got)
+	}
+	if err := syscall.Flock(int(cache.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != syscall.EWOULDBLOCK {
+		t.Fatalf("daemon should still own its cache after the launcher exits; flock returned %v", err)
+	}
 }
 
 type workload struct {
