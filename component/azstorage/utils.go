@@ -560,13 +560,18 @@ func removeLeadingSlashes(s string) string {
 	return s
 }
 
+// modifyLMTandEtag : Update the attributes of a renamed file with the Last-Modified and ETag of the response. Without a
+// Last-Modified the times are kept, but the ETag is updated anyway, because block_cache compares it with downloads.
 func modifyLMTandEtag(attr *internal.ObjAttr, lmt *time.Time, ETag string) {
-	if attr != nil && lmt != nil {
+	if attr == nil {
+		return
+	}
+	if lmt != nil {
 		attr.Atime = *lmt
 		attr.Mtime = *lmt
 		attr.Ctime = *lmt
-		attr.ETag = ETag
 	}
+	attr.ETag = ETag
 }
 
 // derefOr returns the value that p points to, or fallback if p is nil.
