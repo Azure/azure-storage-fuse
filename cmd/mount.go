@@ -721,7 +721,7 @@ func runPipeline(pipeline *internal.Pipeline, ctx context.Context) error {
 
 	go startMonitor(os.Getpid())
 
-	err := pipeline.Start(internal.WithMountReadiness(ctx))
+	err := pipeline.Start(ctx)
 	if err != nil {
 		log.Err("mount: error unable to start pipeline [%s]", err.Error())
 		return fmt.Errorf("unable to start pipeline [%s]", err.Error())
@@ -787,7 +787,11 @@ func cleanupCachePath(componentName string, globalCleanupFlag bool) error {
 	_ = config.UnmarshalKey(componentName+".cleanup-on-start", &componentCleanupFlag)
 
 	// Clean up if either global or component-specific flag is set
-	if globalCleanupFlag || componentCleanupFlag {
+	cleanupEnabled := globalCleanupFlag || componentCleanupFlag
+	if componentName == "file_cache" {
+		log.Crit("Mount::cleanupCachePath : cleanup-on-start enabled: %t for file cache [%s]", cleanupEnabled, cachePath)
+	}
+	if cleanupEnabled {
 		if err := common.TempCacheCleanup(cachePath); err != nil {
 			return fmt.Errorf("failed to cleanup temp cache path: %s for %s component: %v", cachePath, componentName, err)
 		}

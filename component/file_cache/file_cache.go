@@ -5,7 +5,6 @@ package file_cache
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -55,9 +54,6 @@ type FileCache struct {
 
 	lazyWrite    bool
 	fileCloseOpt sync.WaitGroup
-
-	cancelCacheInventory context.CancelFunc
-	cacheInventoryDone   <-chan struct{}
 }
 
 // Structure defining your config parameters
@@ -131,6 +127,10 @@ func (fc *FileCache) Start(ctx context.Context) error {
 		return fmt.Errorf("config error in %s error [cache policy missing]", fc.Name())
 	}
 
+	if fc.allowNonEmpty && log.GetLogLevel() >= common.ELogLevel.LOG_WARNING() {
+		fc.logCacheReuse()
+	}
+
 	err := fc.policy.StartPolicy()
 	if err != nil {
 		return fmt.Errorf("config error in %s error [fail to start policy]", fc.Name())
@@ -139,22 +139,12 @@ func (fc *FileCache) Start(ctx context.Context) error {
 	// create stats collector for file cache
 	fileCacheStatsCollector = stats_manager.NewStatsCollector(fc.Name())
 
-	if fc.allowNonEmpty && log.GetLogLevel() >= common.ELogLevel.LOG_WARNING() {
-		fc.logCacheReuse(ctx)
-	}
-
 	return nil
 }
 
 // Stop : Stop the component functionality and kill all threads started
 func (fc *FileCache) Stop() error {
 	log.Trace("Stopping component : %s", fc.Name())
-
-	if fc.cancelCacheInventory != nil {
-		fc.cancelCacheInventory()
-		<-fc.cacheInventoryDone
-		fc.cancelCacheInventory = nil
-	}
 
 	// Wait for all async upload to complete if any
 	if fc.lazyWrite {
@@ -337,18 +327,13 @@ func (fc *FileCache) Configure(_ bool) error {
 		fc.diskHighWaterMark = (((fc.maxCacheSizeMB * MB) * float64(cacheConfig.highThreshold)) / 100)
 	}
 
-	var globalCleanupOnStart bool
-	if err := config.UnmarshalKey("cleanup-on-start", &globalCleanupOnStart); err != nil {
-		log.Warn("FileCache::Configure : unable to read global cleanup-on-start [%s]", err.Error())
-	}
-
 	log.Crit("FileCache::Configure : create-empty %t, cache-timeout %d, tmp-path %s, max-size-mb %d, high-mark %d, "+
 		"low-mark %d, refresh-sec %v, max-eviction %v, hard-limit %v, policy %s, allow-non-empty-temp %t, "+
-		"cleanup-on-start %t, policy-trace %t, offload-io %t, sync-to-flush %t, ignore-sync %t, defaultPermission %v, "+
+		"policy-trace %t, offload-io %t, sync-to-flush %t, ignore-sync %t, defaultPermission %v, "+
 		"diskHighWaterMark %v, maxCacheSize %v, lazy-write %v, mountPath %v",
 		fc.createEmptyFile, int(fc.cacheTimeout), fc.tmpPath, int(fc.maxCacheSizeMB), int(cacheConfig.highThreshold),
 		int(cacheConfig.lowThreshold), fc.refreshSec, cacheConfig.maxEviction, fc.hardLimit, conf.Policy, fc.allowNonEmpty,
-		globalCleanupOnStart || conf.CleanupOnStart, fc.policyTrace, fc.offloadIO, fc.syncToFlush, fc.syncToDelete, fc.defaultPermission,
+		fc.policyTrace, fc.offloadIO, fc.syncToFlush, fc.syncToDelete, fc.defaultPermission,
 		fc.diskHighWaterMark, fc.maxCacheSizeMB, fc.lazyWrite, fc.mountPath)
 
 	return nil
@@ -431,7 +416,7 @@ func (fc *FileCache) GetPolicyConfig(conf FileCacheOptions) cachePolicyConfig {
 
 // isLocalDirEmpty: Whether or not the local directory is empty.
 func isLocalDirEmpty(path string) (bool, error) {
-	f, err := os.Open(path)
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_DIRECTORY, 0)
 	if err != nil {
 		return false, err
 	}
@@ -444,7 +429,7 @@ func isLocalDirEmpty(path string) (bool, error) {
 	return false, err
 }
 
-func (fc *FileCache) logCacheReuse(ctx context.Context) {
+func (fc *FileCache) logCacheReuse() {
 	empty, err := isLocalDirEmpty(fc.tmpPath)
 	if err != nil {
 		log.Warn("FileCache::Start : unable to inspect cache directory [%s]: %v", fc.tmpPath, err)
@@ -454,109 +439,6 @@ func (fc *FileCache) logCacheReuse(ctx context.Context) {
 		return
 	}
 	log.Warn("FileCache::Start : reusing non-empty cache directory [%s]", fc.tmpPath)
-
-	ready := internal.MountReady(ctx)
-	if ready == nil {
-		return
-	}
-	ctx, fc.cancelCacheInventory = context.WithCancel(ctx)
-	done := make(chan struct{})
-	fc.cacheInventoryDone = done
-	go func() {
-		defer close(done)
-		select {
-		case <-ready:
-			if ctx.Err() == nil {
-				fc.logCacheInventory(ctx)
-			}
-		case <-ctx.Done():
-		}
-	}()
-}
-
-func (fc *FileCache) logCacheInventory(ctx context.Context) {
-	root, err := os.OpenRoot(fc.tmpPath)
-	if err != nil {
-		log.Warn("FileCache::Start : unable to summarize cache directory [%s]: %v", fc.tmpPath, err)
-		return
-	}
-	defer root.Close()
-
-	var files, size int64
-	err = walkCacheFiles(ctx, root, ".", func(entry fs.DirEntry) error {
-		info, err := entry.Info()
-		if err != nil {
-			return err
-		}
-		files++
-		size += info.Size()
-		return nil
-	})
-	if ctx.Err() != nil {
-		return
-	}
-	if err != nil {
-		log.Warn("FileCache::Start : unable to summarize cache directory [%s]: %v", fc.tmpPath, err)
-		return
-	}
-	log.Warn("FileCache::Start : cache directory inventory after mount [%s]: %d files, %d bytes", fc.tmpPath, files, size)
-}
-
-func walkCacheFiles(ctx context.Context, root *os.Root, name string, visit func(fs.DirEntry) error) error {
-	pending := []string{name}
-	for len(pending) > 0 {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		// Depth-first keeps only the unvisited siblings along one path, not a whole level of the tree.
-		last := len(pending) - 1
-		name := pending[last]
-		pending[last] = ""
-		pending = pending[:last]
-		if err := scanCacheDirectory(ctx, root, name, &pending, visit); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func scanCacheDirectory(ctx context.Context, root *os.Root, name string, pending *[]string, visit func(fs.DirEntry) error) error {
-	dir, err := root.OpenFile(name, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
-	if err != nil {
-		// A live mount can remove or replace a subdirectory between listing and opening it.
-		if name != "." && (errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR)) {
-			return nil
-		}
-		return err
-	}
-	defer dir.Close()
-
-	// WalkDir reads and sorts an entire directory before it can observe cancellation.
-	const batchSize = 64
-	for {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		entries, readErr := dir.ReadDir(batchSize)
-		for _, entry := range entries {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			if entry.IsDir() {
-				*pending = append(*pending, filepath.Join(name, entry.Name()))
-			} else if entry.Type().IsRegular() {
-				if err := visit(entry); err != nil {
-					return err
-				}
-			}
-		}
-		if readErr == io.EOF {
-			return nil
-		}
-		if readErr != nil {
-			return readErr
-		}
-	}
 }
 
 // validateObjectName rejects names that would resolve outside the cache directory.

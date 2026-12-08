@@ -30,7 +30,6 @@ import (
 	"github.com/Azure/azure-storage-fuse/v2/internal/handlemap"
 
 	"github.com/golang/mock/gomock"
-	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
@@ -172,53 +171,54 @@ func (suite *fileCacheTestSuite) TestConfig() {
 	suite.assert.Equal(int(suite.fileCache.cacheTimeout), cacheTimeout)
 }
 
+func TestIsLocalDirEmptyRejectsFIFO(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "cache")
+	require.NoError(t, syscall.Mkfifo(path, 0600))
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := isLocalDirEmpty(path)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, syscall.ENOTDIR)
+	case <-time.After(2 * time.Second):
+		// Release a reader stuck in open so it doesn't outlive the failed test.
+		writer, err := os.OpenFile(path, os.O_RDWR|syscall.O_NONBLOCK, 0)
+		require.NoError(t, err)
+		defer writer.Close()
+		t.Fatal("cache inspection waited for a FIFO writer")
+	}
+}
+
 func (suite *fileCacheTestSuite) TestStartupLogging() {
 	suite.cleanupTest()
 
-	flags := pflag.NewFlagSet("mount", pflag.ContinueOnError)
-	flags.Bool("cleanup-on-start", false, "")
-	cleanupFlag := flags.Lookup("cleanup-on-start")
-	config.BindPFlag("cleanup-on-start", cleanupFlag)
-	defer func() { cleanupFlag.Changed = false }()
-
 	for _, tc := range []struct {
-		name          string
-		populated     bool
-		ready         bool
-		missing       bool
-		warningsOff   bool
-		cleanupCLI    bool
-		cleanupConfig bool
+		name        string
+		populated   bool
+		missing     bool
+		warningsOff bool
 	}{
 		{name: "empty cache"},
-		{name: "reused cache with nested files", populated: true, ready: true},
-		{name: "stop before mount is ready", populated: true},
-		{name: "warnings disabled", populated: true, ready: true, warningsOff: true},
+		{name: "reused cache", populated: true},
+		{name: "warnings disabled", populated: true, warningsOff: true},
 		{name: "cache directory removed before start", missing: true},
-		{name: "cleanup from CLI", cleanupCLI: true},
-		{name: "cleanup from config", cleanupConfig: true},
 	} {
 		suite.Run(tc.name, func() {
 			t := suite.T()
 			cachePath := t.TempDir()
 			if tc.populated {
-				nested := filepath.Join(cachePath, "nested")
-				require.NoError(t, os.Mkdir(nested, 0755))
-				require.NoError(t, os.WriteFile(filepath.Join(cachePath, "root-file"), []byte("123"), 0600))
-				require.NoError(t, os.WriteFile(filepath.Join(nested, "nested-file"), []byte("12345"), 0600))
-				require.NoError(t, os.Symlink(nested, filepath.Join(cachePath, "link")))
+				require.NoError(t, os.WriteFile(filepath.Join(cachePath, "cached"), nil, 0600))
 			}
 
 			require.NoError(t, config.ReadConfigFromReader(strings.NewReader(fmt.Sprintf(
-				"file_cache:\n  path: %q\n  allow-non-empty-temp: true\n  cleanup-on-start: %t\n", cachePath, tc.cleanupConfig))))
-			cleanupFlag.Changed = false
-			if tc.cleanupCLI {
-				require.NoError(t, flags.Parse([]string{"--cleanup-on-start=true"}))
-			}
+				"file_cache:\n  path: %q\n  allow-non-empty-temp: true\n", cachePath))))
 
 			logPath := filepath.Join(t.TempDir(), "blobfuse2.log")
 			func() {
-				level := common.ELogLevel.LOG_WARNING()
+				level := common.ELogLevel.LOG_TRACE()
 				if tc.warningsOff {
 					level = common.ELogLevel.LOG_ERR()
 				}
@@ -236,142 +236,22 @@ func (suite *fileCacheTestSuite) TestStartupLogging() {
 				if tc.missing {
 					require.NoError(t, os.Remove(cachePath))
 				}
-				ctx := internal.WithMountReadiness(context.Background())
-				require.NoError(t, fc.Start(ctx))
-				defer func() { assert.NoError(t, fc.Stop()) }()
-
-				if tc.ready {
-					internal.MountReadyNotifier(ctx)()
-				}
-				if tc.populated && !tc.warningsOff {
-					require.NotNil(t, fc.cacheInventoryDone)
-					if tc.ready {
-						select {
-						case <-fc.cacheInventoryDone:
-						case <-time.After(5 * time.Second):
-							t.Fatal("cache inventory did not finish after mount readiness")
-						}
-					}
-				} else {
-					assert.Nil(t, fc.cacheInventoryDone)
-				}
+				require.NoError(t, fc.Start(context.Background()))
+				assert.NoError(t, fc.Stop())
 			}()
 			output, err := os.ReadFile(logPath)
 			require.NoError(t, err)
-			assert.Contains(t, string(output), fmt.Sprintf("cleanup-on-start %t,", tc.cleanupCLI || tc.cleanupConfig))
 			if tc.populated && !tc.warningsOff {
-				assert.Contains(t, string(output), "reusing non-empty cache directory")
+				reuse := strings.Index(string(output), "reusing non-empty cache directory")
+				require.NotEqual(t, -1, reuse)
+				assert.Greater(t, strings.Index(string(output), "lruPolicy::StartPolicy"), reuse,
+					"cache reuse should be reported before the eviction policy starts its disk-usage scan")
 			} else {
 				assert.NotContains(t, string(output), "reusing non-empty cache directory")
-			}
-			if tc.populated && tc.ready && !tc.warningsOff {
-				assert.Contains(t, string(output), fmt.Sprintf("cache directory inventory after mount [%s]: 2 files, 8 bytes", cachePath))
-			} else {
-				assert.NotContains(t, string(output), "cache directory inventory after mount")
 			}
 			if tc.missing {
 				assert.Contains(t, string(output), "unable to inspect cache directory")
 			}
-		})
-	}
-}
-
-func TestCacheInventoryCancellation(t *testing.T) {
-	cachePath := t.TempDir()
-	for i := range 200 {
-		require.NoError(t, os.WriteFile(filepath.Join(cachePath, strconv.Itoa(i)), nil, 0600))
-	}
-	root, err := os.OpenRoot(cachePath)
-	require.NoError(t, err)
-	defer root.Close()
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	visited := 0
-	err = walkCacheFiles(ctx, root, ".", func(fs.DirEntry) error {
-		visited++
-		if visited == 100 {
-			cancel()
-		}
-		return nil
-	})
-	require.ErrorIs(t, err, context.Canceled)
-	assert.Equal(t, 100, visited)
-
-	visited = 0
-	require.NoError(t, walkCacheFiles(context.Background(), root, ".", func(fs.DirEntry) error {
-		visited++
-		return nil
-	}))
-	assert.Equal(t, 200, visited)
-}
-
-func TestCacheInventoryDeepTree(t *testing.T) {
-	const childRoot = "BLOBFUSE_TEST_INVENTORY_DEEP_ROOT"
-	cachePath := os.Getenv(childRoot)
-	if cachePath == "" {
-		cachePath = t.TempDir()
-		deep := filepath.Join(cachePath, strings.Repeat("d/", 90))
-		require.NoError(t, os.MkdirAll(deep, 0700))
-		require.NoError(t, os.WriteFile(filepath.Join(deep, "leaf"), nil, 0600))
-
-		// Lower the descriptor limit only in the child that walks the tree.
-		cmd := exec.Command(os.Args[0], "-test.run=^TestCacheInventoryDeepTree$")
-		cmd.Env = append(os.Environ(), childRoot+"="+cachePath)
-		output, err := cmd.CombinedOutput()
-		require.NoError(t, err, "%s", output)
-		return
-	}
-
-	var limit syscall.Rlimit
-	require.NoError(t, syscall.Getrlimit(syscall.RLIMIT_NOFILE, &limit))
-	limit.Cur = min(limit.Cur, 64)
-	require.NoError(t, syscall.Setrlimit(syscall.RLIMIT_NOFILE, &limit))
-	root, err := os.OpenRoot(cachePath)
-	require.NoError(t, err)
-	defer root.Close()
-
-	var names []string
-	require.NoError(t, walkCacheFiles(context.Background(), root, ".", func(entry fs.DirEntry) error {
-		names = append(names, entry.Name())
-		return nil
-	}))
-	assert.Equal(t, []string{"leaf"}, names)
-}
-
-func TestCacheInventorySkipsChangedSubdirectory(t *testing.T) {
-	for _, action := range []string{"remove", "replace"} {
-		t.Run(action, func(t *testing.T) {
-			cachePath := t.TempDir()
-			for _, name := range []string{"a", "b"} {
-				require.NoError(t, os.Mkdir(filepath.Join(cachePath, name), 0755))
-				require.NoError(t, os.WriteFile(filepath.Join(cachePath, name, name+"-file"), nil, 0600))
-			}
-			root, err := os.OpenRoot(cachePath)
-			require.NoError(t, err)
-			defer root.Close()
-
-			// Both subdirectories have been listed when the first file is visited.
-			var visited []string
-			err = walkCacheFiles(context.Background(), root, ".", func(entry fs.DirEntry) error {
-				visited = append(visited, entry.Name())
-				if len(visited) != 1 {
-					return nil
-				}
-				other := "b"
-				if entry.Name() == "b-file" {
-					other = "a"
-				}
-				path := filepath.Join(cachePath, other)
-				require.NoError(t, os.Remove(filepath.Join(path, other+"-file")))
-				require.NoError(t, os.Remove(path))
-				if action == "replace" {
-					require.NoError(t, os.WriteFile(path, nil, 0600))
-				}
-				return nil
-			})
-			require.NoError(t, err)
-			assert.Len(t, visited, 1)
 		})
 	}
 }

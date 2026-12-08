@@ -51,6 +51,7 @@ libfuse:
 file_cache:
   path: %s
   timeout-sec: 0
+  cleanup-on-start: %t
 loopbackfs:
   path: %s
 `
@@ -129,9 +130,21 @@ func TestReadOnlyMountRefreshesFileSize(t *testing.T) {
 	checkSize(20)
 }
 
-func TestFileCacheInventoryAfterMount(t *testing.T) {
-	m := mountLoopbackWithCache(t, true, true)
-	const inventory = "cache directory inventory after mount"
+func TestFileCacheStartupDiagnostics(t *testing.T) {
+	t.Run("reuse", func(t *testing.T) {
+		checkFileCacheStartupLogs(t, mountLoopbackWithCache(t, true, true, false), false)
+	})
+	t.Run("cleanup from CLI", func(t *testing.T) {
+		checkFileCacheStartupLogs(t, mountLoopbackWithCache(t, true, true, false, "--cleanup-on-start=true"), true)
+	})
+	t.Run("cleanup from component config", func(t *testing.T) {
+		checkFileCacheStartupLogs(t, mountLoopbackWithCache(t, true, true, true), true)
+	})
+}
+
+func checkFileCacheStartupLogs(t *testing.T, m *loopbackMount, cleanup bool) {
+	t.Helper()
+	cache := filepath.Join(filepath.Dir(m.dir), "cache")
 	ticker := time.NewTicker(50 * time.Millisecond)
 	defer ticker.Stop()
 	deadline := time.NewTimer(5 * time.Second)
@@ -139,23 +152,27 @@ func TestFileCacheInventoryAfterMount(t *testing.T) {
 
 	for {
 		log := readOutput(m.log)
-		if totals := strings.Index(log, inventory); totals >= 0 {
-			reuse := strings.Index(log, "reusing non-empty cache directory")
-			ready := strings.Index(log, "Notifying parent for successful mount")
-			initDone := strings.Index(log, "_init : want:")
-			if reuse < 0 || reuse >= ready || ready >= initDone || initDone >= totals {
-				t.Fatalf("expected reuse warning, parent notification, FUSE initialization, then inventory:\n%s", log)
+		if ready := strings.Index(log, "Notifying parent for successful mount"); ready >= 0 {
+			decision := strings.Index(log, fmt.Sprintf("cleanup-on-start enabled: %t for file cache [%s]", cleanup, cache))
+			if decision < 0 || decision >= ready {
+				t.Fatalf("expected the cleanup decision before the mount notification:\n%s", log)
 			}
-			if !strings.Contains(log[totals:], ": 2 files, 8 bytes") {
-				t.Fatalf("unexpected inventory totals:\n%s", log[totals:])
+			reuse := strings.Index(log, "reusing non-empty cache directory ["+cache+"]")
+			if cleanup && reuse >= 0 || !cleanup && (reuse <= decision || reuse >= ready) {
+				t.Fatalf("unexpected cache reuse warning with startup cleanup %t:\n%s", cleanup, log)
+			}
+			if cleanup {
+				if _, err := os.Stat(filepath.Join(cache, "cached")); !os.IsNotExist(err) {
+					t.Fatalf("expected startup cleanup to remove the cached file, got %v", err)
+				}
 			}
 			return
 		}
 		select {
 		case <-m.exited:
-			t.Fatalf("blobfuse2 exited before logging the inventory:\n%s\n%s", readOutput(m.output), log)
+			t.Fatalf("blobfuse2 exited before logging mount notification:\n%s\n%s", readOutput(m.output), log)
 		case <-deadline.C:
-			t.Fatalf("timed out waiting for cache inventory:\n%s", log)
+			t.Fatalf("timed out waiting for mount notification:\n%s", log)
 		case <-ticker.C:
 		}
 	}
@@ -338,10 +355,10 @@ type loopbackMount struct {
 // mountLoopback runs blobfuse2 in the foreground over a temporary loopbackfs directory.
 func mountLoopback(t *testing.T, directIO bool, mountArgs ...string) *loopbackMount {
 	t.Helper()
-	return mountLoopbackWithCache(t, directIO, false, mountArgs...)
+	return mountLoopbackWithCache(t, directIO, false, false, mountArgs...)
 }
 
-func mountLoopbackWithCache(t *testing.T, directIO, reuseCache bool, mountArgs ...string) *loopbackMount {
+func mountLoopbackWithCache(t *testing.T, directIO, prepopulateCache, cleanupOnStart bool, mountArgs ...string) *loopbackMount {
 	t.Helper()
 	if _, err := os.Stat("/dev/fuse"); err != nil {
 		t.Skipf("FUSE is not available: %v", err)
@@ -379,20 +396,14 @@ func mountLoopbackWithCache(t *testing.T, directIO, reuseCache bool, mountArgs .
 		}
 	}
 	configPath := filepath.Join(base, "config.yaml")
-	config := fmt.Sprintf(configTemplate, m.log, directIO, cache, m.storage)
+	config := fmt.Sprintf(configTemplate, m.log, directIO, cache, cleanupOnStart, m.storage)
 	if err := os.WriteFile(configPath, []byte(config), 0644); err != nil {
 		t.Fatal(err)
 	}
 
 	args := []string{"mount", m.dir, "--config-file=" + configPath, "--foreground=true", "--disable-version-check=true"}
-	if reuseCache {
-		if err := os.Mkdir(filepath.Join(cache, "nested"), 0755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(cache, "first"), []byte("abc"), 0600); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(cache, "nested", "second"), []byte("12345"), 0600); err != nil {
+	if prepopulateCache {
+		if err := os.WriteFile(filepath.Join(cache, "cached"), []byte("abc"), 0600); err != nil {
 			t.Fatal(err)
 		}
 		args = append(args, "--empty-dir-check=false", "--log-level=LOG_INFO")
