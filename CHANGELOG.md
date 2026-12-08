@@ -2,15 +2,15 @@
 This release includes all changes of [2.5.7-preview.1](https://github.com/Azure/azure-storage-fuse/releases/tag/blobfuse2-2.5.7-preview.1), listed below.
 
 **Breaking Changes**
-- File-cache mounts reject a cache directory that contains the mount point or BlobFuse2 working directory, preventing cleanup from deleting the mount point or daemon state files.
-- With file-cache startup cleanup enabled, use an explicit cache path if expansion would select a different directory from the literal configured path.
+- File-cache mounts reject a cache directory that contains the mount point or BlobFuse2 working directory, preventing cleanup from deleting the mount point or daemon state files. ([PR #2538](https://github.com/Azure/azure-storage-fuse/pull/2538))
+- With file-cache startup cleanup enabled, use an explicit cache path if expansion would select a different directory from the literal configured path. ([PR #2538](https://github.com/Azure/azure-storage-fuse/pull/2538))
 - With libfuse 3.12 and later, `max-fuse-threads` in the `libfuse` section now sets the maximum number of libfuse threads (default 128), and the kernel's `max_background`, the number of background reads and writes in flight, to 3/4 of it (96 by default). It used to set only `max_background`. Each thread that has served a write keeps a 1 MiB buffer, up to about 140 MB with 128 threads, so lower `max-fuse-threads` on systems with little memory. With older libfuse and fuse2, it still sets only `max_background`. ([Issue #2513](https://github.com/Azure/azure-storage-fuse/issues/2513), [PR #2530](https://github.com/Azure/azure-storage-fuse/pull/2530))
 
 **Features**
 - Add the `--max-fuse-threads` mount option, which sets `libfuse.max-fuse-threads` on the command line, for example in the mount options of the Azure Blob CSI driver. ([PR #2531](https://github.com/Azure/azure-storage-fuse/pull/2531))
 
 **Bug Fixes**
-- Reject mounts that try to share a file-cache directory with a running BlobFuse2 process. The cache stays locked through shutdown cleanup, and a remount no longer removes another daemon's locked PID file.
+- Reject mounts that try to share a file-cache directory with a running BlobFuse2 process. The cache stays locked through shutdown cleanup, and a remount no longer removes another daemon's locked PID file. ([PR #2538](https://github.com/Azure/azure-storage-fuse/pull/2538))
 - Fix mounts on libfuse 3.12 and later, such as Ubuntu 24.04 and 26.04, Debian 12, RHEL 10 and Azure Linux 3.0, serving at most 10 requests at a time. While writes waited for slow uploads, `ls`, `stat` and reads of other files stalled for seconds to minutes. Workloads with many parallel reads could be several times slower than on Ubuntu 22.04. ([Issue #2513](https://github.com/Azure/azure-storage-fuse/issues/2513), [PR #2530](https://github.com/Azure/azure-storage-fuse/pull/2530))
 - Disable FUSE 3 writeback caching on read-only mounts so Linux can accept corrected file sizes when attributes refresh. Read caching and the read-write mount default are unchanged. ([PR #2534](https://github.com/Azure/azure-storage-fuse/pull/2534))
 - Fix read-only opens with `O_APPEND` failing with `EIO` on read-only block-cache mounts when the blob's block size differs from the configured one. The append flag, which has no effect on reads, is now ignored there. ([PR #2534](https://github.com/Azure/azure-storage-fuse/pull/2534))
