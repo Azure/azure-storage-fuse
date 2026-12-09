@@ -127,6 +127,10 @@ func (fc *FileCache) Start(ctx context.Context) error {
 		return fmt.Errorf("config error in %s error [cache policy missing]", fc.Name())
 	}
 
+	if fc.allowNonEmpty {
+		fc.logCacheReuse()
+	}
+
 	err := fc.policy.StartPolicy()
 	if err != nil {
 		return fmt.Errorf("config error in %s error [fail to start policy]", fc.Name())
@@ -273,9 +277,16 @@ func (fc *FileCache) Configure(_ bool) error {
 		return fmt.Errorf("config error in %s error [max-size-mb: %f must be greater than 0]", fc.Name(), fc.maxCacheSizeMB)
 	}
 
-	if !isLocalDirEmpty(fc.tmpPath) && !fc.allowNonEmpty {
-		log.Err("FileCache: config error %s directory is not empty", fc.tmpPath)
-		return fmt.Errorf("config error in %s [%s]", fc.Name(), "temp directory not empty")
+	if !fc.allowNonEmpty {
+		empty, err := isLocalDirEmpty(fc.tmpPath)
+		if err != nil {
+			log.Err("FileCache::Configure : unable to inspect cache directory [%s]: %v", fc.tmpPath, err)
+			return fmt.Errorf("config error in %s: unable to inspect temp directory: %w", fc.Name(), err)
+		}
+		if !empty {
+			log.Err("FileCache: config error %s directory is not empty", fc.tmpPath)
+			return fmt.Errorf("config error in %s [%s]", fc.Name(), "temp directory not empty")
+		}
 	}
 
 	err = config.UnmarshalKey("allow-other", &fc.allowOther)
@@ -318,11 +329,11 @@ func (fc *FileCache) Configure(_ bool) error {
 
 	log.Crit("FileCache::Configure : create-empty %t, cache-timeout %d, tmp-path %s, max-size-mb %d, high-mark %d, "+
 		"low-mark %d, refresh-sec %v, max-eviction %v, hard-limit %v, policy %s, allow-non-empty-temp %t, "+
-		"cleanup-on-start %t, policy-trace %t, offload-io %t, sync-to-flush %t, ignore-sync %t, defaultPermission %v, "+
+		"policy-trace %t, offload-io %t, sync-to-flush %t, ignore-sync %t, defaultPermission %v, "+
 		"diskHighWaterMark %v, maxCacheSize %v, lazy-write %v, mountPath %v",
 		fc.createEmptyFile, int(fc.cacheTimeout), fc.tmpPath, int(fc.maxCacheSizeMB), int(cacheConfig.highThreshold),
 		int(cacheConfig.lowThreshold), fc.refreshSec, cacheConfig.maxEviction, fc.hardLimit, conf.Policy, fc.allowNonEmpty,
-		conf.CleanupOnStart, fc.policyTrace, fc.offloadIO, fc.syncToFlush, fc.syncToDelete, fc.defaultPermission,
+		fc.policyTrace, fc.offloadIO, fc.syncToFlush, fc.syncToDelete, fc.defaultPermission,
 		fc.diskHighWaterMark, fc.maxCacheSizeMB, fc.lazyWrite, fc.mountPath)
 
 	return nil
@@ -404,12 +415,31 @@ func (fc *FileCache) GetPolicyConfig(conf FileCacheOptions) cachePolicyConfig {
 }
 
 // isLocalDirEmpty: Whether or not the local directory is empty.
-func isLocalDirEmpty(path string) bool {
-	f, _ := os.Open(path)
+func isLocalDirEmpty(path string) (bool, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_DIRECTORY, 0)
+	if err != nil {
+		return false, err
+	}
 	defer f.Close()
 
-	_, err := f.Readdirnames(1)
-	return err == io.EOF
+	_, err = f.Readdirnames(1)
+	if err == io.EOF {
+		return true, nil
+	}
+	return false, err
+}
+
+func (fc *FileCache) logCacheReuse() {
+	empty, err := isLocalDirEmpty(fc.tmpPath)
+	if err != nil {
+		log.Crit("FileCache::Start : unable to inspect cache directory [%s]: %v", fc.tmpPath, err)
+		return
+	}
+	if empty {
+		log.Crit("FileCache::Start : cache directory is empty [%s]", fc.tmpPath)
+		return
+	}
+	log.Crit("FileCache::Start : reusing non-empty cache directory [%s]", fc.tmpPath)
 }
 
 // validateObjectName rejects names that would resolve outside the cache directory.
