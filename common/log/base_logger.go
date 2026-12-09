@@ -31,8 +31,11 @@ type LogFileConfig struct {
 }
 
 type BaseLogger struct {
-	logCh       chan string
-	stopCh      chan struct{}
+	logCh  chan string
+	stopCh chan struct{}
+	// fullSendMu is held for reading by senders blocked on a full logCh and for writing by
+	// Destroy while it closes stopCh, see blockingSend.
+	fullSendMu  sync.RWMutex
 	destroyOnce sync.Once
 	destroyErr  error
 	dumperWg    sync.WaitGroup
@@ -216,7 +219,10 @@ func (l *BaseLogger) init() error {
 func (l *BaseLogger) Destroy() error {
 	l.destroyOnce.Do(func() {
 		if l.stopCh != nil {
+			// Waits for senders blocked on a full logCh; the dumper serves them until stopCh closes.
+			l.fullSendMu.Lock()
 			close(l.stopCh)
+			l.fullSendMu.Unlock()
 		}
 
 		l.dumperWg.Wait()
@@ -268,16 +274,29 @@ func (l *BaseLogger) logEvent(lvl string, format string, args ...any) {
 		msg = fmt.Sprintf("%s%s", base, remaining)
 	}
 
-	// Fast path avoids runtime.selectgo (and stopCh lock contention) while logCh has space;
-	// fall back to a cancellable select if the buffer is full so Destroy cannot deadlock callers.
+	// Takes no lock while logCh has space.
 	select {
 	case l.logCh <- msg:
 	default:
-		select {
-		case l.logCh <- msg:
-		case <-l.stopCh:
-		}
+		l.blockingSend(msg)
 	}
+}
+
+// blockingSend waits for space in a full logCh. It uses a plain send under the read lock of
+// fullSendMu: a select on logCh and stopCh would make every waiting sender also contend on
+// stopCh, which halved the logging throughput while the buffer stayed full. Destroy takes the
+// write lock before it closes stopCh, so the dumper serves every waiting sender first, and a
+// sender that gets here after Destroy sees stopCh closed and returns.
+func (l *BaseLogger) blockingSend(msg string) {
+	l.fullSendMu.RLock()
+	defer l.fullSendMu.RUnlock()
+
+	select {
+	case <-l.stopCh:
+		return
+	default:
+	}
+	l.logCh <- msg
 }
 
 // logDumper : logEvent just enqueues an event in the channel, this thread dumps that log to the file
@@ -285,6 +304,14 @@ func (l *BaseLogger) logDumper() {
 	defer l.dumperWg.Done()
 
 	for {
+		// While messages are queued, receive without the costlier select on two channels.
+		select {
+		case msg := <-l.logCh:
+			l.writeLog(msg)
+			continue
+		default:
+		}
+
 		select {
 		case msg := <-l.logCh:
 			l.writeLog(msg)
