@@ -51,6 +51,7 @@ libfuse:
 file_cache:
   path: %s
   timeout-sec: 0
+  cleanup-on-start: %t
 loopbackfs:
   path: %s
 `
@@ -127,6 +128,61 @@ func TestReadOnlyMountRefreshesFileSize(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkSize(20)
+}
+
+func TestFileCacheStartupDiagnostics(t *testing.T) {
+	t.Run("reuse", func(t *testing.T) {
+		checkFileCacheStartupLogs(t, mountLoopbackWithCache(t, true, true, false), false)
+	})
+	t.Run("cleanup from CLI", func(t *testing.T) {
+		checkFileCacheStartupLogs(t, mountLoopbackWithCache(t, true, true, false, "--cleanup-on-start=true"), true)
+	})
+	t.Run("cleanup from component config", func(t *testing.T) {
+		checkFileCacheStartupLogs(t, mountLoopbackWithCache(t, true, true, true), true)
+	})
+}
+
+func checkFileCacheStartupLogs(t *testing.T, m *loopbackMount, cleanup bool) {
+	t.Helper()
+	cache := filepath.Join(filepath.Dir(m.dir), "cache")
+	ticker := time.NewTicker(50 * time.Millisecond)
+	defer ticker.Stop()
+	deadline := time.NewTimer(5 * time.Second)
+	defer deadline.Stop()
+
+	for {
+		log := readOutput(m.log)
+		if ready := strings.Index(log, "Notifying parent for successful mount"); ready >= 0 {
+			decision := strings.Index(log, fmt.Sprintf("cleanup-on-start enabled: %t for file_cache [%s]", cleanup, cache))
+			if decision < 0 || decision >= ready {
+				t.Fatalf("expected the cleanup decision before the mount notification:\n%s", log)
+			}
+			reuse := strings.Index(log, "reusing non-empty cache directory ["+cache+"]")
+			state := reuse
+			if cleanup {
+				if reuse >= 0 {
+					t.Fatalf("unexpected cache reuse after startup cleanup:\n%s", log)
+				}
+				state = strings.Index(log, "cache directory is empty ["+cache+"]")
+			}
+			if state <= decision || state >= ready {
+				t.Fatalf("expected cache state after the cleanup decision and before mount notification:\n%s", log)
+			}
+			if cleanup {
+				if _, err := os.Stat(filepath.Join(cache, "cached")); !os.IsNotExist(err) {
+					t.Fatalf("expected startup cleanup to remove the cached file, got %v", err)
+				}
+			}
+			return
+		}
+		select {
+		case <-m.exited:
+			t.Fatalf("blobfuse2 exited before logging mount notification:\n%s\n%s", readOutput(m.output), log)
+		case <-deadline.C:
+			t.Fatalf("timed out waiting for mount notification:\n%s", log)
+		case <-ticker.C:
+		}
+	}
 }
 
 type workload struct {
@@ -306,6 +362,11 @@ type loopbackMount struct {
 // mountLoopback runs blobfuse2 in the foreground over a temporary loopbackfs directory.
 func mountLoopback(t *testing.T, directIO bool, mountArgs ...string) *loopbackMount {
 	t.Helper()
+	return mountLoopbackWithCache(t, directIO, false, false, mountArgs...)
+}
+
+func mountLoopbackWithCache(t *testing.T, directIO, prepopulateCache, cleanupOnStart bool, mountArgs ...string) *loopbackMount {
+	t.Helper()
 	if _, err := os.Stat("/dev/fuse"); err != nil {
 		t.Skipf("FUSE is not available: %v", err)
 	}
@@ -342,16 +403,24 @@ func mountLoopback(t *testing.T, directIO bool, mountArgs ...string) *loopbackMo
 		}
 	}
 	configPath := filepath.Join(base, "config.yaml")
-	config := fmt.Sprintf(configTemplate, m.log, directIO, cache, m.storage)
+	config := fmt.Sprintf(configTemplate, m.log, directIO, cache, cleanupOnStart, m.storage)
 	if err := os.WriteFile(configPath, []byte(config), 0644); err != nil {
 		t.Fatal(err)
+	}
+
+	args := []string{"mount", m.dir, "--config-file=" + configPath, "--foreground=true", "--disable-version-check=true"}
+	if prepopulateCache {
+		if err := os.WriteFile(filepath.Join(cache, "cached"), []byte("abc"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		args = append(args, "--empty-dir-check=false", "--log-level=LOG_INFO")
 	}
 
 	out, err := os.Create(m.output)
 	if err != nil {
 		t.Fatal(err)
 	}
-	args := append([]string{"mount", m.dir, "--config-file=" + configPath, "--foreground=true", "--disable-version-check=true"}, mountArgs...)
+	args = append(args, mountArgs...)
 	m.cmd = exec.Command(bin, args...)
 	m.cmd.Stdout, m.cmd.Stderr = out, out
 	m.cmd.Env = append(os.Environ(), "GOTRACEBACK=all")
