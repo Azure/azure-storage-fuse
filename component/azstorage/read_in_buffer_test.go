@@ -20,6 +20,7 @@ import (
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
+	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/blockblob"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/container"
 	"github.com/Azure/azure-storage-fuse/v2/common"
 	"github.com/Azure/azure-storage-fuse/v2/common/log"
@@ -96,6 +97,8 @@ func (f *fakeBlob) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.mu.Unlock()
 		w.Header().Set("ETag", `"0x8DEADBEEF"`)
 		w.WriteHeader(http.StatusCreated)
+	case r.Method == http.MethodHead:
+		f.serveProperties(w)
 	case r.Method == http.MethodGet && r.URL.Query().Get("comp") == "blocklist":
 		f.serveBlockList(w)
 	case r.Method == http.MethodGet:
@@ -103,6 +106,17 @@ func (f *fakeBlob) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	default:
 		w.WriteHeader(http.StatusMethodNotAllowed)
 	}
+}
+
+func (f *fakeBlob) serveProperties(w http.ResponseWriter) {
+	f.mu.Lock()
+	size := len(f.content)
+	f.mu.Unlock()
+
+	w.Header().Set("Content-Length", fmt.Sprintf("%d", size))
+	w.Header().Set("Last-Modified", "Mon, 01 Jan 2024 00:00:00 GMT")
+	w.Header().Set("ETag", `"0x8DEADBEEF"`)
+	w.WriteHeader(http.StatusOK)
 }
 
 func (f *fakeBlob) serveBlockList(w http.ResponseWriter) {
@@ -204,7 +218,9 @@ func newFakeBlobStorage(t *testing.T, content []byte) (*AzStorage, *BlockBlob, *
 	})
 	require.NoError(t, err)
 
-	bb := &BlockBlob{Container: cli}
+	bb := &BlockBlob{}
+	require.NoError(t, bb.Configure(AzStorageConfig{}))
+	bb.Container = cli
 	return &AzStorage{storage: bb}, bb, blob
 }
 
@@ -286,6 +302,25 @@ func TestBlockBlobReadRangeInBufferShortRead(t *testing.T) {
 	assert.Contains(t, err.Error(), "short read")
 }
 
+func TestBlockBlobReadBufferRange(t *testing.T) {
+	_, bb, _ := newFakeBlobStorage(t, []byte("0123456789"))
+
+	// A length of 0 reads from the offset to the end of the blob
+	data, err := bb.ReadBuffer("f", 2, 0)
+	require.NoError(t, err)
+	assert.Equal(t, []byte("23456789"), data)
+
+	data, err = bb.ReadBuffer("f", 10, 0)
+	require.NoError(t, err)
+	assert.Empty(t, data)
+
+	_, err = bb.ReadBuffer("f", 11, 0)
+	require.ErrorIs(t, err, syscall.ERANGE)
+
+	_, err = bb.ReadBuffer("f", 0, -1)
+	require.ErrorIs(t, err, syscall.EINVAL)
+}
+
 // blockListWithPartialLastBlock : block list of a 10 byte blob made of an 8 byte block and a partial 2 byte block
 func blockListWithPartialLastBlock() *common.BlockOffsetList {
 	return &common.BlockOffsetList{
@@ -335,6 +370,20 @@ func TestCreateNewBlocksTruncateBlobShrunk(t *testing.T) {
 	err := bb.createNewBlocksTruncate(blockList, &internal.TruncateFileOptions{Name: "f", OldSize: 10, NewSize: 20, BlockSize: 8})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "short read")
+}
+
+func TestCreateNewBlocksTruncateAtBlockLimit(t *testing.T) {
+	_, bb, _ := newFakeBlobStorage(t, nil)
+
+	blockList := &common.BlockOffsetList{BlockIdLength: 16}
+	for i := range int64(blockblob.MaxBlocks) {
+		blockList.BlockList = append(blockList.BlockList, &common.Block{StartIndex: i, EndIndex: i + 1})
+	}
+
+	// A blob that already has the maximum number of blocks can not get another one
+	err := bb.createNewBlocksTruncate(blockList, &internal.TruncateFileOptions{Name: "f", OldSize: blockblob.MaxBlocks, NewSize: blockblob.MaxBlocks + 1})
+	require.Error(t, err)
+	assert.Len(t, blockList.BlockList, blockblob.MaxBlocks)
 }
 
 func TestReadInBufferCutOffBody(t *testing.T) {

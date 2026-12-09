@@ -165,7 +165,7 @@ func (bb *BlockBlob) TestPipeline() error {
 
 	if bb.Container == nil || bb.Container.URL() == "" {
 		log.Err("BlockBlob::TestPipeline : Container Client is not built, check your credentials")
-		return nil
+		return errors.New("container client is not built, check your credentials")
 	}
 
 	includeFields := bb.listDetails
@@ -505,15 +505,16 @@ func (bb *BlockBlob) getAttrUsingRest(name string) (attr *internal.ObjAttr, err 
 	}
 
 	// Since block blob does not support acls, we set mode to 0 and FlagModeDefault to true so the fuse layer can return the default permission.
+	lmt := derefOr(prop.LastModified, time.Time{})
 	attr = &internal.ObjAttr{
 		Path:   name, // We don't need to strip the prefixPath here since we pass the input name
 		Name:   filepath.Base(name),
-		Size:   *prop.ContentLength,
+		Size:   derefOr(prop.ContentLength, 0),
 		Mode:   0,
-		Mtime:  *prop.LastModified,
-		Atime:  *prop.LastModified,
-		Ctime:  *prop.LastModified,
-		Crtime: *prop.CreationTime,
+		Mtime:  lmt,
+		Atime:  lmt,
+		Ctime:  lmt,
+		Crtime: derefOr(prop.CreationTime, lmt),
 		Flags:  internal.NewFileBitMap(),
 		MD5:    prop.ContentMD5,
 		ETag:   sanitizeEtag(prop.ETag),
@@ -760,6 +761,10 @@ func (bb *BlockBlob) processBlobItems(blobItems []*container.BlobItem) ([]*inter
 }
 
 func (bb *BlockBlob) getBlobAttr(blobInfo *container.BlobItem) (*internal.ObjAttr, error) {
+	if blobInfo.Name == nil || blobInfo.Properties == nil {
+		return nil, errors.New("listing returned a blob without a name or properties")
+	}
+
 	if blobInfo.Properties.CustomerProvidedKeySHA256 != nil && *blobInfo.Properties.CustomerProvidedKeySHA256 != "" {
 		log.Trace("BlockBlob::List : blob is encrypted with customer provided key so fetching metadata explicitly using REST")
 		return bb.getAttrUsingRest(removePrefixPath(bb.Config.prefixPath, *blobInfo.Name))
@@ -770,15 +775,16 @@ func (bb *BlockBlob) getBlobAttr(blobInfo *container.BlobItem) (*internal.ObjAtt
 		log.Warn("BlockBlob::getBlobAttr : Failed to get file mode for %s [%s]", *blobInfo.Name, err.Error())
 	}
 
+	lmt := derefOr(blobInfo.Properties.LastModified, time.Time{})
 	attr := &internal.ObjAttr{
 		Path:   removePrefixPath(bb.Config.prefixPath, *blobInfo.Name),
 		Name:   filepath.Base(*blobInfo.Name),
-		Size:   *blobInfo.Properties.ContentLength,
+		Size:   derefOr(blobInfo.Properties.ContentLength, 0),
 		Mode:   mode,
-		Mtime:  *blobInfo.Properties.LastModified,
-		Atime:  bb.dereferenceTime(blobInfo.Properties.LastAccessedOn, *blobInfo.Properties.LastModified),
-		Ctime:  *blobInfo.Properties.LastModified,
-		Crtime: bb.dereferenceTime(blobInfo.Properties.CreationTime, *blobInfo.Properties.LastModified),
+		Mtime:  lmt,
+		Atime:  bb.dereferenceTime(blobInfo.Properties.LastAccessedOn, lmt),
+		Ctime:  lmt,
+		Crtime: bb.dereferenceTime(blobInfo.Properties.CreationTime, lmt),
 		Flags:  internal.NewFileBitMap(),
 		MD5:    blobInfo.Properties.ContentMD5,
 		ETag:   sanitizeEtag(blobInfo.Properties.ETag),
@@ -880,15 +886,16 @@ func (bb *BlockBlob) createDirAttrWithPermissions(blobInfo *container.BlobPrefix
 	}
 
 	name := strings.TrimSuffix(*blobInfo.Name, "/")
+	lmt := derefOr(blobInfo.Properties.LastModified, time.Time{})
 	attr := &internal.ObjAttr{
 		Path:   removePrefixPath(bb.Config.prefixPath, name),
 		Name:   filepath.Base(name),
-		Size:   *blobInfo.Properties.ContentLength,
+		Size:   derefOr(blobInfo.Properties.ContentLength, 0),
 		Mode:   mode,
-		Mtime:  *blobInfo.Properties.LastModified,
-		Atime:  bb.dereferenceTime(blobInfo.Properties.LastAccessedOn, *blobInfo.Properties.LastModified),
-		Ctime:  *blobInfo.Properties.LastModified,
-		Crtime: bb.dereferenceTime(blobInfo.Properties.CreationTime, *blobInfo.Properties.LastModified),
+		Mtime:  lmt,
+		Atime:  bb.dereferenceTime(blobInfo.Properties.LastAccessedOn, lmt),
+		Ctime:  lmt,
+		Crtime: bb.dereferenceTime(blobInfo.Properties.CreationTime, lmt),
 		Flags:  internal.NewDirBitMap(),
 	}
 
@@ -978,16 +985,25 @@ func (bb *BlockBlob) ReadToFile(name string, offset int64, count int64, fi *os.F
 // ReadBuffer : Download a specific range from a blob to a buffer
 func (bb *BlockBlob) ReadBuffer(name string, offset int64, length int64) ([]byte, error) {
 	log.Trace("BlockBlob::ReadBuffer : name %s, offset %v, len %v", name, offset, length)
-	var buff []byte
+	if offset < 0 || length < 0 {
+		return nil, syscall.EINVAL
+	}
+
 	if length == 0 {
 		attr, err := bb.GetAttr(name)
 		if err != nil {
-			return buff, err
+			return nil, err
+		}
+		if offset > attr.Size {
+			return nil, syscall.ERANGE
 		}
 		length = attr.Size - offset
+		if length == 0 {
+			return []byte{}, nil
+		}
 	}
 
-	buff = make([]byte, length)
+	buff := make([]byte, length)
 	blobClient := bb.Container.NewBlobClient(filepath.Join(bb.Config.prefixPath, name))
 
 	dlOpts := (blob.DownloadBufferOptions)(*bb.downloadOptions)
@@ -1424,6 +1440,9 @@ func (bb *BlockBlob) createNewBlocksTruncate(blockList *common.BlockOffsetList, 
 		if numOfBlocks+blocksNeeded > blockblob.MaxBlocks {
 			// if we cannot accommodate the data with current block size then recalculate the block size
 			availableBlocks := blockblob.MaxBlocks - numOfBlocks
+			if availableBlocks <= 0 {
+				return errors.New("cannot accommodate data within the block limit")
+			}
 			blockSize = (length + availableBlocks - 1) / availableBlocks
 			if blockSize > blockblob.MaxStageBlockBytes {
 				return errors.New("cannot accommodate data within the block limit")
