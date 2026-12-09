@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -663,89 +664,55 @@ func TestMountWorkDirPermissions(t *testing.T) {
 
 func (suite *mountTestSuite) TestCleanUpOnStartFlag() {
 	defer suite.cleanupTest()
-	// Create a test directory
-	testDir := filepath.Join(os.TempDir(), "cleanup_test")
-	os.RemoveAll(testDir)
-	err := os.MkdirAll(testDir, 0755)
-	suite.assert.NoError(err)
-
-	defer func() {
-		os.RemoveAll(testDir)
-	}()
-
-	testPath := filepath.Join(testDir, "dir1")
-	testPath2 := filepath.Join(testDir, "dir2")
-	testPath3 := filepath.Join(testDir, "dir3")
-	err = os.MkdirAll(testPath, 0755)
-	suite.assert.NoError(err)
-	err = os.MkdirAll(testPath2, 0755)
-	suite.assert.NoError(err)
-	err = os.MkdirAll(testPath3, 0755)
-	suite.assert.NoError(err)
-
-	createFilesInCacheDirs := func() {
-		// Create some test files
-		testFile := filepath.Join(testPath, "testfile")
-		err := os.WriteFile(testFile, []byte("test"), 0644)
-		suite.assert.NoError(err)
-
-		testFile2 := filepath.Join(testPath2, "testfile")
-		err = os.WriteFile(testFile2, []byte("test"), 0644)
-		suite.assert.NoError(err)
-
-		testFile3 := filepath.Join(testPath3, "testfile")
-		err = os.WriteFile(testFile3, []byte("test"), 0644)
-		suite.assert.NoError(err)
-	}
-
 	comps := []string{"file_cache", "block_cache", "xload"}
-	var cachedirs []string
-	cachedirs = append(cachedirs, testPath, testPath2, testPath3)
+	for _, comp := range comps {
+		for _, tc := range []struct {
+			name      string
+			global    bool
+			component bool
+			cleaned   bool
+		}{
+			{name: "global", global: true, cleaned: true},
+			{name: "component", component: true, cleaned: true},
+			{name: "disabled"},
+		} {
+			suite.Run(comp+"/"+tc.name, func() {
+				t := suite.T()
+				options.Components = []string{comp}
+				config.Set("cleanup-on-start", strconv.FormatBool(tc.global))
+				config.Set(comp+".cleanup-on-start", strconv.FormatBool(tc.component))
+				cacheDirs := make(map[string]string, len(comps))
+				for _, name := range comps {
+					path := t.TempDir()
+					require.NoError(t, os.WriteFile(filepath.Join(path, "cached"), nil, 0600))
+					config.Set(name+".path", path)
+					cacheDirs[name] = path
+				}
 
-	// Set the path for the cache directory.
-	config.Set(comps[0]+".path", testPath)
-	config.Set(comps[1]+".path", testPath2)
-	config.Set(comps[2]+".path", testPath3)
+				logPath := filepath.Join(t.TempDir(), "blobfuse2.log")
+				func() {
+					require.NoError(t, log.SetDefaultLogger("base", common.LogConfig{
+						FilePath: logPath, Level: common.ELogLevel.LOG_CRIT(),
+					}))
+					defer func() {
+						assert.NoError(t, log.Destroy())
+						assert.NoError(t, log.SetDefaultLogger("silent", common.LogConfig{}))
+					}()
+					require.NoError(t, options.tempCacheCleanup())
+				}()
 
-	for i, comp := range comps {
-		// Set up test component
-		testComponent := comp
-		options.Components = []string{testComponent}
-
-		// Test case 1: Global flag true, component flag false
-		createFilesInCacheDirs()
-		config.Set("cleanup-on-start", "true")
-		config.Set(testComponent+".cleanup-on-start", "false")
-
-		err := options.tempCacheCleanup()
-		suite.assert.NoError(err)
-		suite.assert.True(common.IsDirectoryEmpty(cachedirs[i]))
-		// This should not delete the other cache dirs of other components.
-		suite.assert.False(common.IsDirectoryEmpty(cachedirs[(i+1)%3]))
-		suite.assert.False(common.IsDirectoryEmpty(cachedirs[(i+2)%3]))
-
-		// Test case 2: Global flag false, component flag true
-		createFilesInCacheDirs()
-		config.Set(testComponent+".cleanup-on-start", "true")
-		config.Set("cleanup-on-start", "false")
-
-		err = options.tempCacheCleanup()
-		suite.assert.NoError(err)
-		suite.assert.True(common.IsDirectoryEmpty(cachedirs[i]))
-		// This should not delete the other cache dirs of other components.
-		suite.assert.False(common.IsDirectoryEmpty(cachedirs[(i+1)%3]))
-		suite.assert.False(common.IsDirectoryEmpty(cachedirs[(i+2)%3]))
-
-		// Test case 3: Both flags false
-		createFilesInCacheDirs()
-		config.Set(testComponent+".cleanup-on-start", "false")
-		config.Set("cleanup-on-start", "false")
-		err = options.tempCacheCleanup()
-		suite.assert.NoError(err)
-		suite.assert.False(common.IsDirectoryEmpty(cachedirs[i]))
-		// This should not delete the other cache dirs of other components.
-		suite.assert.False(common.IsDirectoryEmpty(cachedirs[(i+1)%3]))
-		suite.assert.False(common.IsDirectoryEmpty(cachedirs[(i+2)%3]))
+				output, err := os.ReadFile(logPath)
+				require.NoError(t, err)
+				for name, path := range cacheDirs {
+					assert.Equal(t, name == comp && tc.cleaned, common.IsDirectoryEmpty(path), name)
+					if name != comp {
+						assert.NotContains(t, string(output), path)
+					}
+				}
+				assert.Contains(t, string(output),
+					fmt.Sprintf("cleanup-on-start enabled: %t for %s [%s]", tc.cleaned, comp, cacheDirs[comp]))
+			})
+		}
 	}
 }
 

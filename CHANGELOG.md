@@ -12,6 +12,7 @@ This release includes all changes of [2.5.7-preview.1](https://github.com/Azure/
 - Disable FUSE 3 writeback caching on read-only mounts so Linux can accept corrected file sizes when attributes refresh. Read caching and the read-write mount default are unchanged. ([PR #2534](https://github.com/Azure/azure-storage-fuse/pull/2534))
 - Fix read-only opens with `O_APPEND` failing with `EIO` on read-only block-cache mounts when the blob's block size differs from the configured one. The append flag, which has no effect on reads, is now ignored there. ([PR #2534](https://github.com/Azure/azure-storage-fuse/pull/2534))
 - Fix pipeline startup continuing to mount FUSE after a lower component fails to start, and make `BaseLogger` teardown safe against concurrent or post-destroy log calls and duplicate `Destroy` calls. Also fix daemonized mounts to preserve and clean up the exact parent-created `.trace` file, propagate startup failures as non-zero exit codes, and stop the dynamic pprof HTTP server on exit. ([PR #2535](https://github.com/Azure/azure-storage-fuse/pull/2535))
+- At mount startup, log whether a file cache configured for reuse is empty or reusing existing files, and whether `cleanup-on-start` is enabled for file cache, disk-backed block cache, or xload. ([PR #2533](https://github.com/Azure/azure-storage-fuse/pull/2533))
 
 **Other Changes**
 
