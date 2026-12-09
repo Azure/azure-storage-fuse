@@ -75,7 +75,8 @@ func UnmountFuse(mntPath string, lazy bool) error {
 
 		stderr := strings.TrimSpace(errb.String())
 		if strings.Contains(strings.ToLower(stderr), strings.ToLower(syscall.EBUSY.Error())) {
-			return fmt.Errorf("failed to unmount %s: %s (%w: %w)", mntPath, stderr, err, syscall.EBUSY)
+			// fusermount's message only repeats the path and the reason that EBUSY gives
+			return fmt.Errorf("failed to unmount %s: %w", mntPath, syscall.EBUSY)
 		}
 		if stderr != "" {
 			return fmt.Errorf("failed to unmount %s: %s (%w)", mntPath, stderr, err)

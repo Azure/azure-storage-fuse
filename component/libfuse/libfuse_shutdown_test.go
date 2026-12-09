@@ -7,10 +7,12 @@ package libfuse
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -228,6 +230,113 @@ func (suite *libfuseTestSuite) TestShutdownMountLazyUnmountFallback() {
 
 	suite.assert.Equal(int32(1), lazyCalls.Load())
 	suite.assert.True(lf.forcedShutdown.Load())
+}
+
+func (suite *libfuseTestSuite) TestShutdownMountRetriesWhenMountIsReadyAfterTeardown() {
+	defer suite.cleanupTest()
+
+	fuseDone := make(chan struct{})
+	fallbackTried := make(chan struct{})
+	var mounted atomic.Bool
+	var fallbackOnce sync.Once
+
+	lf := &Libfuse{
+		mountPath:      "/mnt/slow-init",
+		mountReady:     make(chan struct{}),
+		mountReadyWait: time.Hour, // only the forced shutdown or libfuse_init can end the wait
+		fuseExitWait:   10 * time.Millisecond,
+		unmountFn: func(_ string, lazy bool) error {
+			if !mounted.Load() {
+				if lazy {
+					fallbackOnce.Do(func() { close(fallbackTried) })
+				}
+				return errors.New("fusermount3: entry for /mnt/slow-init not found in /etc/mtab")
+			}
+			suite.assert.False(lazy, "a mount that libfuse has finished should be unmounted cleanly")
+			close(fuseDone)
+			return nil
+		},
+		exitLoopFn: func() bool {
+			return mounted.Load()
+		},
+	}
+	ctx, force := common.WithForceShutdown(context.Background())
+	force()
+
+	done := make(chan struct{})
+	go func() {
+		lf.shutdownMount(ctx, fuseDone)
+		close(done)
+	}()
+
+	select {
+	case <-fallbackTried:
+	case <-time.After(5 * time.Second):
+		suite.T().Fatal("shutdownMount did not try the lazy unmount fallback")
+	}
+
+	// libfuse finishes mounting after every teardown step failed.
+	mounted.Store(true)
+	lf.markMountReady()
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		suite.T().Fatal("shutdownMount did not retry the teardown after libfuse mounted")
+	}
+	suite.assert.False(lf.forcedShutdown.Load())
+}
+
+func (suite *libfuseTestSuite) TestShutdownMountWaitsForLoopAfterCleanUnmount() {
+	defer suite.cleanupTest()
+
+	fuseDone := make(chan struct{})
+	exitRequested := make(chan struct{})
+	var exitOnce sync.Once
+
+	lf := &Libfuse{
+		mountPath:    "/mnt/slow-exit",
+		mountReady:   make(chan struct{}),
+		fuseExitWait: 10 * time.Millisecond,
+		unmountFn: func(_ string, lazy bool) error {
+			suite.assert.False(lazy, "no lazy unmount after a clean unmount")
+			return nil
+		},
+		exitLoopFn: func() bool {
+			exitOnce.Do(func() { close(exitRequested) })
+			return true
+		},
+		probeMountFn: func(_ string) {
+			suite.T().Error("no wakeup probes after a clean unmount")
+		},
+	}
+	lf.markMountReady()
+
+	done := make(chan struct{})
+	go func() {
+		lf.shutdownMount(context.Background(), fuseDone)
+		close(done)
+	}()
+
+	// fuse_main is still serving a callback after the clean unmount, longer than fuseExitWait.
+	select {
+	case <-exitRequested:
+	case <-time.After(5 * time.Second):
+		suite.T().Fatal("shutdownMount did not ask the FUSE loop to exit")
+	}
+	select {
+	case <-done:
+		suite.T().Fatal("shutdownMount returned before fuse_main")
+	default:
+	}
+
+	close(fuseDone)
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		suite.T().Fatal("shutdownMount did not return after fuse_main")
+	}
+	suite.assert.False(lf.forcedShutdown.Load(), "a clean unmount is not a forced shutdown")
 }
 
 func (suite *libfuseTestSuite) TestCleanupRemainingHandlesClosesFilesAndClearsMap() {

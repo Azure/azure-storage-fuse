@@ -78,7 +78,7 @@ exit 0
 	t.Setenv("TEST_MODE", "busy")
 	err = UnmountFuse("/mnt/busy", false)
 	require.ErrorIs(t, err, syscall.EBUSY)
-	assert.Contains(t, err.Error(), "failed to unmount")
+	assert.Equal(t, "failed to unmount /mnt/busy: device or resource busy", err.Error())
 
 	// 4. Non-busy error does not match syscall.EBUSY.
 	t.Setenv("TEST_MODE", "other_err")

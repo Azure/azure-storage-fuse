@@ -365,139 +365,194 @@ func isChanClosed(ch <-chan struct{}) bool {
 //  3. If still mounted, call fuse_exit(g_fuse) and issue uncached Statfs probes so pre-3.18
 //     libfuse3 and fuse2 workers wake from /dev/fuse, join in-flight callbacks, and run
 //     fuse_unmount() (closing /dev/fuse and detaching the mount).
+//
+// When these steps run before libfuse has mounted the filesystem, there is nothing to unmount or
+// exit yet, so shutdownMount starts over once libfuse_init has run, or after mountReadyWait.
 func (lf *Libfuse) shutdownMount(ctx context.Context, fuseDone <-chan struct{}) {
+	// A forced shutdown skips only the first wait for the mount, so that retries can't spin.
+	forceCh := common.ForceShutdownDone(ctx)
+	for {
+		if !lf.waitForMountReady(forceCh, fuseDone) {
+			return
+		}
+		if lf.teardownMount(ctx, fuseDone) {
+			return
+		}
+		log.Warn("Libfuse::shutdownMount : libfuse had not finished mounting %s; retrying", lf.mountPath)
+		forceCh = nil
+	}
+}
+
+// isMountReady reports whether libfuse_init has run. A Libfuse without mountReady counts as ready.
+func (lf *Libfuse) isMountReady() bool {
+	return lf.mountReady == nil || isChanClosed(lf.mountReady)
+}
+
+// waitForMountReady waits until libfuse_init has run, forceCh closes or mountReadyWait elapses. It
+// returns false if fuse_main has returned.
+func (lf *Libfuse) waitForMountReady(forceCh, fuseDone <-chan struct{}) bool {
 	if lf.mountReady != nil {
-		readyTimer := time.NewTimer(lf.effectiveMountReadyWait())
+		timer := time.NewTimer(lf.effectiveMountReadyWait())
+		defer timer.Stop()
 		select {
 		case <-lf.mountReady:
-			readyTimer.Stop()
+		case <-forceCh:
+		case <-timer.C:
 		case <-fuseDone:
-			readyTimer.Stop()
-			return
-		case <-common.ForceShutdownDone(ctx):
-			readyTimer.Stop()
-		case <-readyTimer.C:
+			return false
 		}
 	}
+	return !isChanClosed(fuseDone)
+}
+
+// teardownMount runs the shutdown stages once. It returns true once fuse_main has returned, and
+// false if libfuse had not finished mounting the filesystem, so that the caller starts over.
+func (lf *Libfuse) teardownMount(ctx context.Context, fuseDone <-chan struct{}) bool {
+	ready := lf.isMountReady()
 
 	// Stage 1: Clean non-lazy unmount (fast path when no external descriptors are open).
 	err := lf.unmount(lf.mountPath, false)
 	if err == nil {
 		log.Info("Libfuse::shutdownMount : Cleanly unmounted %s", lf.mountPath)
-		exitTimer := time.NewTimer(lf.effectiveFuseExitWait())
-		select {
-		case <-fuseDone:
-			exitTimer.Stop()
-			return
-		case <-exitTimer.C:
-		}
+		lf.waitForLoopExit(fuseDone)
+		return true
 	}
 
 	// Stage 2: Busy-mount drain window.
-	if errors.Is(err, syscall.EBUSY) {
-		timeout := lf.effectiveShutdownTimeout()
-		forceCh := common.ForceShutdownDone(ctx)
-		if timeout > 0 && !isChanClosed(forceCh) {
-			log.Warn("Libfuse::shutdownMount : Mount %s is busy (%d open handles); waiting up to %v for graceful drain",
-				lf.mountPath, countOpenHandles(), timeout)
+	if errors.Is(err, syscall.EBUSY) && lf.drainBusyMount(ctx, fuseDone) {
+		return true
+	}
 
-			deadline := time.NewTimer(timeout)
-			ticker := time.NewTicker(lf.effectiveShutdownPoll())
-			drained := false
-			for !drained {
-				select {
-				case <-fuseDone:
-					ticker.Stop()
-					deadline.Stop()
-					return
-				case <-forceCh:
-					log.Warn("Libfuse::shutdownMount : Forced shutdown requested; aborting busy-mount drain on %s", lf.mountPath)
-					drained = true
-				case <-deadline.C:
-					log.Warn("Libfuse::shutdownMount : Drain timeout (%v) elapsed with %s still busy (%d open handles); forcing FUSE exit",
-						timeout, lf.mountPath, countOpenHandles())
-					drained = true
-				case <-ticker.C:
-					uErr := lf.unmount(lf.mountPath, false)
-					if uErr == nil {
-						log.Info("Libfuse::shutdownMount : Cleanly unmounted %s after drain", lf.mountPath)
-						ticker.Stop()
-						deadline.Stop()
-						exitTimer := time.NewTimer(lf.effectiveFuseExitWait())
-						select {
-						case <-fuseDone:
-							exitTimer.Stop()
-							return
-						case <-exitTimer.C:
-						}
-						drained = true
-					} else if !errors.Is(uErr, syscall.EBUSY) {
-						drained = true
-					}
-				}
-			}
-			ticker.Stop()
-			deadline.Stop()
-		}
+	if isChanClosed(fuseDone) {
+		return true
+	}
+	// libfuse finished mounting after the clean unmount failed: try the clean unmount again
+	// instead of forcing the loop to exit.
+	if !ready && lf.isMountReady() {
+		return false
 	}
 
 	// Stage 3: Forced graceful loop exit.
+	return lf.forceLoopExit(fuseDone)
+}
+
+// drainBusyMount retries the clean unmount of a busy mount every shutdownPoll until it succeeds,
+// shutdownTimeout elapses or a forced shutdown is requested. It returns true once fuse_main has
+// returned, and false if the filesystem is still mounted.
+func (lf *Libfuse) drainBusyMount(ctx context.Context, fuseDone <-chan struct{}) bool {
+	timeout := lf.effectiveShutdownTimeout()
+	forceCh := common.ForceShutdownDone(ctx)
+	if timeout <= 0 || isChanClosed(forceCh) {
+		return false
+	}
+
+	log.Warn("Libfuse::shutdownMount : Mount %s is busy (%d open handles); waiting up to %v for graceful drain",
+		lf.mountPath, countOpenHandles(), timeout)
+
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	ticker := time.NewTicker(lf.effectiveShutdownPoll())
+	defer ticker.Stop()
+	for {
+		select {
+		case <-fuseDone:
+			return true
+		case <-forceCh:
+			log.Warn("Libfuse::shutdownMount : Forced shutdown requested; aborting busy-mount drain on %s", lf.mountPath)
+			return false
+		case <-deadline.C:
+			log.Warn("Libfuse::shutdownMount : Drain timeout (%v) elapsed with %s still busy (%d open handles); forcing FUSE exit",
+				timeout, lf.mountPath, countOpenHandles())
+			return false
+		case <-ticker.C:
+			err := lf.unmount(lf.mountPath, false)
+			if err == nil {
+				log.Info("Libfuse::shutdownMount : Cleanly unmounted %s after drain", lf.mountPath)
+				lf.waitForLoopExit(fuseDone)
+				return true
+			}
+			if !errors.Is(err, syscall.EBUSY) {
+				return false
+			}
+		}
+	}
+}
+
+// waitForLoopExit waits for fuse_main to return after a clean unmount. The kernel ends the FUSE
+// connection at unmount, so fuse_main returns once the callbacks in flight finish, and nothing is
+// forced. If that takes longer than fuseExitWait, it also asks the loop to exit, which ends it on
+// libfuse 3.18 and later when another mount namespace still holds the connection.
+func (lf *Libfuse) waitForLoopExit(fuseDone <-chan struct{}) {
+	timer := time.NewTimer(lf.effectiveFuseExitWait())
+	defer timer.Stop()
 	select {
 	case <-fuseDone:
 		return
-	default:
+	case <-timer.C:
+	}
+
+	log.Info("Libfuse::shutdownMount : Waiting for in-flight requests on %s to finish", lf.mountPath)
+	lf.exitLoop()
+	<-fuseDone
+}
+
+// forceLoopExit makes the FUSE loop exit while the filesystem is still mounted. It returns true
+// once fuse_main has returned, and false if libfuse had not finished mounting the filesystem.
+func (lf *Libfuse) forceLoopExit(fuseDone <-chan struct{}) bool {
+	// libfuse_init sets g_fuse before it marks the mount ready, and only libfuse_destroy clears it.
+	ready := lf.isMountReady()
+	if !lf.exitLoop() {
+		// No FUSE session to exit: libfuse_init hasn't run yet, or libfuse_destroy already has.
+		if err := lf.unmount(lf.mountPath, true); err == nil {
+			lf.forcedShutdown.Store(true)
+			log.Warn("Libfuse::shutdownMount : Lazily unmounted %s", lf.mountPath)
+		} else if !ready {
+			return false
+		}
+		<-fuseDone
+		return true
 	}
 
 	lf.forcedShutdown.Store(true)
-	var probeWg sync.WaitGroup
-	probeStop := make(chan struct{})
-	probeStopped := false
-	stopProbe := func() {
-		if !probeStopped {
-			probeStopped = true
-			close(probeStop)
-		}
-	}
-	defer func() {
-		stopProbe()
-		<-fuseDone
-		probeWg.Wait()
-	}()
+	log.Info("Libfuse::shutdownMount : Requested FUSE session exit on %s", lf.mountPath)
 
-	if lf.exitLoop() {
-		log.Info("Libfuse::shutdownMount : Requested FUSE session exit on %s", lf.mountPath)
-		probeWg.Add(1)
-		go func(mountPath string) {
-			defer probeWg.Done()
-			for {
-				select {
-				case <-fuseDone:
-					return
-				case <-probeStop:
-					return
-				default:
-				}
-				lf.probeMount(mountPath)
-				select {
-				case <-fuseDone:
-					return
-				case <-probeStop:
-					return
-				case <-time.After(10 * time.Millisecond):
-				}
+	probeStop := make(chan struct{})
+	var probeWg sync.WaitGroup
+	probeWg.Add(1)
+	go func(mountPath string) {
+		defer probeWg.Done()
+		for {
+			select {
+			case <-fuseDone:
+				return
+			case <-probeStop:
+				return
+			default:
 			}
-		}(lf.mountPath)
-	}
+			lf.probeMount(mountPath)
+			select {
+			case <-fuseDone:
+				return
+			case <-probeStop:
+				return
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+	}(lf.mountPath)
 
 	exitTimer := time.NewTimer(lf.effectiveFuseExitWait())
+	defer exitTimer.Stop()
 	select {
 	case <-fuseDone:
-		exitTimer.Stop()
 	case <-exitTimer.C:
-		stopProbe()
+		close(probeStop)
 		log.Warn("Libfuse::shutdownMount : FUSE loop still active on %s after exit request; issuing lazy unmount", lf.mountPath)
 		_ = lf.unmount(lf.mountPath, true)
 	}
+
+	<-fuseDone
+	probeWg.Wait()
+	return true
 }
 
 // cleanupRemainingHandles closes local file descriptors and removes handlemap entries that
