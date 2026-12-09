@@ -321,6 +321,43 @@ func (s *shutdownIntegrationSuite) TestBusyMountForceShutdownEscalatesImmediatel
 	_ = f.Close()
 }
 
+// TestUnmountedMountHeldElsewhereExits verifies that when another mount keeps the FUSE connection
+// after the mountpoint is unmounted, as a bind mount or a copy in another mount namespace does,
+// shutdown ends the connection after shutdownTimeout, so that Libfuse.Start returns with every
+// libfuse version. An open directory stands in for the other mount: the unmount detaches the
+// mountpoint lazily, which leaves the connection to the open directory, and reports success.
+func (s *shutdownIntegrationSuite) TestUnmountedMountHeldElsewhereExits() {
+	backend := newShutdownTestBackend()
+	close(backend.writeGate)
+
+	h := newIntegrationHarness(s.T(), backend, "")
+	h.lf.shutdownTimeout = 100 * time.Millisecond
+	h.lf.fuseExitWait = 100 * time.Millisecond
+	h.lf.unmountFn = func(mountPath string, _ bool) error {
+		return common.UnmountFuse(mountPath, true)
+	}
+	h.start(s.T())
+	defer h.stop(s.T())
+
+	holder, err := os.Open(h.MountDir)
+	s.Require().NoError(err)
+	defer func() { _ = holder.Close() }()
+
+	h.cancel()
+
+	select {
+	case <-h.done:
+	case <-time.After(5 * time.Second):
+		s.T().Fatalf("Libfuse.Start did not return while another mount kept the FUSE connection (libfuse %s)", libfuseVersion())
+	}
+
+	s.assert.Nil(h.startErr.Load())
+	s.assert.True(h.lf.forcedShutdown.Load())
+	s.assert.Equal(0, countOpenHandles(), "the directory handle of the other mount must be cleaned up")
+	_, err = holder.Readdirnames(1)
+	s.assert.Error(err, "the connection must end with the FUSE session")
+}
+
 func TestShutdownIntegration(t *testing.T) {
 	suite.Run(t, new(shutdownIntegrationSuite))
 }
