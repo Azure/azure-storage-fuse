@@ -31,6 +31,7 @@ import (
 
 	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 )
 
@@ -168,6 +169,87 @@ func (suite *fileCacheTestSuite) TestConfig() {
 	suite.assert.Equal(suite.fileCache.createEmptyFile, createEmptyFile)
 	suite.assert.Equal(suite.fileCache.allowNonEmpty, allowNonEmptyTemp)
 	suite.assert.Equal(int(suite.fileCache.cacheTimeout), cacheTimeout)
+}
+
+func TestIsLocalDirEmptyRejectsFIFO(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "cache")
+	require.NoError(t, syscall.Mkfifo(path, 0600))
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := isLocalDirEmpty(path)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, syscall.ENOTDIR)
+	case <-time.After(2 * time.Second):
+		// Release a reader stuck in open so it doesn't outlive the failed test.
+		writer, err := os.OpenFile(path, os.O_RDWR|syscall.O_NONBLOCK, 0)
+		require.NoError(t, err)
+		defer writer.Close()
+		t.Fatal("cache inspection waited for a FIFO writer")
+	}
+}
+
+func (suite *fileCacheTestSuite) TestStartupLogging() {
+	suite.cleanupTest()
+
+	for _, tc := range []struct {
+		name      string
+		populated bool
+		missing   bool
+		trace     bool
+		message   string
+	}{
+		{name: "empty cache", message: "cache directory is empty"},
+		{name: "reused cache", populated: true, message: "reusing non-empty cache directory"},
+		{name: "before eviction policy startup", populated: true, trace: true, message: "reusing non-empty cache directory"},
+		{name: "cache directory removed before start", missing: true, message: "unable to inspect cache directory"},
+	} {
+		suite.Run(tc.name, func() {
+			t := suite.T()
+			cachePath := t.TempDir()
+			if tc.populated {
+				require.NoError(t, os.WriteFile(filepath.Join(cachePath, "cached"), nil, 0600))
+			}
+
+			require.NoError(t, config.ReadConfigFromReader(strings.NewReader(fmt.Sprintf(
+				"file_cache:\n  path: %q\n  allow-non-empty-temp: true\n", cachePath))))
+
+			logPath := filepath.Join(t.TempDir(), "blobfuse2.log")
+			func() {
+				level := common.ELogLevel.LOG_CRIT()
+				if tc.trace {
+					level = common.ELogLevel.LOG_TRACE()
+				}
+				require.NoError(t, log.SetDefaultLogger("base", common.LogConfig{
+					FilePath: logPath,
+					Level:    level,
+				}))
+				defer func() {
+					assert.NoError(t, log.Destroy())
+					assert.NoError(t, log.SetDefaultLogger("silent", common.LogConfig{}))
+				}()
+
+				fc := &FileCache{}
+				require.NoError(t, fc.Configure(true))
+				if tc.missing {
+					require.NoError(t, os.Remove(cachePath))
+				}
+				require.NoError(t, fc.Start(context.Background()))
+				assert.NoError(t, fc.Stop())
+			}()
+			output, err := os.ReadFile(logPath)
+			require.NoError(t, err)
+			message := fmt.Sprintf("FileCache::Start : %s [%s]", tc.message, cachePath)
+			require.Contains(t, string(output), message)
+			if tc.trace {
+				assert.Greater(t, strings.Index(string(output), "lruPolicy::StartPolicy"), strings.Index(string(output), message),
+					"cache reuse should be reported before the eviction policy starts its disk-usage scan")
+			}
+		})
+	}
 }
 
 func (suite *fileCacheTestSuite) TestNegativeCacheSize() {

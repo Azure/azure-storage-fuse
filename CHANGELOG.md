@@ -15,6 +15,7 @@ This release includes all changes of [2.5.7-preview.1](https://github.com/Azure/
 - On `adls` mounts, `stat` of a path without permissions in its properties, for example on an account without a hierarchical namespace mounted with `skip-mount-validation`, now fails with an error that points at the account type. ([PR #2520](https://github.com/Azure/azure-storage-fuse/pull/2520))
 - A truncate that needs another block for a blob that already has 50,000 blocks, the most that a blob can have, now fails with an error. ([PR #2520](https://github.com/Azure/azure-storage-fuse/pull/2520))
 - Fix the health monitor counting failed symlink reads instead of successful ones. ([PR #2520](https://github.com/Azure/azure-storage-fuse/pull/2520))
+- At mount startup, log whether a file cache configured for reuse is empty or reusing existing files, and whether `cleanup-on-start` is enabled for file cache, disk-backed block cache, or xload. ([PR #2533](https://github.com/Azure/azure-storage-fuse/pull/2533))
 
 **Other Changes**
 
