@@ -4,7 +4,8 @@
 package file_cache
 
 import (
-	"os"
+	"errors"
+	"io/fs"
 	"strings"
 	"sync"
 	"time"
@@ -35,9 +36,9 @@ type lruPolicy struct {
 	currMarker *lruNode
 	lastMarker *lruNode
 
-	// Channel to close main channel select loop
-	closeSignal         chan int
-	closeSignalValidate chan int
+	// Closed once to stop background goroutines.
+	done     chan struct{}
+	stopOnce sync.Once
 
 	// Files waiting to be deleted. Queuing never blocks, so callers may hold file locks.
 	purgeLock    sync.Mutex
@@ -47,11 +48,11 @@ type lruPolicy struct {
 	// Channel to contain files that are in use so push them up in lru list
 	validateChan chan string
 
-	// Channel to check disk usage is within the limits configured or not
-	diskUsageMonitor <-chan time.Time
+	// Ticker to check disk usage is within the limits configured or not
+	diskUsageTicker *time.Ticker
 
-	// Channel to check for file eviction based on file-cache timeout
-	cacheTimeoutMonitor <-chan time.Time
+	// Ticker to check for file eviction based on file-cache timeout
+	cacheTimeoutTicker *time.Ticker
 
 	// DU utility was found on the path or not
 	duPresent bool
@@ -96,8 +97,10 @@ func (p *lruPolicy) StartPolicy() error {
 	p.lastMarker.next = nil
 	p.head = p.currMarker
 
-	p.closeSignal = make(chan int)
-	p.closeSignalValidate = make(chan int)
+	p.done = make(chan struct{})
+	p.stopOnce = sync.Once{}
+	p.diskUsageTicker = nil
+	p.cacheTimeoutTicker = nil
 
 	p.purgePending = make(map[string]struct{})
 	p.purgeSignal = make(chan struct{}, 1)
@@ -111,15 +114,15 @@ func (p *lruPolicy) StartPolicy() error {
 	}
 
 	if p.duPresent {
-		p.diskUsageMonitor = time.Tick(time.Duration(DiskUsageCheckInterval * time.Minute))
+		p.diskUsageTicker = time.NewTicker(DiskUsageCheckInterval * time.Minute)
 	}
 
-	// Only start the timeoutMonitor if evictTime is non-zero.
-	// If evictTime=0, we delete on invalidate so there is no need for a timeout monitor signal to be sent.
+	// Only start the timeoutTicker if cacheTimeout is non-zero.
+	// If cacheTimeout=0, we delete on invalidate so there is no need for a timeout monitor signal to be sent.
 	log.Info("lruPolicy::StartPolicy : Policy set with %v timeout", p.cacheTimeout)
 
 	if p.cacheTimeout != 0 {
-		p.cacheTimeoutMonitor = time.Tick(time.Duration(time.Duration(p.cacheTimeout) * time.Second))
+		p.cacheTimeoutTicker = time.NewTicker(time.Duration(p.cacheTimeout) * time.Second)
 	}
 
 	p.wg.Add(2)
@@ -132,8 +135,17 @@ func (p *lruPolicy) StartPolicy() error {
 
 func (p *lruPolicy) ShutdownPolicy() error {
 	log.Trace("lruPolicy::ShutdownPolicy")
-	p.closeSignal <- 1
-	p.closeSignalValidate <- 1
+	p.stopOnce.Do(func() {
+		if p.done != nil {
+			close(p.done)
+		}
+		if p.diskUsageTicker != nil {
+			p.diskUsageTicker.Stop()
+		}
+		if p.cacheTimeoutTicker != nil {
+			p.cacheTimeoutTicker.Stop()
+		}
+	})
 	// wait for all go-routines to stop.
 	p.wg.Wait()
 	return nil
@@ -231,7 +243,7 @@ func (p *lruPolicy) asyncCacheValid() {
 		case name := <-p.validateChan:
 			p.cacheValidate(name)
 
-		case <-p.closeSignalValidate:
+		case <-p.done:
 			return
 		}
 	}
@@ -290,6 +302,15 @@ func (p *lruPolicy) clearCache() {
 	busy := make(map[string]struct{})
 	var retry <-chan time.Time
 
+	var diskUsageMonitor <-chan time.Time
+	if p.diskUsageTicker != nil {
+		diskUsageMonitor = p.diskUsageTicker.C
+	}
+	var cacheTimeoutMonitor <-chan time.Time
+	if p.cacheTimeoutTicker != nil {
+		cacheTimeoutMonitor = p.cacheTimeoutTicker.C
+	}
+
 	for {
 		select {
 		case <-p.purgeSignal:
@@ -307,17 +328,17 @@ func (p *lruPolicy) clearCache() {
 				}
 			}
 
-		case <-p.cacheTimeoutMonitor:
+		case <-cacheTimeoutMonitor:
 			log.Trace("lruPolicy::Clear-timeout monitor")
 			// File cache timeout has hit so delete all unused files for past N seconds
 			p.updateMarker()
 			p.printNodes()
 			p.deleteExpiredNodes()
 
-		case <-p.diskUsageMonitor:
+		case <-diskUsageMonitor:
 			// File cache timeout has not occurred so just monitor the cache usage
 			cleanupCount := 0
-			pUsage := getUsagePercentage(p.tmpPath, p.maxSizeMB)
+			pUsage := getUsagePercentage(p.tmpPath, p.maxSizeMB, p.statsFn)
 			if pUsage > p.highThreshold {
 				continueDeletion := true
 				for continueDeletion {
@@ -328,7 +349,7 @@ func (p *lruPolicy) clearCache() {
 					p.printNodes()
 					p.deleteExpiredNodes()
 
-					pUsage := getUsagePercentage(p.tmpPath, p.maxSizeMB)
+					pUsage := getUsagePercentage(p.tmpPath, p.maxSizeMB, p.statsFn)
 					if pUsage < p.lowThreshold || cleanupCount >= 3 {
 						log.Info("lruPolicy::ClearCache : Threshold stabilized %f > %f", pUsage, p.lowThreshold)
 						continueDeletion = false
@@ -336,7 +357,7 @@ func (p *lruPolicy) clearCache() {
 				}
 			}
 
-		case <-p.closeSignal:
+		case <-p.done:
 			return
 		}
 
@@ -488,7 +509,7 @@ func (p *lruPolicy) deleteItem(name string) bool {
 
 	// There are no open handles for this file so its safe to remove this
 	err := deleteFile(name)
-	if err != nil && !os.IsNotExist(err) {
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		log.Err("lruPolicy::DeleteItem : failed to delete local file %s [%s]", name, err.Error())
 	}
 

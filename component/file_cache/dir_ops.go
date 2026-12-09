@@ -4,6 +4,7 @@
 package file_cache
 
 import (
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -16,13 +17,22 @@ import (
 	"github.com/Azure/azure-storage-fuse/v2/internal"
 )
 
-// invalidateDirectory: Recursively invalidates a directory in the file cache.
+// scheduleInvalidateDir runs directory cache invalidation in the background while tracking it for Stop.
+func (fc *FileCache) scheduleInvalidateDir(name string) {
+	fc.bgWG.Add(1)
+	go func() {
+		defer fc.bgWG.Done()
+		fc.invalidateDirectory(name)
+	}()
+}
+
+// invalidateDirectory recursively invalidates a directory in the file cache.
 func (fc *FileCache) invalidateDirectory(name string) {
 	log.Trace("FileCache::invalidateDirectory : %s", name)
 
 	localPath := filepath.Join(fc.tmpPath, name)
 	_, err := os.Stat(localPath)
-	if os.IsNotExist(err) {
+	if errors.Is(err, fs.ErrNotExist) {
 		log.Info("FileCache::invalidateDirectory : %s does not exist in local cache.", name)
 		return
 	} else if err != nil {
@@ -70,11 +80,11 @@ func (fc *FileCache) DeleteDir(options internal.DeleteDirOptions) error {
 		// rest api delete will fail while we still need to cleanup the local cache for the same
 	}
 
-	go fc.invalidateDirectory(options.Name)
+	fc.scheduleInvalidateDir(options.Name)
 	return err
 }
 
-// Creates a new object attribute
+// newObjAttr creates a new object attribute from local file info.
 func newObjAttr(path string, info fs.FileInfo) *internal.ObjAttr {
 	stat := info.Sys().(*syscall.Stat_t)
 	attrs := &internal.ObjAttr{
@@ -118,7 +128,7 @@ func (fc *FileCache) ReadDir(options internal.ReadDirOptions) ([]*internal.ObjAt
 	}
 
 	// Create a mapping from path to index in the storage attributes array, so we can handle case 3 (conflicting attributes)
-	var pathToIndex = make(map[string]int)
+	pathToIndex := make(map[string]int, len(attrs))
 	for i, attr := range attrs {
 		pathToIndex[attr.Path] = i
 	}
@@ -139,7 +149,7 @@ func (fc *FileCache) ReadDir(options internal.ReadDirOptions) ([]*internal.ObjAt
 			info, err := os.Stat(entryCachePath) // Grab local cache attributes
 			// All directory operations are guaranteed to be synced with storage so they cannot be in a case 2 or 3 state.
 			if err == nil && !info.IsDir() {
-				idx, ok := pathToIndex[filepath.Join(options.Name, entry.Name())] // Grab the index of the corresponding storage attributes
+				idx, ok := pathToIndex[entryPath] // Grab the index of the corresponding storage attributes
 
 				if ok { // Case 3 (file in storage and in local cache) so update the relevant attributes
 					// Return from local cache only if file is not under download or deletion
@@ -176,25 +186,23 @@ func (fc *FileCache) StreamDir(options internal.StreamDirOptions) ([]*internal.O
 	if token == "" {
 		// This is the last set of objects retrieved from container so we need to add local files here
 		localPath := filepath.Join(fc.tmpPath, options.Name)
-		dirents, err := os.ReadDir(localPath)
+		dirents, readErr := os.ReadDir(localPath)
 
-		if err == nil {
+		if readErr == nil {
 			// Enumerate over the results from the local cache and add to attrs
 			for _, entry := range dirents {
 				entryPath := filepath.Join(options.Name, entry.Name())
 				entryCachePath := filepath.Join(fc.tmpPath, entryPath)
 
-				info, err := os.Stat(entryCachePath) // Grab local cache attributes
+				info, statErr := os.Stat(entryCachePath) // Grab local cache attributes
 				// If local file is not locked then only use its attributes otherwise rely on container attributes
-				if err == nil && !info.IsDir() &&
-					!fc.fileLocks.Locked(entryPath) {
-
+				if statErr == nil && !info.IsDir() && !fc.fileLocks.Locked(entryPath) {
 					// This is an overhead for streamdir for now
 					// As list is paginated we have no way to know whether this particular item exists both in local cache
 					// and container or not. So we rely on getAttr to tell if entry was cached then it exists in storage too
-					// If entry does not exists on storage then only return a local item here.
-					_, err := fc.NextComponent().GetAttr(internal.GetAttrOptions{Name: entryPath})
-					if err != nil && (err == syscall.ENOENT || os.IsNotExist(err)) {
+					// If entry does not exist on storage then only return a local item here.
+					_, attrErr := fc.NextComponent().GetAttr(internal.GetAttrOptions{Name: entryPath})
+					if errors.Is(attrErr, fs.ErrNotExist) {
 						log.Debug("FileCache::StreamDir : serving %s from local cache", entryPath)
 						attr := newObjAttr(entryPath, info)
 						attrs = append(attrs, attr)
@@ -236,7 +244,7 @@ func (fc *FileCache) IsDirEmpty(options internal.IsDirEmptyOptions) bool {
 	return cleanup
 }
 
-// DeleteEmptyDirs: delete empty directories in local cache, return error if directory is not empty
+// deleteEmptyDirs deletes empty directories in local cache and returns an error if a directory is not empty.
 func (fc *FileCache) deleteEmptyDirs(options internal.DeleteDirOptions) (bool, error) {
 	localPath := filepath.Join(fc.tmpPath, options.Name)
 
@@ -244,7 +252,7 @@ func (fc *FileCache) deleteEmptyDirs(options internal.DeleteDirOptions) (bool, e
 
 	entries, err := os.ReadDir(localPath)
 	if err != nil {
-		if err == syscall.ENOENT || os.IsNotExist(err) {
+		if errors.Is(err, fs.ErrNotExist) {
 			return true, nil
 		}
 
@@ -296,7 +304,7 @@ func (fc *FileCache) RenameDir(options internal.RenameDirOptions) error {
 		return err
 	}
 
-	go fc.invalidateDirectory(options.Src)
+	fc.scheduleInvalidateDir(options.Src)
 	// TLDR: Dst is guaranteed to be non-existent or empty.
 	// Note: We do not need to invalidate Dst due to the logic in our FUSE connector, see comments there.
 	return nil

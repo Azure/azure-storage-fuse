@@ -4,6 +4,7 @@
 package file_cache
 
 import (
+	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -85,12 +86,12 @@ func (fc *FileCache) CreateFile(options internal.CreateFileOptions) (*handlemap.
 	return handle, nil
 }
 
-// isDownloadRequired: Whether or not the file needs to be downloaded to local cache.
+// isDownloadRequired reports whether the file needs to be downloaded to local cache.
 func (fc *FileCache) isDownloadRequired(localPath string, blobPath string, flock *common.LockMapItem) (bool, bool, *internal.ObjAttr, error) {
 	fileExists := false
 	downloadRequired := false
 	lmt := time.Time{}
-	var stat *syscall.Stat_t = nil
+	var stat *syscall.Stat_t
 
 	// The file is not cached then we need to download
 	if !fc.policy.IsCached(localPath) {
@@ -105,7 +106,7 @@ func (fc *FileCache) isDownloadRequired(localPath string, blobPath string, flock
 		fileExists = true
 		stat = finfo.Sys().(*syscall.Stat_t)
 
-		// Deciding based on last modified time is not correct. Last modified time is based on the file was last written
+		// Deciding based on last modified time is not correct. Last modified time is based on when the file was last written
 		// so if file was last written back to container 2 days back then even downloading it now shall represent the same date
 		// hence immediately after download it will become invalid. It shall be based on when the file was last downloaded.
 		// We can rely on last change time because once file is downloaded we reset its last mod time (represent same time as
@@ -118,7 +119,7 @@ func (fc *FileCache) isDownloadRequired(localPath string, blobPath string, flock
 			log.Debug("FileCache::isDownloadRequired : %s not valid as per time checks", localPath)
 			downloadRequired = true
 		}
-	} else if os.IsNotExist(err) {
+	} else if errors.Is(err, fs.ErrNotExist) {
 		// The file does not exist in the local cache so it needs to be downloaded
 		log.Debug("FileCache::isDownloadRequired : %s not present in local cache", localPath)
 		downloadRequired = true
@@ -129,14 +130,14 @@ func (fc *FileCache) isDownloadRequired(localPath string, blobPath string, flock
 	}
 
 	if fileExists && flock.Count() > 0 {
-		// file exists in local cache and there is already an handle open for it
-		// In this case we can not redownload the file from container
+		// file exists in local cache and there is already a handle open for it
+		// In this case we cannot redownload the file from container
 		log.Info("FileCache::isDownloadRequired : Need to re-download %s, but skipping as handle is already open", blobPath)
 		downloadRequired = false
 	}
 
 	err = nil // reset err variable
-	var attr *internal.ObjAttr = nil
+	var attr *internal.ObjAttr
 	if downloadRequired ||
 		(fc.refreshSec != 0 && time.Since(flock.DownloadTime()).Seconds() > float64(fc.refreshSec)) {
 		attr, err = fc.NextComponent().GetAttr(internal.GetAttrOptions{Name: blobPath})
@@ -149,9 +150,8 @@ func (fc *FileCache) isDownloadRequired(localPath string, blobPath string, flock
 		// We decided that based on lmt of file file-cache-timeout has not expired
 		// However, user has configured refresh time then check time has elapsed since last download time of file or not
 		// If so, compare the lmt of file in local cache and once in container and redownload only if lmt of container is latest.
-		// If time matches but size does not then still we need to redownlaod the file.
+		// If time matches but size does not then still we need to redownload the file.
 		if attr.Mtime.After(lmt) || stat.Size != attr.Size {
-			// File has not been modified at storage yet so no point in redownloading the file
 			log.Info("FileCache::isDownloadRequired : File is modified in container, so forcing redownload %s [A-%v : L-%v] [A-%v : L-%v]",
 				blobPath, attr.Mtime, lmt, attr.Size, stat.Size)
 			downloadRequired = true
@@ -178,7 +178,6 @@ func (fc *FileCache) OpenFile(options internal.OpenFileOptions) (*handlemap.Hand
 
 	localPath := filepath.Join(fc.tmpPath, options.Name)
 	var f *os.File
-	var err error
 
 	flock := fc.fileLocks.Get(options.Name)
 	flock.Lock()
@@ -188,7 +187,7 @@ func (fc *FileCache) OpenFile(options internal.OpenFileOptions) (*handlemap.Hand
 	downloadRequired, fileExists, attr, err := fc.isDownloadRequired(localPath, options.Name, flock)
 
 	// return err in case of authorization permission mismatch
-	if err != nil && err == syscall.EACCES {
+	if errors.Is(err, syscall.EACCES) {
 		return nil, err
 	}
 
@@ -197,18 +196,18 @@ func (fc *FileCache) OpenFile(options internal.OpenFileOptions) (*handlemap.Hand
 
 		fileSize := int64(0)
 		if attr != nil {
-			fileSize = int64(attr.Size)
+			fileSize = attr.Size
 		}
 
 		if fileExists {
 			log.Debug("FileCache::OpenFile : Delete cached file %s", options.Name)
 
 			err := deleteFile(localPath)
-			if err != nil && !os.IsNotExist(err) {
+			if err != nil && !errors.Is(err, fs.ErrNotExist) {
 				log.Err("FileCache::OpenFile : Failed to delete old file %s", options.Name)
 			}
 		} else {
-			// Create the file if if doesn't already exist.
+			// Create the parent directory if it doesn't already exist.
 			err := os.MkdirAll(filepath.Dir(localPath), fc.defaultPermission)
 			if err != nil {
 				log.Err("FileCache::OpenFile : error creating directory structure for file %s [%s]", options.Name, err.Error())
@@ -232,18 +231,14 @@ func (fc *FileCache) OpenFile(options internal.OpenFileOptions) (*handlemap.Hand
 				currSize, err := common.GetUsage(fc.tmpPath)
 				if err != nil {
 					log.Err("FileCache::OpenFile : error getting current usage of cache [%s]", err.Error())
-				} else {
-					if (currSize + float64(fileSize)) > fc.diskHighWaterMark {
-						log.Err("FileCache::OpenFile : cache size limit reached [%f] failed to open %s", currSize, options.Name)
-						_ = f.Close()
-						err = os.Remove(localPath)
-						if err != nil {
-							log.Err("FileCache::OpenFile : Failed to remove file %s [%s]", localPath, err.Error())
-						}
-						return nil, syscall.ENOSPC
+				} else if (currSize + float64(fileSize)) > fc.diskHighWaterMark {
+					log.Err("FileCache::OpenFile : cache size limit reached [%f] failed to open %s", currSize, options.Name)
+					_ = f.Close()
+					if err := os.Remove(localPath); err != nil {
+						log.Err("FileCache::OpenFile : Failed to remove file %s [%s]", localPath, err.Error())
 					}
+					return nil, syscall.ENOSPC
 				}
-
 			}
 			// Download/Copy the file from storage to the local file.
 			err = fc.NextComponent().CopyToFile(
@@ -257,8 +252,7 @@ func (fc *FileCache) OpenFile(options internal.OpenFileOptions) (*handlemap.Hand
 				// File was created locally and now download has failed so we need to delete it back from local cache
 				log.Err("FileCache::OpenFile : error downloading file from storage %s [%s]", options.Name, err.Error())
 				_ = f.Close()
-				err2 := os.Remove(localPath)
-				if err2 != nil {
+				if err2 := os.Remove(localPath); err2 != nil {
 					log.Err("FileCache::OpenFile : Failed to remove file %s [%s]", localPath, err2.Error())
 				}
 				return nil, err
@@ -269,7 +263,7 @@ func (fc *FileCache) OpenFile(options internal.OpenFileOptions) (*handlemap.Hand
 		flock.SetDownloadTime()
 
 		log.Debug("FileCache::OpenFile : Download of %s is complete", options.Name)
-		f.Close()
+		_ = f.Close()
 
 		// After downloading the file, update the modified times and mode of the file.
 		fileMode := fc.defaultPermission
@@ -292,10 +286,10 @@ func (fc *FileCache) OpenFile(options internal.OpenFileOptions) (*handlemap.Hand
 			}
 		}
 
-		fileCacheStatsCollector.UpdateStats(stats_manager.Increment, dlFiles, (int64)(1))
+		fc.updateStats(stats_manager.Increment, dlFiles, int64(1))
 	} else {
 		log.Debug("FileCache::OpenFile : %s will be served from cache", options.Name)
-		fileCacheStatsCollector.UpdateStats(stats_manager.Increment, cacheServed, (int64)(1))
+		fc.updateStats(stats_manager.Increment, cacheServed, int64(1))
 	}
 
 	// Open the file and grab a shared lock to prevent deletion by the cache policy.
@@ -339,7 +333,7 @@ func (fc *FileCache) ReleaseFile(options internal.ReleaseFileOptions) error {
 	localPath := filepath.Join(fc.tmpPath, options.Handle.Path)
 
 	// FlushFile takes lock on the given file to ensure that while close is in progress no one can open the file again
-	err := fc.FlushFile(internal.FlushFileOptions{Handle: options.Handle, CloseInProgress: true}) //nolint
+	err := fc.FlushFile(internal.FlushFileOptions{Handle: options.Handle, CloseInProgress: true})
 	if err != nil {
 		log.Err("FileCache::releaseFileInternal : failed to flush file %s", options.Handle.Path)
 	}
@@ -372,13 +366,12 @@ func (fc *FileCache) ReleaseFile(options internal.ReleaseFileOptions) error {
 	// If it is an fsync op then purge the file
 	if options.Handle.Fsynced() {
 		log.Trace("FileCache::releaseFileInternal : fsync/sync op, purging %s", options.Handle.Path)
-		localPath := filepath.Join(fc.tmpPath, options.Handle.Path)
 
 		// Another handle may still use this path, possibly for a new file created after a rename.
 		// In that case, leave deletion to the cache policy, which skips files with open handles.
 		if flock.Count() == 0 {
 			err = deleteFile(localPath)
-			if err != nil && !os.IsNotExist(err) {
+			if err != nil && !errors.Is(err, fs.ErrNotExist) {
 				log.Err("FileCache::releaseFileInternal : failed to delete local file %s [%s]", localPath, err.Error())
 			}
 		}
@@ -424,7 +417,6 @@ func (fc *FileCache) ReadFile(options internal.ReadFileOptions) ([]byte, error) 
 func (fc *FileCache) ReadInBuffer(options *internal.ReadInBufferOptions) (int, error) {
 	//defer exectime.StatTimeCurrentBlock("FileCache::ReadInBuffer")()
 	// The file should already be in the cache since CreateFile/OpenFile was called before and a shared lock was acquired.
-	// log.Debug("FileCache::ReadInBuffer : Reading %v bytes from %s", len(options.Data), options.Handle.Path)
 
 	f := options.Handle.GetFileObject()
 	if f == nil {
@@ -449,7 +441,6 @@ func (fc *FileCache) ReadInBuffer(options *internal.ReadInBufferOptions) (int, e
 func (fc *FileCache) WriteFile(options *internal.WriteFileOptions) (int, error) {
 	//defer exectime.StatTimeCurrentBlock("FileCache::WriteFile")()
 	// The file should already be in the cache since CreateFile/OpenFile was called before and a shared lock was acquired.
-	//log.Debug("FileCache::WriteFile : Writing %v bytes from %s", len(options.Data), options.Handle.Path)
 
 	f := options.Handle.GetFileObject()
 	if f == nil {
@@ -461,11 +452,9 @@ func (fc *FileCache) WriteFile(options *internal.WriteFileOptions) (int, error) 
 		currSize, err := common.GetUsage(fc.tmpPath)
 		if err != nil {
 			log.Err("FileCache::WriteFile : error getting current usage of cache [%s]", err.Error())
-		} else {
-			if (currSize + float64(len(options.Data))) > fc.diskHighWaterMark {
-				log.Err("FileCache::WriteFile : cache size limit reached [%f] failed to open %s", fc.maxCacheSizeMB, options.Handle.Path)
-				return 0, syscall.ENOSPC
-			}
+		} else if (currSize + float64(len(options.Data))) > fc.diskHighWaterMark {
+			log.Err("FileCache::WriteFile : cache size limit reached [%f] failed to open %s", fc.maxCacheSizeMB, options.Handle.Path)
+			return 0, syscall.ENOSPC
 		}
 	}
 
@@ -494,7 +483,7 @@ func (fc *FileCache) WriteFile(options *internal.WriteFileOptions) (int, error) 
 func (fc *FileCache) SyncFile(options internal.SyncFileOptions) error {
 	log.Trace("FileCache::SyncFile : handle=%d, path=%s", options.Handle.ID, options.Handle.Path)
 	if fc.syncToFlush {
-		err := fc.FlushFile(internal.FlushFileOptions{Handle: options.Handle, CloseInProgress: true}) //nolint
+		err := fc.FlushFile(internal.FlushFileOptions{Handle: options.Handle, CloseInProgress: true})
 		if err != nil {
 			log.Err("FileCache::SyncFile : failed to flush file %s", options.Handle.Path)
 			return err
@@ -511,22 +500,6 @@ func (fc *FileCache) SyncFile(options internal.SyncFileOptions) error {
 
 	return nil
 }
-
-// in SyncDir we're not going to clear the file cache for now
-// on regular linux its fs responsibility
-// func (fc *FileCache) SyncDir(options internal.SyncDirOptions) error {
-// 	log.Trace("FileCache::SyncDir : %s", options.Name)
-
-// 	err := fc.NextComponent().SyncDir(options)
-// 	if err != nil {
-// 		log.Err("FileCache::SyncDir : %s failed", options.Name)
-// 		return err
-// 	}
-// 	// TODO: we can decide here if we want to flush all the files in the directory first or not. Currently I'm just invalidating files
-// 	// within the dir
-// 	go fc.invalidateDirectory(options.Name)
-// 	return nil
-// }
 
 // FlushFile: Flush the local file to storage
 // FlushFile can be called concurrently by multiple libfuse_flush calls for different file descriptors
@@ -622,15 +595,15 @@ func (fc *FileCache) FlushFile(options internal.FlushFileOptions) error {
 
 	uploadHandle, err := os.Open(localPath)
 	if err != nil {
-		if os.IsPermission(err) {
-			info, _ := os.Stat(localPath)
-			orgMode = info.Mode()
-			newMode := orgMode | 0444
-			err = os.Chmod(localPath, newMode)
-			if err == nil {
-				modeChanged = true
-				uploadHandle, err = os.Open(localPath)
-				log.Info("FileCache::FlushFile : read mode added to file %s", options.Handle.Path)
+		if errors.Is(err, fs.ErrPermission) {
+			if info, statErr := os.Stat(localPath); statErr == nil {
+				orgMode = info.Mode()
+				newMode := orgMode | 0444
+				if chmodErr := os.Chmod(localPath, newMode); chmodErr == nil {
+					modeChanged = true
+					uploadHandle, err = os.Open(localPath)
+					log.Info("FileCache::FlushFile : read mode added to file %s", options.Handle.Path)
+				}
 			}
 		}
 
@@ -645,11 +618,10 @@ func (fc *FileCache) FlushFile(options internal.FlushFileOptions) error {
 			File: uploadHandle,
 		})
 
-	uploadHandle.Close()
+	_ = uploadHandle.Close()
 
 	if modeChanged {
-		err1 := os.Chmod(localPath, orgMode)
-		if err1 != nil {
+		if err1 := os.Chmod(localPath, orgMode); err1 != nil {
 			log.Err("FileCache::FlushFile : Failed to remove read mode from file %s [%s]", options.Handle.Path, err1.Error())
 		}
 	}
@@ -663,17 +635,10 @@ func (fc *FileCache) FlushFile(options internal.FlushFileOptions) error {
 
 	// If chmod was done on the file before it was uploaded to container then setting up mode would have been missed
 	// Such file names are added to this map and here post upload we try to set the mode correctly
-	_, found := fc.missedChmodList.Load(options.Handle.Path)
-	if found {
-		// If file is found in map it means last chmod was missed on this
-		// Delete the entry from map so that any further flush do not try to update the mode again
-		fc.missedChmodList.Delete(options.Handle.Path)
-
+	if _, found := fc.missedChmodList.LoadAndDelete(options.Handle.Path); found {
 		// When chmod on container was missed, local file was updated with correct mode
 		// Here take the mode from local cache and update the container accordingly
-		localPath := filepath.Join(fc.tmpPath, options.Handle.Path)
-		info, err := os.Lstat(localPath)
-		if err == nil {
+		if info, err := os.Lstat(localPath); err == nil {
 			err = fc.Chmod(internal.ChmodOptions{Name: options.Handle.Path, Mode: info.Mode()})
 			if err != nil {
 				// chmod was missed earlier for this file and doing it now also

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Azure/azure-storage-fuse/v2/common"
+	"github.com/Azure/azure-storage-fuse/v2/common/log"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/suite"
@@ -19,24 +20,24 @@ import (
 
 type lruPolicyTestSuite struct {
 	suite.Suite
-	assert *assert.Assertions
-	policy *lruPolicy
+	assert    *assert.Assertions
+	policy    *lruPolicy
+	cachePath string
 }
 
-var cache_path = filepath.Join(home_dir, "file_cache")
-
 func (suite *lruPolicyTestSuite) SetupTest() {
-	// err := log.SetDefaultLogger("silent", common.LogConfig{Level: common.ELogLevel.LOG_DEBUG()})
-	// if err != nil {
-	// 	panic("Unable to set silent logger as default.")
-	// }
+	err := log.SetDefaultLogger("silent", common.LogConfig{Level: common.ELogLevel.LOG_DEBUG()})
+	if err != nil {
+		panic("Unable to set silent logger as default.")
+	}
 	suite.assert = assert.New(suite.T())
+	suite.cachePath = filepath.Join(suite.T().TempDir(), "file_cache")
 
-	err := os.Mkdir(cache_path, fs.FileMode(0777))
+	err = os.Mkdir(suite.cachePath, fs.FileMode(0777))
 	suite.assert.NoError(err)
 
-	config := cachePolicyConfig{
-		tmpPath:       cache_path,
+	cfg := cachePolicyConfig{
+		tmpPath:       suite.cachePath,
 		cacheTimeout:  0,
 		maxEviction:   defaultMaxEviction,
 		maxSizeMB:     0,
@@ -45,21 +46,24 @@ func (suite *lruPolicyTestSuite) SetupTest() {
 		fileLocks:     &common.LockMap{},
 	}
 
-	suite.setupTestHelper(config)
+	suite.setupTestHelper(cfg)
 }
 
-func (suite *lruPolicyTestSuite) setupTestHelper(config cachePolicyConfig) {
-	suite.policy = NewLRUPolicy(config).(*lruPolicy)
+func (suite *lruPolicyTestSuite) setupTestHelper(cfg cachePolicyConfig) {
+	suite.policy = NewLRUPolicy(cfg).(*lruPolicy)
 
 	err := suite.policy.StartPolicy()
 	suite.assert.NoError(err)
 }
 
 func (suite *lruPolicyTestSuite) cleanupTest() {
-	err := suite.policy.ShutdownPolicy()
-	suite.assert.NoError(err)
+	if suite.policy != nil {
+		err := suite.policy.ShutdownPolicy()
+		suite.assert.NoError(err)
+		suite.policy = nil
+	}
 
-	os.RemoveAll(cache_path)
+	os.RemoveAll(suite.cachePath)
 }
 
 func (suite *lruPolicyTestSuite) TestDefault() {
@@ -75,7 +79,7 @@ func (suite *lruPolicyTestSuite) TestDefault() {
 func (suite *lruPolicyTestSuite) TestUpdateConfig() {
 	defer suite.cleanupTest()
 	config := cachePolicyConfig{
-		tmpPath:       cache_path,
+		tmpPath:       suite.cachePath,
 		cacheTimeout:  120,
 		maxEviction:   100,
 		maxSizeMB:     10,
@@ -108,7 +112,7 @@ func (suite *lruPolicyTestSuite) TestCacheValid() {
 
 func (suite *lruPolicyTestSuite) TestCacheInvalidate() {
 	defer suite.cleanupTest()
-	f, _ := os.Create(cache_path + "/temp")
+	f, _ := os.Create(filepath.Join(suite.cachePath, "temp"))
 	f.Close()
 	suite.policy.CacheValid("temp")
 	suite.policy.CacheInvalidate("temp") // this is equivalent to purge since timeout=0
@@ -123,7 +127,7 @@ func (suite *lruPolicyTestSuite) TestCacheInvalidateTimeout() {
 	suite.cleanupTest()
 
 	config := cachePolicyConfig{
-		tmpPath:       cache_path,
+		tmpPath:       suite.cachePath,
 		cacheTimeout:  1,
 		maxEviction:   defaultMaxEviction,
 		maxSizeMB:     0,
@@ -158,7 +162,7 @@ func (suite *lruPolicyTestSuite) TestCachePurge() {
 func (suite *lruPolicyTestSuite) TestPurgeRetriesBusyFile() {
 	defer suite.cleanupTest()
 
-	name := filepath.Join(cache_path, "busy")
+	name := filepath.Join(suite.cachePath, "busy")
 	suite.Require().NoError(os.WriteFile(name, []byte("content"), 0600))
 
 	flock := suite.policy.fileLocks.Get("busy")
@@ -187,16 +191,16 @@ func (suite *lruPolicyTestSuite) TestNewPurgesDoNotRetryBusyFile() {
 
 	purgeRetryInterval = time.Hour
 	suite.setupTestHelper(cachePolicyConfig{
-		tmpPath:       cache_path,
+		tmpPath:       suite.cachePath,
 		maxEviction:   defaultMaxEviction,
 		highThreshold: defaultMaxThreshold,
 		lowThreshold:  defaultMinThreshold,
 		fileLocks:     &common.LockMap{},
 	})
-	suite.Require().NoError(os.MkdirAll(cache_path, 0777))
+	suite.Require().NoError(os.MkdirAll(suite.cachePath, 0777))
 
 	purgeAndWait := func(name string) {
-		path := filepath.Join(cache_path, name)
+		path := filepath.Join(suite.cachePath, name)
 		suite.Require().NoError(os.WriteFile(path, []byte("content"), 0600))
 		suite.policy.CachePurge(path)
 		suite.Require().Eventually(func() bool {
@@ -205,7 +209,7 @@ func (suite *lruPolicyTestSuite) TestNewPurgesDoNotRetryBusyFile() {
 		}, 5*time.Second, 10*time.Millisecond)
 	}
 
-	busy := filepath.Join(cache_path, "busy")
+	busy := filepath.Join(suite.cachePath, "busy")
 	suite.Require().NoError(os.WriteFile(busy, []byte("content"), 0600))
 	flock := suite.policy.fileLocks.Get("busy")
 	flock.Lock()
@@ -237,7 +241,7 @@ func (suite *lruPolicyTestSuite) TestTimeout() {
 	suite.cleanupTest()
 
 	config := cachePolicyConfig{
-		tmpPath:       cache_path,
+		tmpPath:       suite.cachePath,
 		cacheTimeout:  1,
 		maxEviction:   defaultMaxEviction,
 		maxSizeMB:     0,
@@ -260,7 +264,7 @@ func (suite *lruPolicyTestSuite) TestMaxEvictionDefault() {
 	suite.cleanupTest()
 
 	config := cachePolicyConfig{
-		tmpPath:       cache_path,
+		tmpPath:       suite.cachePath,
 		cacheTimeout:  1,
 		maxEviction:   defaultMaxEviction,
 		maxSizeMB:     0,
@@ -287,7 +291,7 @@ func (suite *lruPolicyTestSuite) TestMaxEviction() {
 	suite.cleanupTest()
 
 	config := cachePolicyConfig{
-		tmpPath:       cache_path,
+		tmpPath:       suite.cachePath,
 		cacheTimeout:  1,
 		maxEviction:   5,
 		maxSizeMB:     0,
@@ -316,14 +320,14 @@ func (suite *lruPolicyTestSuite) TestPartialEvictionKeepsListLinked() {
 	suite.cleanupTest()
 
 	suite.setupTestHelper(cachePolicyConfig{
-		tmpPath:       cache_path,
+		tmpPath:       suite.cachePath,
 		maxEviction:   2,
 		highThreshold: defaultMaxThreshold,
 		lowThreshold:  defaultMinThreshold,
 		fileLocks:     &common.LockMap{},
 	})
 	p := suite.policy
-	path := func(name string) string { return filepath.Join(cache_path, name) }
+	path := func(name string) string { return filepath.Join(suite.cachePath, name) }
 
 	for _, name := range []string{"a", "b", "c", "d"} {
 		p.CacheValid(path(name))
@@ -339,6 +343,22 @@ func (suite *lruPolicyTestSuite) TestPartialEvictionKeepsListLinked() {
 
 	p.removeNode(path("a"))
 	suite.Equal([]string{path("b"), "__", "##"}, suite.listNodes())
+}
+
+func (suite *lruPolicyTestSuite) TestShutdownPolicyIdempotent() {
+	defer suite.cleanupTest()
+
+	unstarted := NewLRUPolicy(cachePolicyConfig{
+		tmpPath:       suite.cachePath,
+		maxEviction:   defaultMaxEviction,
+		highThreshold: defaultMaxThreshold,
+		lowThreshold:  defaultMinThreshold,
+		fileLocks:     &common.LockMap{},
+	})
+	suite.assert.NoError(unstarted.ShutdownPolicy())
+
+	suite.assert.NoError(suite.policy.ShutdownPolicy())
+	suite.assert.NoError(suite.policy.ShutdownPolicy())
 }
 
 // listNodes returns the names in the LRU list, failing on a loop or a broken back link.
