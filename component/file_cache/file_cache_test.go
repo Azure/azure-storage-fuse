@@ -3163,6 +3163,11 @@ type blockingPurgePolicy struct {
 	shutdown     atomic.Bool
 	purgedAfter  atomic.Bool
 	once         sync.Once
+	allowOnce    sync.Once
+}
+
+func (p *blockingPurgePolicy) unblock() {
+	p.allowOnce.Do(func() { close(p.allowPurge) })
 }
 
 func (p *blockingPurgePolicy) CachePurge(name string) {
@@ -3181,61 +3186,64 @@ func (p *blockingPurgePolicy) ShutdownPolicy() error {
 
 func (suite *fileCacheTestSuite) TestStopWaitsForDirectoryInvalidation() {
 	for _, op := range []string{"delete", "rename"} {
-		cfg := fmt.Sprintf("file_cache:\n  path: %s\n  offload-io: true\n  timeout-sec: 120\n\nloopbackfs:\n  path: %s",
-			suite.cache_path, suite.fake_storage_path)
-		suite.setupTestHelper(cfg)
+		func() {
+			cfg := fmt.Sprintf("file_cache:\n  path: %s\n  offload-io: true\n  timeout-sec: 120\n\nloopbackfs:\n  path: %s",
+				suite.cache_path, suite.fake_storage_path)
+			suite.setupTestHelper(cfg)
 
-		dir := "dir_to_" + op
-		suite.Require().NoError(suite.fileCache.CreateDir(internal.CreateDirOptions{Name: dir, Mode: 0755}))
-		h, err := suite.fileCache.CreateFile(internal.CreateFileOptions{Name: filepath.Join(dir, "f"), Mode: 0644})
-		suite.Require().NoError(err)
-		suite.Require().NoError(suite.fileCache.ReleaseFile(internal.ReleaseFileOptions{Handle: h}))
+			dir := "dir_to_" + op
+			suite.Require().NoError(suite.fileCache.CreateDir(internal.CreateDirOptions{Name: dir, Mode: 0755}))
+			h, err := suite.fileCache.CreateFile(internal.CreateFileOptions{Name: filepath.Join(dir, "f"), Mode: 0644})
+			suite.Require().NoError(err)
+			suite.Require().NoError(suite.fileCache.ReleaseFile(internal.ReleaseFileOptions{Handle: h}))
 
-		bp := &blockingPurgePolicy{
-			cachePolicy:  suite.fileCache.policy,
-			purgeEntered: make(chan struct{}),
-			allowPurge:   make(chan struct{}),
-		}
-		suite.fileCache.policy = bp
-
-		if op == "delete" {
-			suite.Require().NoError(os.Remove(filepath.Join(suite.fake_storage_path, dir, "f")))
-			suite.Require().NoError(suite.fileCache.DeleteDir(internal.DeleteDirOptions{Name: dir}))
-		} else {
-			suite.Require().NoError(suite.fileCache.RenameDir(internal.RenameDirOptions{Src: dir, Dst: dir + "_dst"}))
-		}
-
-		select {
-		case <-bp.purgeEntered:
-		case <-time.After(5 * time.Second):
-			suite.FailNow("timed out waiting for invalidateDirectory to reach CachePurge")
-		}
-
-		stopDone := make(chan error, 1)
-		fc := suite.fileCache
-		suite.fileCache = nil
-		go func() {
-			stopDone <- fc.Stop()
-		}()
-
-		suite.Never(func() bool {
-			select {
-			case <-stopDone:
-				return true
-			default:
-				return bp.shutdown.Load()
+			bp := &blockingPurgePolicy{
+				cachePolicy:  suite.fileCache.policy,
+				purgeEntered: make(chan struct{}),
+				allowPurge:   make(chan struct{}),
 			}
-		}, 100*time.Millisecond, 10*time.Millisecond, "Stop must wait for invalidateDirectory before shutting down policy")
+			defer bp.unblock()
+			suite.fileCache.policy = bp
 
-		close(bp.allowPurge)
-		select {
-		case stopErr := <-stopDone:
-			suite.assert.NoError(stopErr)
-		case <-time.After(5 * time.Second):
-			suite.FailNow("timed out waiting for Stop to finish")
-		}
-		suite.assert.False(bp.purgedAfter.Load(), "CachePurge must finish before ShutdownPolicy")
-		suite.cleanupTest()
+			if op == "delete" {
+				suite.Require().NoError(os.Remove(filepath.Join(suite.fake_storage_path, dir, "f")))
+				suite.Require().NoError(suite.fileCache.DeleteDir(internal.DeleteDirOptions{Name: dir}))
+			} else {
+				suite.Require().NoError(suite.fileCache.RenameDir(internal.RenameDirOptions{Src: dir, Dst: dir + "_dst"}))
+			}
+
+			select {
+			case <-bp.purgeEntered:
+			case <-time.After(5 * time.Second):
+				suite.FailNow("timed out waiting for invalidateDirectory to reach CachePurge")
+			}
+
+			stopDone := make(chan error, 1)
+			fc := suite.fileCache
+			suite.fileCache = nil
+			go func() {
+				stopDone <- fc.Stop()
+			}()
+
+			suite.Never(func() bool {
+				select {
+				case <-stopDone:
+					return true
+				default:
+					return bp.shutdown.Load()
+				}
+			}, 100*time.Millisecond, 10*time.Millisecond, "Stop must wait for invalidateDirectory before shutting down policy")
+
+			bp.unblock()
+			select {
+			case stopErr := <-stopDone:
+				suite.assert.NoError(stopErr)
+			case <-time.After(5 * time.Second):
+				suite.FailNow("timed out waiting for Stop to finish")
+			}
+			suite.assert.False(bp.purgedAfter.Load(), "CachePurge must finish before ShutdownPolicy")
+			suite.cleanupTest()
+		}()
 	}
 }
 

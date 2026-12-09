@@ -17,6 +17,8 @@ This release includes all changes of [2.5.7-preview.1](https://github.com/Azure/
 - Fix the health monitor counting failed symlink reads instead of successful ones. ([PR #2520](https://github.com/Azure/azure-storage-fuse/pull/2520))
 - Fix pipeline startup continuing to mount FUSE after a lower component fails to start, and make `BaseLogger` teardown safe against concurrent or post-destroy log calls and duplicate `Destroy` calls. Also fix daemonized mounts to preserve and clean up the exact parent-created `.trace` file, propagate startup failures as non-zero exit codes, and stop the dynamic pprof HTTP server on exit. ([PR #2535](https://github.com/Azure/azure-storage-fuse/pull/2535))
 - At mount startup, log whether a file cache configured for reuse is empty or reusing existing files, and whether `cleanup-on-start` is enabled for file cache, disk-backed block cache, or xload. ([PR #2533](https://github.com/Azure/azure-storage-fuse/pull/2533))
+- With `file_cache`, `chmod` no longer reports success (updating only the local cached file, or doing nothing when uncached) when changing permissions in storage fails with `EIO`. ([PR #2542](https://github.com/Azure/azure-storage-fuse/pull/2542))
+- Fix `file_cache` unmounts hanging when the cache validation queue fills up during shutdown, wait for in-flight directory cache invalidations before stopping the eviction policy, and avoid a panic on config reload when `file_cache` is not configured. ([PR #2542](https://github.com/Azure/azure-storage-fuse/pull/2542))
 
 **Other Changes**
 

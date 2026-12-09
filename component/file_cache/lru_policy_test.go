@@ -382,6 +382,11 @@ func (suite *lruPolicyTestSuite) TestShutdownDoesNotHangWhenValidateQueueFull() 
 	// Hold purgeLock while waking clearCache so clearCache enters the purge branch and waits
 	// at takePurges() before ShutdownPolicy closes done.
 	p.purgeLock.Lock()
+	var unlockOnce sync.Once
+	unlockPurge := func() {
+		unlockOnce.Do(p.purgeLock.Unlock)
+	}
+	defer unlockPurge()
 	p.purgePending[busyPath] = struct{}{}
 	p.purgeSignal <- struct{}{}
 	suite.Require().Eventually(func() bool {
@@ -426,7 +431,7 @@ func (suite *lruPolicyTestSuite) TestShutdownDoesNotHangWhenValidateQueueFull() 
 		return len(p.validateChan) == cap(p.validateChan)
 	}, time.Second, time.Millisecond)
 
-	p.purgeLock.Unlock()
+	unlockPurge()
 
 	select {
 	case err := <-shutdownDone:
