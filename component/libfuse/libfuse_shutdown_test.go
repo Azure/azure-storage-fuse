@@ -289,21 +289,34 @@ func (suite *libfuseTestSuite) TestShutdownMountRetriesWhenMountIsReadyAfterTear
 
 // fakeFuseConnection stands in for the fusectl files of a FUSE connection.
 type fakeFuseConnection struct {
-	isAlive bool
-	checked chan struct{}
-	onAbort func()
-	aborts  atomic.Int32
-	closed  atomic.Bool
+	isAlive   atomic.Bool
+	isMounted atomic.Bool
+	waiting   atomic.Int32
+	checked   chan struct{} // closed at the first call of state
+	checkOnce sync.Once
+	onAbort   func()
+	aborts    atomic.Int32
+	closed    atomic.Bool
 }
 
-func (c *fakeFuseConnection) alive() bool {
-	close(c.checked)
-	return c.isAlive
+func newFakeFuseConnection(alive, mounted bool) *fakeFuseConnection {
+	c := &fakeFuseConnection{checked: make(chan struct{})}
+	c.isAlive.Store(alive)
+	c.isMounted.Store(mounted)
+	return c
+}
+
+func (c *fakeFuseConnection) state() (bool, int) {
+	c.checkOnce.Do(func() { close(c.checked) })
+	return c.isAlive.Load(), int(c.waiting.Load())
+}
+
+func (c *fakeFuseConnection) mounted() bool {
+	return c.isMounted.Load()
 }
 
 func (c *fakeFuseConnection) abort() error {
-	c.aborts.Add(1)
-	if c.onAbort != nil {
+	if c.aborts.Add(1) == 1 && c.onAbort != nil {
 		c.onAbort()
 	}
 	return nil
@@ -318,7 +331,7 @@ func (suite *libfuseTestSuite) TestShutdownMountWaitsForLoopAfterCleanUnmount() 
 
 	fuseDone := make(chan struct{})
 	// The unmount ended the FUSE connection, and fuse_main still serves a callback.
-	conn := &fakeFuseConnection{checked: make(chan struct{})}
+	conn := newFakeFuseConnection(false, true)
 
 	lf := &Libfuse{
 		mountPath:    "/mnt/slow-exit",
@@ -373,7 +386,7 @@ func (suite *libfuseTestSuite) TestShutdownMountWaitsForLoopAfterCleanUnmount() 
 // bind mount, keeps the FUSE connection, which conn aborts.
 func (suite *libfuseTestSuite) heldElsewhereLibfuse(fuseDone chan struct{}, shutdownTimeout time.Duration,
 	conn *fakeFuseConnection) *Libfuse {
-	conn.isAlive = true
+	conn.isAlive.Store(true)
 	conn.onAbort = func() { close(fuseDone) }
 	lf := &Libfuse{
 		mountPath:       "/mnt/held",
@@ -403,7 +416,7 @@ func (suite *libfuseTestSuite) TestShutdownMountAbortsConnectionHeldByAnotherMou
 	defer suite.cleanupTest()
 
 	fuseDone := make(chan struct{})
-	conn := &fakeFuseConnection{checked: make(chan struct{})}
+	conn := newFakeFuseConnection(true, true)
 	lf := suite.heldElsewhereLibfuse(fuseDone, 50*time.Millisecond, conn)
 
 	start := time.Now()
@@ -427,7 +440,7 @@ func (suite *libfuseTestSuite) TestShutdownMountForceAbortsConnectionHeldByAnoth
 	defer suite.cleanupTest()
 
 	fuseDone := make(chan struct{})
-	conn := &fakeFuseConnection{checked: make(chan struct{})}
+	conn := newFakeFuseConnection(true, true)
 	lf := suite.heldElsewhereLibfuse(fuseDone, time.Hour, conn)
 	ctx, force := common.WithForceShutdown(context.Background())
 
@@ -451,6 +464,222 @@ func (suite *libfuseTestSuite) TestShutdownMountForceAbortsConnectionHeldByAnoth
 		suite.T().Fatal("a forced shutdown did not end the wait for the other mount")
 	}
 	suite.assert.Equal(int32(1), conn.aborts.Load())
+	suite.assert.True(lf.forcedShutdown.Load())
+}
+
+// detachedDuringDrainLibfuse returns a Libfuse whose mount is busy until the second unmount
+// attempt, which finds that another process lazily detached the mountpoint, while the files that
+// kept it busy keep the FUSE connection. detached closes at that attempt.
+func (suite *libfuseTestSuite) detachedDuringDrainLibfuse(conn *fakeFuseConnection, shutdownTimeout time.Duration,
+	detached chan struct{}) (*Libfuse, *atomic.Int32) {
+	var unmountCalls, exitCalls atomic.Int32
+	lf := &Libfuse{
+		mountPath:       "/mnt/detached",
+		mountReady:      make(chan struct{}),
+		shutdownTimeout: shutdownTimeout,
+		shutdownPoll:    5 * time.Millisecond,
+		fuseExitWait:    10 * time.Millisecond,
+		unmountFn: func(_ string, lazy bool) error {
+			suite.assert.False(lazy, "no lazy unmount of a mountpoint that is already detached")
+			switch unmountCalls.Add(1) {
+			case 1:
+				return fmt.Errorf("busy: %w", syscall.EBUSY)
+			case 2:
+				conn.isMounted.Store(false)
+				close(detached)
+				return errors.New("fusermount3: entry for /mnt/detached not found in /etc/mtab")
+			default:
+				suite.T().Error("no unmount attempts after the mountpoint was detached")
+				return errors.New("not mounted")
+			}
+		},
+		exitLoopFn: func() bool {
+			exitCalls.Add(1)
+			return true
+		},
+		probeMountFn: func(_ string) {
+			suite.T().Error("no probes of a detached mountpoint")
+		},
+		openConnFn: func(_ string) (fuseConnection, error) {
+			return conn, nil
+		},
+	}
+	lf.markMountReady()
+	return lf, &exitCalls
+}
+
+func (suite *libfuseTestSuite) TestShutdownMountDrainWaitsForFilesOfDetachedMount() {
+	defer suite.cleanupTest()
+
+	fuseDone := make(chan struct{})
+	detached := make(chan struct{})
+	conn := newFakeFuseConnection(true, true)
+	lf, exitCalls := suite.detachedDuringDrainLibfuse(conn, time.Hour, detached)
+
+	done := make(chan struct{})
+	go func() {
+		lf.shutdownMount(context.Background(), fuseDone)
+		close(done)
+	}()
+
+	select {
+	case <-detached:
+	case <-time.After(5 * time.Second):
+		suite.T().Fatal("the drain did not retry the unmount")
+	}
+	// The drain goes on for the files opened through the detached mount.
+	time.Sleep(50 * time.Millisecond)
+	select {
+	case <-done:
+		suite.T().Fatal("shutdownMount returned while files kept the detached mount")
+	default:
+	}
+
+	// The last file closes, which ends the connection and the FUSE loop.
+	conn.isAlive.Store(false)
+	close(fuseDone)
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		suite.T().Fatal("shutdownMount did not return after fuse_main")
+	}
+	suite.assert.Equal(int32(0), conn.aborts.Load())
+	suite.assert.Equal(int32(0), exitCalls.Load())
+	suite.assert.False(lf.forcedShutdown.Load())
+	suite.assert.True(conn.closed.Load())
+}
+
+func (suite *libfuseTestSuite) TestShutdownMountAbortsConnectionOfMountDetachedDuringDrain() {
+	defer suite.cleanupTest()
+
+	fuseDone := make(chan struct{})
+	detached := make(chan struct{})
+	conn := newFakeFuseConnection(true, true)
+	conn.onAbort = func() { close(fuseDone) }
+	lf, exitCalls := suite.detachedDuringDrainLibfuse(conn, 50*time.Millisecond, detached)
+
+	done := make(chan struct{})
+	go func() {
+		lf.shutdownMount(context.Background(), fuseDone)
+		close(done)
+	}()
+
+	// A file opened through the detached mount stays open past shutdownTimeout.
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		suite.T().Fatal("shutdownMount did not end the connection of a mount detached during the drain")
+	}
+	suite.assert.Equal(int32(1), conn.aborts.Load())
+	suite.assert.Equal(int32(0), exitCalls.Load(), "libfuse would unmount whatever is mounted at the mountpoint now")
+	suite.assert.True(lf.forcedShutdown.Load())
+}
+
+func (suite *libfuseTestSuite) TestShutdownMountAbortsConnectionLazilyDetachedBeforeInit() {
+	defer suite.cleanupTest()
+
+	fuseDone := make(chan struct{})
+	conn := newFakeFuseConnection(true, true)
+	conn.waiting.Store(1) // FUSE_INIT waits for its reply
+	conn.onAbort = func() { close(fuseDone) }
+	var lazyCalls atomic.Int32
+	lf := &Libfuse{
+		mountPath:       "/mnt/before-init",
+		mountReady:      make(chan struct{}), // libfuse_init doesn't run in this test
+		mountReadyWait:  10 * time.Millisecond,
+		shutdownTimeout: -1, // skip the drain
+		shutdownPoll:    5 * time.Millisecond,
+		unmountFn: func(_ string, lazy bool) error {
+			if !lazy {
+				return fmt.Errorf("busy: %w", syscall.EBUSY)
+			}
+			lazyCalls.Add(1)
+			conn.isMounted.Store(false)
+			return nil
+		},
+		exitLoopFn: func() bool {
+			return false // no FUSE session yet
+		},
+		openConnFn: func(_ string) (fuseConnection, error) {
+			return conn, nil
+		},
+	}
+	ctx, force := common.WithForceShutdown(context.Background())
+
+	done := make(chan struct{})
+	go func() {
+		lf.shutdownMount(ctx, fuseDone)
+		close(done)
+	}()
+
+	suite.Require().Eventually(func() bool { return lazyCalls.Load() == 1 }, 5*time.Second, time.Millisecond)
+	// Another reference keeps the connection: no abort while a request waits for its reply.
+	time.Sleep(50 * time.Millisecond)
+	suite.assert.Equal(int32(0), conn.aborts.Load())
+
+	// A forced shutdown aborts it anyway.
+	force()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		suite.T().Fatal("shutdownMount did not end the connection of a mount lazily detached before libfuse_init")
+	}
+	suite.assert.Equal(int32(1), conn.aborts.Load())
+	suite.assert.True(lf.forcedShutdown.Load())
+}
+
+func (suite *libfuseTestSuite) TestShutdownMountKeepsRequestsInFlightAfterLazyUnmount() {
+	defer suite.cleanupTest()
+
+	fuseDone := make(chan struct{})
+	conn := newFakeFuseConnection(true, true)
+	conn.waiting.Store(1) // a flush that takes longer than fuseExitWait
+	lazyDone := make(chan struct{})
+	lf := &Libfuse{
+		mountPath:       "/mnt/slow-callback",
+		mountReady:      make(chan struct{}),
+		shutdownTimeout: -1,
+		shutdownPoll:    5 * time.Millisecond,
+		fuseExitWait:    10 * time.Millisecond,
+		unmountFn: func(_ string, lazy bool) error {
+			if !lazy {
+				return fmt.Errorf("busy: %w", syscall.EBUSY)
+			}
+			conn.isMounted.Store(false)
+			close(lazyDone)
+			return nil
+		},
+		exitLoopFn: func() bool {
+			return true
+		},
+		probeMountFn: func(_ string) {},
+		openConnFn: func(_ string) (fuseConnection, error) {
+			return conn, nil
+		},
+	}
+	lf.markMountReady()
+
+	done := make(chan struct{})
+	go func() {
+		lf.shutdownMount(context.Background(), fuseDone)
+		close(done)
+	}()
+
+	select {
+	case <-lazyDone:
+	case <-time.After(5 * time.Second):
+		suite.T().Fatal("shutdownMount did not lazily unmount after fuseExitWait")
+	}
+	time.Sleep(50 * time.Millisecond)
+
+	// The flush finishes, and fuse_main returns.
+	close(fuseDone)
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		suite.T().Fatal("shutdownMount did not return after fuse_main")
+	}
+	suite.assert.Equal(int32(0), conn.aborts.Load(), "a request in flight must not fail")
 	suite.assert.True(lf.forcedShutdown.Load())
 }
 

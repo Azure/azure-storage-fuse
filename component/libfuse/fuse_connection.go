@@ -16,26 +16,32 @@ import (
 // fuseConnectionsDir is where the kernel's fusectl filesystem lists the FUSE connections.
 const fuseConnectionsDir = "/sys/fs/fuse/connections"
 
-// fuseConnection is the FUSE connection of a mount, which the kernel keeps until the last mount of
-// the filesystem goes away, see openFuseConnection.
+// fuseConnection is the FUSE connection of a mount, which the kernel keeps until the last reference
+// to the filesystem goes away, see openFuseConnection.
 type fuseConnection interface {
-	// alive reports whether the connection still exists. It must be called at most once.
-	alive() bool
-	// abort ends the connection, so that the FUSE loop exits once the callbacks in flight finish.
-	// It does nothing once the connection has ended.
+	// state reports whether the connection still exists, and how many of its requests wait for a
+	// reply, including those that the FUSE loop hasn't read yet.
+	state() (alive bool, waiting int)
+	// mounted reports whether the filesystem of the connection is still mounted, on top, at the path
+	// that the connection was opened for.
+	mounted() bool
+	// abort ends the connection: requests waiting for a reply fail, and the FUSE loop exits once the
+	// callbacks in flight finish. It does nothing once the connection has ended.
 	abort() error
 	close()
 }
 
 type fusectlConnection struct {
-	waitingFile *os.File
-	abortFile   *os.File
+	dir       *os.Root // the fusectl directory of the connection
+	abortFile *os.File
+	path      string
+	dev       uint64
 }
 
-// openFuseConnection opens the fusectl files of the FUSE connection mounted at mountPath. fusectl
+// openFuseConnection opens the fusectl directory of the FUSE connection mounted at mountPath. fusectl
 // names the directory of a connection after its device number, which a later mount can reuse once
-// the connection has ended, so the files must be opened while the filesystem is still mounted: an
-// open file stays with the connection it was opened for, and does nothing once it has ended.
+// the connection has ended, so the directory must be opened while the filesystem is still mounted:
+// files opened through it then belong to this connection, or don't exist once it has ended.
 func openFuseConnection(mountPath string) (fuseConnection, error) {
 	path, err := filepath.Abs(mountPath)
 	if err != nil {
@@ -47,35 +53,43 @@ func openFuseConnection(mountPath string) (fuseConnection, error) {
 		path = filepath.Join(parent, filepath.Base(path))
 	}
 
-	mountinfo, err := os.Open("/proc/self/mountinfo")
+	dev, err := mountedDevice(path)
 	if err != nil {
 		return nil, err
 	}
-	defer mountinfo.Close()
-	dev, err := mountDevice(mountinfo, path)
+	dir, err := os.OpenRoot(filepath.Join(fuseConnectionsDir, strconv.FormatUint(dev, 10)))
 	if err != nil {
 		return nil, err
 	}
-
-	dir := filepath.Join(fuseConnectionsDir, strconv.FormatUint(dev, 10))
-	waiting, err := os.Open(filepath.Join(dir, "waiting"))
+	abort, err := dir.OpenFile("abort", os.O_WRONLY, 0)
 	if err != nil {
+		_ = dir.Close()
 		return nil, err
 	}
-	abort, err := os.OpenFile(filepath.Join(dir, "abort"), os.O_WRONLY, 0)
-	if err != nil {
-		_ = waiting.Close()
-		return nil, err
-	}
-	return &fusectlConnection{waitingFile: waiting, abortFile: abort}, nil
+	return &fusectlConnection{dir: dir, abortFile: abort, path: path, dev: dev}, nil
 }
 
-func (c *fusectlConnection) alive() bool {
-	// The file holds the number of requests waiting for a reply, and is empty once the connection
-	// has ended. It can't be reread: fusectl doesn't support seeking.
+func (c *fusectlConnection) state() (bool, int) {
+	// The file can be read only once, as fusectl doesn't support seeking, and reads as empty once the
+	// connection has ended. A new file can't be opened in the directory then.
+	f, err := c.dir.Open("waiting")
+	if err != nil {
+		return false, 0
+	}
+	defer f.Close()
 	buf := make([]byte, 32)
-	n, _ := c.waitingFile.Read(buf)
-	return n > 0
+	n, _ := f.Read(buf)
+	if n == 0 {
+		return false, 0
+	}
+	waiting, _ := strconv.Atoi(strings.TrimSpace(string(buf[:n])))
+	return true, waiting
+}
+
+func (c *fusectlConnection) mounted() bool {
+	// A device number can't belong to another mount while the connection exists.
+	dev, err := mountedDevice(c.path)
+	return err == nil && dev == c.dev
 }
 
 func (c *fusectlConnection) abort() error {
@@ -84,8 +98,18 @@ func (c *fusectlConnection) abort() error {
 }
 
 func (c *fusectlConnection) close() {
-	_ = c.waitingFile.Close()
 	_ = c.abortFile.Close()
+	_ = c.dir.Close()
+}
+
+// mountedDevice returns the device number of the filesystem mounted on top at path, see mountDevice.
+func mountedDevice(path string) (uint64, error) {
+	mountinfo, err := os.Open("/proc/self/mountinfo")
+	if err != nil {
+		return 0, err
+	}
+	defer mountinfo.Close()
+	return mountDevice(mountinfo, path)
 }
 
 // mountDevice returns the device number of the filesystem mounted at mountPath in the kernel's

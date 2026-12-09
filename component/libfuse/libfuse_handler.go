@@ -502,7 +502,7 @@ func libfuse_opendir(path *C.char, fi *C.fuse_file_info_t) C.int {
 
 	log.Trace("Libfuse::libfuse_opendir : %s, handle: %d", name, handle.ID)
 
-	if tracker := fuseFS.kernelListCacheTracker.Load(); tracker != nil {
+	if tracker := fuseFS.kernelListCacheTracker.Load(); tracker != nil && !tracker.stopping() {
 		// FUSE_CAP_AUTO_INVAL_DATA (enabled by the kernel by default) causes the kernel
 		// to compare the directory's mtime from GETATTR against the mtime it saw when it
 		// cached the listing.  If the mtime has changed, the kernel discards the cached

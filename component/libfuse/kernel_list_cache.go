@@ -57,6 +57,17 @@ func (t *kernelListCacheTracker) stop() {
 	t.wg.Wait()
 }
 
+// stopping reports whether stop has been called. A stopping tracker no longer invalidates the
+// listings that the kernel caches, so opendir must not enable the cache any more.
+func (t *kernelListCacheTracker) stopping() bool {
+	select {
+	case <-t.stopCh:
+		return true
+	default:
+		return false
+	}
+}
+
 // trackDir records an opendir for the given directory name in blobfuse internal
 // format: "" for root, "dir/" for a subdirectory (libfuse_opendir appends the
 // trailing slash; the raw FUSE path has none). Returns whether the cached listing

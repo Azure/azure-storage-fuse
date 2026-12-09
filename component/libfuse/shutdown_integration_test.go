@@ -358,6 +358,78 @@ func (s *shutdownIntegrationSuite) TestUnmountedMountHeldElsewhereExits() {
 	s.assert.Error(err, "the connection must end with the FUSE session")
 }
 
+// detachDuringDrain starts a mount with an open directory, cancels it, and lazily detaches the
+// mountpoint from outside blobfuse2 once the busy-mount drain is polling, as fusermount3 -uz does.
+// A directory has no dirty state that the kernel could write back, so no request reaches the FUSE
+// loop on its own.
+func (s *shutdownIntegrationSuite) detachDuringDrain(shutdownTimeout time.Duration) (*integrationHarness, *os.File) {
+	backend := newShutdownTestBackend()
+	close(backend.writeGate)
+
+	h := newIntegrationHarness(s.T(), backend, "libfuse:\n  direct-io: true\n")
+	h.lf.shutdownTimeout = shutdownTimeout
+	h.lf.shutdownPoll = 25 * time.Millisecond
+	attempts := trackUnmountAttempts(h.lf)
+	h.start(s.T())
+
+	f, err := os.Open(h.MountDir)
+	s.Require().NoError(err)
+
+	h.cancel()
+	s.Require().Eventually(func() bool {
+		return attempts.Load() >= 2
+	}, 2*time.Second, 10*time.Millisecond)
+	s.Require().NoError(common.UnmountFuse(h.MountDir, true))
+	return h, f
+}
+
+// TestDetachedBusyMountDrainsWhenClosed verifies that when the mountpoint is detached from
+// outside blobfuse2 during the busy-mount drain, the drain goes on for the files opened through it,
+// which still work, and the mount ends cleanly once they close.
+func (s *shutdownIntegrationSuite) TestDetachedBusyMountDrainsWhenClosed() {
+	h, f := s.detachDuringDrain(5 * time.Second)
+	defer h.stop(s.T())
+	defer func() { _ = f.Close() }()
+
+	select {
+	case <-h.done:
+		s.T().Fatalf("Libfuse.Start returned while an open directory kept the detached mount (libfuse %s)", libfuseVersion())
+	case <-time.After(200 * time.Millisecond):
+	}
+	_, err := f.Readdirnames(-1)
+	s.assert.NoError(err)
+	s.assert.NoError(f.Close())
+
+	select {
+	case <-h.done:
+	case <-time.After(5 * time.Second):
+		s.T().Fatalf("Libfuse.Start did not return after the directory closed (libfuse %s)", libfuseVersion())
+	}
+	s.assert.Nil(h.startErr.Load())
+	s.assert.False(h.lf.forcedShutdown.Load())
+}
+
+// TestDetachedBusyMountExitsAfterDrainTimeout verifies that when a directory opened through a
+// mountpoint that was detached from outside blobfuse2 stays open past shutdownTimeout, shutdown ends the FUSE
+// connection, so that Libfuse.Start returns with every libfuse version, although no probe of the
+// mountpoint can reach the FUSE loop.
+func (s *shutdownIntegrationSuite) TestDetachedBusyMountExitsAfterDrainTimeout() {
+	h, f := s.detachDuringDrain(200 * time.Millisecond)
+	defer h.stop(s.T())
+	defer func() { _ = f.Close() }()
+
+	select {
+	case <-h.done:
+	case <-time.After(5 * time.Second):
+		s.T().Fatalf("Libfuse.Start did not return while an open directory kept the detached mount (libfuse %s)", libfuseVersion())
+	}
+	s.assert.Nil(h.startErr.Load())
+	s.assert.True(h.lf.forcedShutdown.Load())
+	s.assert.Equal(0, countOpenHandles(), "the handle of the open directory must be cleaned up")
+	_, err := f.Readdirnames(-1)
+	s.assert.Error(err, "the connection must end with the FUSE session")
+}
+
 func TestShutdownIntegration(t *testing.T) {
 	suite.Run(t, new(shutdownIntegrationSuite))
 }
