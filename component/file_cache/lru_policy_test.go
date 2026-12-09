@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -359,6 +360,80 @@ func (suite *lruPolicyTestSuite) TestShutdownPolicyIdempotent() {
 
 	suite.assert.NoError(suite.policy.ShutdownPolicy())
 	suite.assert.NoError(suite.policy.ShutdownPolicy())
+}
+
+// TestShutdownDoesNotHangWhenValidateQueueFull verifies ShutdownPolicy completes when
+// asyncCacheValid has exited via done while clearCache calls CacheValid on an open file
+// already present in nodeMap with a full validateChan.
+func (suite *lruPolicyTestSuite) TestShutdownDoesNotHangWhenValidateQueueFull() {
+	defer suite.cleanupTest()
+
+	p := suite.policy
+	busyPath := filepath.Join(suite.cachePath, "busy")
+	suite.Require().NoError(os.WriteFile(busyPath, []byte("content"), 0600))
+
+	flock := p.fileLocks.Get("busy")
+	flock.Inc()
+	defer flock.Dec()
+
+	// Ensure busyPath is already in nodeMap so CacheValid takes the validateChan path.
+	p.cacheValidate(busyPath)
+
+	// Hold purgeLock while waking clearCache so clearCache enters the purge branch and waits
+	// at takePurges() before ShutdownPolicy closes done.
+	p.purgeLock.Lock()
+	p.purgePending[busyPath] = struct{}{}
+	p.purgeSignal <- struct{}{}
+	suite.Require().Eventually(func() bool {
+		return len(p.purgeSignal) == 0
+	}, time.Second, time.Millisecond)
+
+	shutdownDone := make(chan error, 1)
+	go func() {
+		shutdownDone <- p.ShutdownPolicy()
+	}()
+
+	// Wait for ShutdownPolicy to close done, then keep validateChan full until shutdown
+	// finishes so deleteItem -> CacheValid hits a full queue after asyncCacheValid exits.
+	suite.Require().Eventually(func() bool {
+		select {
+		case <-p.done:
+			return true
+		default:
+			return false
+		}
+	}, time.Second, time.Millisecond)
+
+	stopFill := make(chan struct{})
+	var fillWG sync.WaitGroup
+	fillWG.Add(1)
+	go func() {
+		defer fillWG.Done()
+		for {
+			select {
+			case p.validateChan <- busyPath:
+			case <-stopFill:
+				return
+			}
+		}
+	}()
+	defer func() {
+		close(stopFill)
+		fillWG.Wait()
+	}()
+
+	suite.Require().Eventually(func() bool {
+		return len(p.validateChan) == cap(p.validateChan)
+	}, time.Second, time.Millisecond)
+
+	p.purgeLock.Unlock()
+
+	select {
+	case err := <-shutdownDone:
+		suite.assert.NoError(err)
+	case <-time.After(2 * time.Second):
+		suite.FailNow("ShutdownPolicy hung when validateChan was full")
+	}
 }
 
 // listNodes returns the names in the LRU list, failing on a loop or a broken back link.

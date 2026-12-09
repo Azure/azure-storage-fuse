@@ -163,10 +163,13 @@ func (p *lruPolicy) UpdateConfig(c cachePolicyConfig) error {
 
 func (p *lruPolicy) CacheValid(name string) {
 	_, found := p.nodeMap.Load(name)
-	if !found {
+	if !found || p.validateChan == nil {
 		p.cacheValidate(name)
-	} else {
-		p.validateChan <- name
+		return
+	}
+	select {
+	case p.validateChan <- name:
+	case <-p.done:
 	}
 }
 

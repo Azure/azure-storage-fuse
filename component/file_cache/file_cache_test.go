@@ -3246,6 +3246,54 @@ func (suite *fileCacheTestSuite) TestOnConfigChangeUnconfiguredDoesNotPanic() {
 	})
 }
 
+func (suite *fileCacheTestSuite) TestChmodPropagatesStorageIOError() {
+	mockCtrl := gomock.NewController(suite.T())
+	defer mockCtrl.Finish()
+
+	fc, mockComponent, cachePath, cleanup := suite.setupMockFileCacheForFlush(mockCtrl)
+	defer cleanup()
+
+	cachedName := "cached_io_err"
+	localCached := filepath.Join(cachePath, cachedName)
+	suite.Require().NoError(os.WriteFile(localCached, []byte("data"), 0644))
+	suite.Require().NoError(os.Chmod(localCached, 0644))
+
+	for _, tc := range []struct {
+		name       string
+		target     string
+		storageErr error
+	}{
+		{
+			name:       "wrapped EIO on cached file",
+			target:     cachedName,
+			storageErr: &os.PathError{Op: "chmod", Path: cachedName, Err: syscall.EIO},
+		},
+		{
+			name:       "bare EIO on cached file",
+			target:     cachedName,
+			storageErr: syscall.EIO,
+		},
+		{
+			name:       "wrapped EIO on uncached file",
+			target:     "uncached_io_err",
+			storageErr: &os.PathError{Op: "chmod", Path: "uncached_io_err", Err: syscall.EIO},
+		},
+	} {
+		opts := internal.ChmodOptions{Name: tc.target, Mode: 0600}
+		mockComponent.EXPECT().Chmod(opts).Return(tc.storageErr).Times(1)
+
+		err := fc.Chmod(opts)
+		suite.assert.ErrorIs(err, syscall.EIO, tc.name)
+
+		_, queued := fc.missedChmodList.Load(tc.target)
+		suite.assert.False(queued, "%s must not queue deferred chmod on storage I/O failure", tc.name)
+
+		info, statErr := os.Stat(localCached)
+		suite.Require().NoError(statErr)
+		suite.assert.Equal(os.FileMode(0644), info.Mode().Perm(), "%s must not mutate local permissions when storage chmod fails", tc.name)
+	}
+}
+
 // In order for 'go test' to run this suite, we need to create
 // a normal test function and pass our suite.Run
 func TestFileCacheTestSuite(t *testing.T) {
