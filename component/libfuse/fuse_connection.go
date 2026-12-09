@@ -38,22 +38,13 @@ type fusectlConnection struct {
 	dev       uint64
 }
 
-// openFuseConnection opens the fusectl directory of the FUSE connection mounted at mountPath. fusectl
-// names the directory of a connection after its device number, which a later mount can reuse once
-// the connection has ended, so the directory must be opened while the filesystem is still mounted:
-// files opened through it then belong to this connection, or don't exist once it has ended.
+// openFuseConnection opens the fusectl directory of the FUSE connection of the filesystem mounted at
+// mountPath, an absolute path without symlinks, as /proc/self/mountinfo shows it. fusectl names the
+// directory of a connection after its device number, which a later mount can reuse once the
+// connection has ended, so the directory must be opened while the filesystem is still mounted: files
+// opened through it then belong to this connection, or don't exist once it has ended.
 func openFuseConnection(mountPath string) (fuseConnection, error) {
-	path, err := filepath.Abs(mountPath)
-	if err != nil {
-		return nil, err
-	}
-	// mountinfo shows the path without symlinks. Resolving the mountpoint itself would look it up in
-	// the FUSE filesystem.
-	if parent, err := filepath.EvalSymlinks(filepath.Dir(path)); err == nil {
-		path = filepath.Join(parent, filepath.Base(path))
-	}
-
-	dev, err := mountedDevice(path)
+	dev, err := mountedDevice(mountPath)
 	if err != nil {
 		return nil, err
 	}
@@ -66,7 +57,7 @@ func openFuseConnection(mountPath string) (fuseConnection, error) {
 		_ = dir.Close()
 		return nil, err
 	}
-	return &fusectlConnection{dir: dir, abortFile: abort, path: path, dev: dev}, nil
+	return &fusectlConnection{dir: dir, abortFile: abort, path: mountPath, dev: dev}, nil
 }
 
 func (c *fusectlConnection) state() (bool, int) {

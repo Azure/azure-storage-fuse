@@ -130,8 +130,8 @@ func trackUnmountAttempts(lf *Libfuse) *atomic.Int32 {
 	return &attempts
 }
 
-// TestIdleMountCancelsCleanly verifies Stage 1: cancelling ctx on an idle mount
-// unmounts cleanly and returns nil from Libfuse.Start without forcing loop exit.
+// TestIdleMountCancelsCleanly verifies that cancelling ctx on an idle mount unmounts it cleanly,
+// and that Libfuse.Start returns nil without ending the FUSE session.
 func (s *shutdownIntegrationSuite) TestIdleMountCancelsCleanly() {
 	backend := newShutdownTestBackend()
 	close(backend.writeGate)
@@ -153,9 +153,9 @@ func (s *shutdownIntegrationSuite) TestIdleMountCancelsCleanly() {
 	s.assert.True(waitForUnmount(h.MountDir, 2*time.Second), "mountpoint should be unmounted")
 }
 
-// TestBusyMountDrainsWhenHandleClosesWithinTimeout verifies Stage 2: when an open
-// file keeps the mount EBUSY at ctx cancel time, shutdown polls until the writer
-// flushes and closes, completing without forced shutdown or lost writes.
+// TestBusyMountDrainsWhenHandleClosesWithinTimeout verifies that when an open file keeps the mount
+// busy at ctx cancel time, shutdown retries the unmount until the writer flushes and closes the
+// file, without ending the FUSE session or losing writes.
 func (s *shutdownIntegrationSuite) TestBusyMountDrainsWhenHandleClosesWithinTimeout() {
 	backend := newShutdownTestBackend()
 	close(backend.writeGate)
@@ -171,7 +171,7 @@ func (s *shutdownIntegrationSuite) TestBusyMountDrainsWhenHandleClosesWithinTime
 	s.Require().NoError(err)
 	defer func() { _ = f.Close() }()
 
-	// Cancel ctx while f is open (mount is EBUSY) and wait until Stage 2 is polling.
+	// Cancel ctx while f is open (mount is EBUSY) and wait until shutdown retries the unmount.
 	h.cancel()
 	s.Require().Eventually(func() bool {
 		return attempts.Load() >= 2
@@ -188,7 +188,7 @@ func (s *shutdownIntegrationSuite) TestBusyMountDrainsWhenHandleClosesWithinTime
 	}
 
 	s.assert.Nil(h.startErr.Load())
-	s.assert.False(h.lf.forcedShutdown.Load(), "mount should drain cleanly without Stage 3 forced exit")
+	s.assert.False(h.lf.forcedShutdown.Load(), "mount should drain cleanly without ending the FUSE session")
 	s.assert.GreaterOrEqual(backend.flushes.Load(), int32(1))
 	s.assert.Equal(int32(1), backend.releases.Load())
 	s.assert.True(waitForUnmount(h.MountDir, 2*time.Second))
@@ -218,7 +218,7 @@ func (s *shutdownIntegrationSuite) TestInFlightWriteCompletesDuringDrain() {
 	}
 
 	// Cancel ctx while WriteFile is blocked on a FUSE worker thread, wait until
-	// Stage 1 unmount hits EBUSY, then release the backend write.
+	// the first unmount hits EBUSY, then release the backend write.
 	h.cancel()
 	s.Require().Eventually(func() bool {
 		return attempts.Load() >= 1
@@ -243,9 +243,9 @@ func (s *shutdownIntegrationSuite) TestInFlightWriteCompletesDuringDrain() {
 	s.assert.Equal(int32(1), backend.releases.Load())
 }
 
-// TestBusyMountTimeoutForcesGracefulExit verifies Stage 3 across all libfuse versions
-// (3.10–3.18): when an open file stays open past shutdownTimeout, fuse_exit + Statfs
-// wakeup probe cleanly exits fuse_main, detaches the mountpoint, and cleans up handlemap.
+// TestBusyMountTimeoutForcesGracefulExit verifies with every libfuse version (3.10–3.18) that when a
+// file stays open past shutdownTimeout, shutdown ends the FUSE session: fuse_exit and statfs probes
+// make fuse_main return, libfuse detaches the mountpoint, and the remaining handles are cleaned up.
 func (s *shutdownIntegrationSuite) TestBusyMountTimeoutForcesGracefulExit() {
 	backend := newShutdownTestBackend()
 	close(backend.writeGate)
@@ -268,7 +268,7 @@ func (s *shutdownIntegrationSuite) TestBusyMountTimeoutForcesGracefulExit() {
 	select {
 	case <-h.done:
 	case <-time.After(5 * time.Second):
-		s.T().Fatalf("Stage 3 forced shutdown hung with open file on libfuse %s", libfuseVersion())
+		s.T().Fatalf("Ending the FUSE session of a busy mount hung on libfuse %s", libfuseVersion())
 	}
 
 	s.assert.Nil(h.startErr.Load())
@@ -324,18 +324,26 @@ func (s *shutdownIntegrationSuite) TestBusyMountForceShutdownEscalatesImmediatel
 // TestUnmountedMountHeldElsewhereExits verifies that when another mount keeps the FUSE connection
 // after the mountpoint is unmounted, as a bind mount or a copy in another mount namespace does,
 // shutdown ends the connection after shutdownTimeout, so that Libfuse.Start returns with every
-// libfuse version. An open directory stands in for the other mount: the unmount detaches the
-// mountpoint lazily, which leaves the connection to the open directory, and reports success.
+// libfuse version, also for a mountpoint given through a symlink. An open directory stands in for
+// the other mount: the unmount detaches the mountpoint lazily, which leaves the connection to the
+// open directory, and reports success.
 func (s *shutdownIntegrationSuite) TestUnmountedMountHeldElsewhereExits() {
 	backend := newShutdownTestBackend()
 	close(backend.writeGate)
 
 	h := newIntegrationHarness(s.T(), backend, "")
 	h.lf.shutdownTimeout = 100 * time.Millisecond
-	h.lf.fuseExitWait = 100 * time.Millisecond
 	h.lf.unmountFn = func(mountPath string, _ bool) error {
-		return common.UnmountFuse(mountPath, true)
+		err := common.UnmountFuse(mountPath, true)
+		s.assert.NoError(err, "shutdown must unmount the path that libfuse mounted")
+		return err
 	}
+	// Mount through a symlink: libfuse mounts at the path with symlinks resolved, which shutdown must
+	// unmount, as fusermount3 doesn't resolve the last component, and find in mountinfo to reach the
+	// FUSE connection through fusectl.
+	link := filepath.Join(s.T().TempDir(), "mountpoint")
+	s.Require().NoError(os.Symlink(h.MountDir, link))
+	h.lf.mountPath = link
 	h.start(s.T())
 	defer h.stop(s.T())
 
