@@ -31,8 +31,14 @@ type LogFileConfig struct {
 }
 
 type BaseLogger struct {
-	channel    chan (string)
-	workerDone sync.WaitGroup
+	logCh  chan string
+	stopCh chan struct{}
+	// fullSendMu is held for reading by senders blocked on a full logCh and for writing by
+	// Destroy while it closes stopCh, see blockingSend.
+	fullSendMu  sync.RWMutex
+	destroyOnce sync.Once
+	destroyErr  error
+	dumperWg    sync.WaitGroup
 
 	logger        *log.Logger
 	logFileHandle io.WriteCloser
@@ -173,7 +179,7 @@ func (l *BaseLogger) init() error {
 		}
 	}
 	if l.fileConfig.LogLevel == common.ELogLevel.INVALID() {
-		l.SetLogLevel(common.ELogLevel.LOG_DEBUG())
+		l.fileConfig.LogLevel = common.ELogLevel.LOG_DEBUG()
 	}
 	if l.fileConfig.LogSize == 0 {
 		l.SetMaxLogSize(common.DefaultMaxLogFileSize)
@@ -201,34 +207,52 @@ func (l *BaseLogger) init() error {
 	// init the log
 	l.logger = log.New(l.logFileHandle, "", 0)
 
-	// create channel for the dumper thread and start thread
-	l.channel = make(chan string, 100000)
-	l.workerDone.Add(1)
-	go l.logDumper(1, l.channel)
+	// create channels for the dumper goroutine and start it
+	l.logCh = make(chan string, 100000)
+	l.stopCh = make(chan struct{})
+	l.dumperWg.Add(1)
+	go l.logDumper()
 
 	return nil
 }
 
 func (l *BaseLogger) Destroy() error {
-	close(l.channel)
-	l.workerDone.Wait()
+	l.destroyOnce.Do(func() {
+		if l.stopCh != nil {
+			// Waits for senders blocked on a full logCh; the dumper serves them until stopCh closes.
+			l.fullSendMu.Lock()
+			close(l.stopCh)
+			l.fullSendMu.Unlock()
+		}
 
-	// wait for any in-flight async compression to finish before closing the handle
-	l.compressWg.Wait()
+		l.dumperWg.Wait()
 
-	// Never close os.Stdout/os.Stderr; the descriptors are owned by the process.
-	if l.streamOutput {
-		return nil
-	}
+		// wait for any in-flight async compression to finish before closing the handle
+		l.compressWg.Wait()
 
-	if err := l.logFileHandle.Close(); err != nil {
-		return err
-	}
-	return nil
+		// Never close os.Stdout/os.Stderr; the descriptors are owned by the process.
+		if l.streamOutput || l.logFileHandle == nil {
+			return
+		}
+
+		l.destroyErr = l.logFileHandle.Close()
+	})
+	return l.destroyErr
 }
 
 // logEvent : Enqueue the log to the channel
 func (l *BaseLogger) logEvent(lvl string, format string, args ...any) {
+	if l.logCh == nil {
+		return
+	}
+
+	// Fast lock-free check: skip formatting and enqueueing once Destroy has signaled shutdown.
+	select {
+	case <-l.stopCh:
+		return
+	default:
+	}
+
 	// Only log if the log level matches the log request
 	_, fn, ln, _ := runtime.Caller(3)
 	msg := fmt.Sprintf(format, args...)
@@ -250,20 +274,66 @@ func (l *BaseLogger) logEvent(lvl string, format string, args ...any) {
 		msg = fmt.Sprintf("%s%s", base, remaining)
 	}
 
-	l.channel <- msg
+	// Takes no lock while logCh has space.
+	select {
+	case l.logCh <- msg:
+	default:
+		l.blockingSend(msg)
+	}
+}
+
+// blockingSend waits for space in a full logCh. It uses a plain send under the read lock of
+// fullSendMu: a select on logCh and stopCh would make every waiting sender also contend on
+// stopCh, which halved the logging throughput while the buffer stayed full. Destroy takes the
+// write lock before it closes stopCh, so the dumper serves every waiting sender first, and a
+// sender that gets here after Destroy sees stopCh closed and returns.
+func (l *BaseLogger) blockingSend(msg string) {
+	l.fullSendMu.RLock()
+	defer l.fullSendMu.RUnlock()
+
+	select {
+	case <-l.stopCh:
+		return
+	default:
+	}
+	l.logCh <- msg
 }
 
 // logDumper : logEvent just enqueues an event in the channel, this thread dumps that log to the file
-func (l *BaseLogger) logDumper(id int, channel <-chan string) {
-	defer l.workerDone.Done()
+func (l *BaseLogger) logDumper() {
+	defer l.dumperWg.Done()
 
-	for j := range channel {
-		l.logger.Println(j)
-
-		l.fileConfig.currentLogSize += (uint64)(len(j))
-		if !l.streamOutput && l.fileConfig.currentLogSize > l.fileConfig.LogSize {
-			_ = l.LogRotate()
+	for {
+		// While messages are queued, receive without the costlier select on two channels.
+		select {
+		case msg := <-l.logCh:
+			l.writeLog(msg)
+			continue
+		default:
 		}
+
+		select {
+		case msg := <-l.logCh:
+			l.writeLog(msg)
+		case <-l.stopCh:
+			for {
+				select {
+				case msg := <-l.logCh:
+					l.writeLog(msg)
+				default:
+					return
+				}
+			}
+		}
+	}
+}
+
+func (l *BaseLogger) writeLog(msg string) {
+	l.logger.Println(msg)
+
+	l.fileConfig.currentLogSize += uint64(len(msg))
+	if !l.streamOutput && l.fileConfig.currentLogSize > l.fileConfig.LogSize {
+		_ = l.LogRotate()
 	}
 }
 

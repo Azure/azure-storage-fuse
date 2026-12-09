@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	_ "net/http/pprof"
 	"os"
@@ -543,13 +544,15 @@ var mountCmd = &cobra.Command{
 				LogFileName: traceFilePath, // this will redirect stderr of child to given file
 			}
 
-			ctx, _ := context.WithCancel(context.Background()) //nolint
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
 
 			// Signal handlers for parent and child to communicate success or failures in mount
 			var sigusr2 chan os.Signal
 			if !daemon.WasReborn() { // execute in parent only
 				sigusr2 = make(chan os.Signal, 1)
 				signal.Notify(sigusr2, syscall.SIGUSR2)
+				defer signal.Stop(sigusr2)
 
 			} else { // execute in child only
 				daemon.SetSigHandler(sigusrHandler(pipeline, ctx), syscall.SIGUSR1, syscall.SIGUSR2)
@@ -574,33 +577,25 @@ var mountCmd = &cobra.Command{
 
 			log.Debug("mount: foreground disabled, child = %v", daemon.WasReborn())
 			if child == nil { // execute in child only
-
-				// defer the removal of this temp file. This file should only be removed when the mountpoint is
-				// gracefully unmounted. In case of any panic caused by go runtime/ by our application. This file
-				// would have the essential stack trace to debug the issue.
-				ppid := os.Getppid()
-				traceFile = fmt.Sprintf("%s.%d.trace", strings.ReplaceAll(options.MountPath, "/", "_"), ppid)
-				// we link this file to stderr of child process in daemon mode
-				traceFilePath = filepath.Join(os.ExpandEnv(common.DefaultWorkDir), traceFile)
+				// dmnCtx.LogFileName is inherited from the parent via daemon.Context.
+				// Only remove it when the mount exits cleanly; on startup failure the parent
+				// reads the child's stderr from this file.
+				traceFilePath = dmnCtx.LogFileName
 
 				defer dmnCtx.Release() // nolint
 				setGOConfig()
-				go startDynamicProfiler()
+				stopProfiler := startDynamicProfiler()
+				defer stopProfiler()
 
 				// In case of failure stderr will have the error emitted by child and parent will read
 				// those logs from the file set in daemon context
 				err = runPipeline(pipeline, ctx)
-
-				defer func() {
-					// if there is any error while initializing the components, we shouldn't delete this temp file.
-					// as this file is used by the parent to get the errors from it's child.
-					if err == nil {
-						rmErr := os.Remove(traceFilePath)
-						if rmErr != nil {
-							log.Err("mount : Failed to delete temp file: %s[%v]", traceFilePath, err)
-						}
+				if err == nil && traceFilePath != "" {
+					if rmErr := os.Remove(traceFilePath); rmErr != nil && !os.IsNotExist(rmErr) {
+						log.Err("mount : Failed to delete temp file: %s[%v]", traceFilePath, rmErr)
 					}
-				}()
+				}
+				return err
 
 			} else { // execute in parent only
 
@@ -627,7 +622,7 @@ var mountCmd = &cobra.Command{
 					// Safe to delete the temp file.
 					rmErr := os.Remove(traceFilePath)
 					if rmErr != nil {
-						log.Err("mount : Failed to delete temp file: %s[%v]", traceFilePath, err)
+						log.Err("mount : Failed to delete temp file: %s[%v]", traceFilePath, rmErr)
 					}
 
 					return errors.Join(err, rmErr)
@@ -652,7 +647,8 @@ var mountCmd = &cobra.Command{
 			}
 
 			setGOConfig()
-			go startDynamicProfiler()
+			stopProfiler := startDynamicProfiler()
+			defer stopProfiler()
 
 			log.Debug("mount: foreground enabled")
 			err = runPipeline(pipeline, context.Background())
@@ -937,9 +933,9 @@ func setGOConfig() {
 	debug.SetGCPercent(80)
 }
 
-func startDynamicProfiler() {
+func startDynamicProfiler() func() {
 	if !options.DynamicProfiler {
-		return
+		return func() {}
 	}
 
 	if options.ProfilerIP == "" {
@@ -953,7 +949,12 @@ func startDynamicProfiler() {
 	}
 
 	connStr := fmt.Sprintf("%s:%d", options.ProfilerIP, options.ProfilerPort)
-	log.Info("Mount::startDynamicProfiler : Staring profiler on [%s]", connStr)
+	_, stop := startDynamicProfilerServer(connStr)
+	return stop
+}
+
+func startDynamicProfilerServer(addr string) (string, func()) {
+	log.Info("Mount::startDynamicProfiler : Starting profiler on [%s]", addr)
 
 	// To check dynamic profiling info http://<ip>:<port>/debug/pprof
 	// for e.g. for default config use http://localhost:6060/debug/pprof
@@ -961,10 +962,31 @@ func startDynamicProfiler() {
 	// e.g. go tool pprof http://localhost:6060/debug/pprof/heap
 	//      go tool pprof http://localhost:6060/debug/pprof/profile?seconds=30
 	//      go tool pprof http://localhost:6060/debug/pprof/block
-	//
-	err := http.ListenAndServe(connStr, nil)
+	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		log.Err("Mount::startDynamicProfiler : Failed to start dynamic profiler [%s]", err.Error())
+		return "", func() {}
+	}
+
+	srv := &http.Server{
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Err("Mount::startDynamicProfiler : Failed to serve dynamic profiler [%s]", err.Error())
+		}
+	}()
+
+	return ln.Addr().String(), func() {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(shutdownCtx); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Err("Mount::startDynamicProfiler : Failed to stop dynamic profiler [%s]", err.Error())
+			_ = srv.Close()
+		}
+		<-done
 	}
 }
 

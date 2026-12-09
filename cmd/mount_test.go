@@ -6,6 +6,7 @@ package cmd
 import (
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -1270,6 +1271,26 @@ block_cache:
 	var parallelism uint32
 	assert.NoError(t, config.UnmarshalKey("block_cache.parallelism", &parallelism))
 	assert.Equal(t, uint32(2), parallelism)
+}
+
+func (suite *mountTestSuite) TestDynamicProfilerServerStartsAndStopsCleanly() {
+	addr, stop := startDynamicProfilerServer("127.0.0.1:0")
+	suite.assert.NotEmpty(addr)
+
+	resp, err := http.Get("http://" + addr + "/debug/pprof/")
+	suite.assert.NoError(err)
+	if resp != nil {
+		suite.assert.Equal(http.StatusOK, resp.StatusCode)
+		_ = resp.Body.Close()
+	}
+
+	stop()
+
+	resp, err = http.Get("http://" + addr + "/debug/pprof/")
+	suite.assert.Error(err)
+	if resp != nil {
+		_ = resp.Body.Close()
+	}
 }
 
 func TestMountCommand(t *testing.T) {
