@@ -1,0 +1,35 @@
+name: Check small-fix audit automation
+
+on:
+  pull_request:
+    paths:
+      - .github/scripts/small_fix_audit.py
+      - .github/workflows/small-fix-audit*
+      - test/scripts/test_small_fix_audit.py
+  push:
+    branches: [main]
+    paths:
+      - .github/scripts/small_fix_audit.py
+      - .github/workflows/small-fix-audit*
+      - test/scripts/test_small_fix_audit.py
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test admission and publication guards
+        run: python3 -m unittest discover -s test/scripts -p 'test_small_fix_audit.py' -v
+      - name: Check compiled workflow is current
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh extension install github/gh-aw --pin v1.4.8
+          gh aw compile small-fix-audit --no-check-update
+          git diff --exit-code -- .github/workflows/small-fix-audit.lock.yml
