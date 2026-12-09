@@ -5,14 +5,21 @@ package libfuse
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
 
 	"github.com/Azure/azure-storage-fuse/v2/common"
 	"github.com/Azure/azure-storage-fuse/v2/common/config"
 	"github.com/Azure/azure-storage-fuse/v2/common/log"
 	"github.com/Azure/azure-storage-fuse/v2/internal"
+	"github.com/Azure/azure-storage-fuse/v2/internal/handlemap"
 	"github.com/Azure/azure-storage-fuse/v2/internal/stats_manager"
 )
 
@@ -50,7 +57,20 @@ type Libfuse struct {
 	workerCap               bool   // the loaded libfuse caps its worker threads (libfuse 3.12 and later), see "Worker threads"
 	maxBackground           uint32 // kernel max_background: most background requests in flight, see backgroundLimit
 	kernelListCacheTtlInSec uint32
-	kernelListCacheTracker  *kernelListCacheTracker
+	kernelListCacheTracker  atomic.Pointer[kernelListCacheTracker]
+
+	shutdownTimeout time.Duration
+	shutdownPoll    time.Duration
+	mountReadyWait  time.Duration
+	unmountFn       func(mountPath string, lazy bool) error
+	exitLoopFn      func() bool
+	probeMountFn    func(mountPath string)
+	openConnFn      func(mountPath string) (fuseConnection, error)
+	mountReady      chan struct{}
+	mountReadyOnce  sync.Once
+	forcedShutdown  atomic.Bool
+	statsMu         sync.Mutex
+	statsCollector  *stats_manager.StatsCollector
 }
 
 // Structure defining your config parameters
@@ -81,6 +101,12 @@ const defaultEntryExpiration = 120
 const defaultAttrExpiration = 120
 const defaultNegativeEntryExpiration = 120
 const defaultKernelListCacheTtlInSec = 120
+
+const (
+	defaultShutdownTimeout      = 15 * time.Second
+	defaultShutdownPollInterval = 200 * time.Millisecond
+	defaultMountReadyWait       = 5 * time.Second
+)
 
 /*
 Worker threads
@@ -152,35 +178,74 @@ func (lf *Libfuse) Priority() internal.ComponentPriority {
 	return internal.EComponentPriority.Producer()
 }
 
-// Start : Pipeline calls this method to start the component functionality
-//
-//	this shall not block the call otherwise pipeline will not start
+// Start : Pipeline calls this method to start the component functionality. It mounts the filesystem
+// and serves it until it is unmounted. When ctx is cancelled, it unmounts it, see shutdownMount.
 func (lf *Libfuse) Start(ctx context.Context) error {
 	log.Trace("Libfuse::Start : Starting component %s", lf.Name())
 
+	if ctx != nil && ctx.Err() != nil {
+		log.Info("Libfuse::Start : Context already cancelled before mount, skipping FUSE init")
+		return nil
+	}
+
 	// create stats collector for libfuse
-	libfuseStatsCollector = stats_manager.NewStatsCollector(lf.Name())
+	collector := stats_manager.NewStatsCollector(lf.Name())
+	lf.statsMu.Lock()
+	lf.statsCollector = collector
+	libfuseStatsCollector = collector
+	lf.statsMu.Unlock()
 
 	lf.lsFlags = internal.NewDirBitMap()
 	lf.lsFlags.Set(internal.PropFlagModeDefault)
 
-	// This marks the global fuse object so shall be the first statement
+	lf.mountReady = make(chan struct{})
+	lf.mountReadyOnce = sync.Once{}
+	lf.forcedShutdown.Store(false)
+
+	// libfuse mounts the filesystem at the mountpoint with symlinks resolved. shutdownMount needs that
+	// path: fusermount3 doesn't follow a symlink in the last component of the path to unmount, and
+	// /proc/self/mountinfo shows the resolved path. Resolve it while nothing is mounted there.
+	if path, err := filepath.EvalSymlinks(lf.mountPath); err == nil {
+		lf.mountPath = path
+	}
+
+	// This marks the global fuse object so shall be set before initFuse
 	fuseFS = lf
 
 	if lf.kernelListCacheTtlInSec > 0 {
-		lf.kernelListCacheTracker = newKernelListCacheTracker(lf.kernelListCacheTtlInSec)
-		lf.kernelListCacheTracker.start()
+		tracker := newKernelListCacheTracker(lf.kernelListCacheTtlInSec)
+		tracker.start()
+		lf.kernelListCacheTracker.Store(tracker)
 	}
 
-	// This starts the libfuse process and hence shall always be the last statement
+	fuseDone := make(chan struct{})
+	var shutdownWg sync.WaitGroup
+	if ctx != nil && ctx.Done() != nil {
+		shutdownWg.Add(1)
+		go func() {
+			defer shutdownWg.Done()
+			select {
+			case <-ctx.Done():
+				lf.shutdownMount(ctx, fuseDone)
+			case <-fuseDone:
+			}
+		}()
+	}
+
+	// This starts the libfuse loop and blocks until unmount or failure
 	err := lf.initFuse()
+	close(fuseDone)
+	shutdownWg.Wait()
+
+	if lf.forcedShutdown.Load() {
+		lf.cleanupRemainingHandles()
+	}
+
 	if err != nil {
 		log.Err("Libfuse::Start : Failed to init fuse [%s]", err.Error())
-		// Clean up tracker goroutine on init failure to prevent leak
-		if lf.kernelListCacheTracker != nil {
-			lf.kernelListCacheTracker.stop()
-			lf.kernelListCacheTracker = nil
-		}
+		// Clean up tracker and stats collector on init failure to prevent leaks
+		lf.stopKernelListCacheTracker()
+		lf.destroyStatsCollector()
 		return err
 	}
 
@@ -190,13 +255,356 @@ func (lf *Libfuse) Start(ctx context.Context) error {
 // Stop : Stop the component functionality and kill all threads started
 func (lf *Libfuse) Stop() error {
 	log.Trace("Libfuse::Stop : Stopping component %s", lf.Name())
-	if lf.kernelListCacheTracker != nil {
-		lf.kernelListCacheTracker.stop()
-		lf.kernelListCacheTracker = nil
-	}
+	lf.stopKernelListCacheTracker()
 	_ = lf.destroyFuse()
-	libfuseStatsCollector.Destroy()
+	lf.destroyStatsCollector()
 	return nil
+}
+
+// stopKernelListCacheTracker stops the TTL sweeper and waits for a sweep in progress. The tracker
+// stays published until it has stopped, so that a concurrent caller also waits for that sweep
+// instead of going on to a teardown that frees what the sweep uses.
+func (lf *Libfuse) stopKernelListCacheTracker() {
+	if lf == nil {
+		return
+	}
+	if tracker := lf.kernelListCacheTracker.Load(); tracker != nil {
+		tracker.stop()
+		lf.kernelListCacheTracker.CompareAndSwap(tracker, nil)
+	}
+}
+
+func (lf *Libfuse) destroyStatsCollector() {
+	lf.statsMu.Lock()
+	collector := lf.statsCollector
+	lf.statsCollector = nil
+	lf.statsMu.Unlock()
+	if collector != nil {
+		collector.Destroy()
+	}
+}
+
+func (lf *Libfuse) markMountReady() {
+	if lf == nil || lf.mountReady == nil {
+		return
+	}
+	lf.mountReadyOnce.Do(func() {
+		close(lf.mountReady)
+	})
+}
+
+func (lf *Libfuse) effectiveShutdownTimeout() time.Duration {
+	if lf.shutdownTimeout > 0 {
+		return lf.shutdownTimeout
+	}
+	if lf.shutdownTimeout < 0 {
+		return 0
+	}
+	return defaultShutdownTimeout
+}
+
+func (lf *Libfuse) effectiveShutdownPoll() time.Duration {
+	if lf.shutdownPoll > 0 {
+		return lf.shutdownPoll
+	}
+	return defaultShutdownPollInterval
+}
+
+func (lf *Libfuse) effectiveMountReadyWait() time.Duration {
+	if lf.mountReadyWait > 0 {
+		return lf.mountReadyWait
+	}
+	return defaultMountReadyWait
+}
+
+func (lf *Libfuse) unmount(mountPath string, lazy bool) error {
+	if lf.unmountFn != nil {
+		return lf.unmountFn(mountPath, lazy)
+	}
+	return common.UnmountFuse(mountPath, lazy)
+}
+
+func (lf *Libfuse) exitLoop() bool {
+	if lf.exitLoopFn != nil {
+		return lf.exitLoopFn()
+	}
+	return exitFuseLoop()
+}
+
+func (lf *Libfuse) openConnection(mountPath string) (fuseConnection, error) {
+	if lf.openConnFn != nil {
+		return lf.openConnFn(mountPath)
+	}
+	return openFuseConnection(mountPath)
+}
+
+func (lf *Libfuse) probeMount(mountPath string) {
+	if lf.probeMountFn != nil {
+		lf.probeMountFn(mountPath)
+		return
+	}
+	var st syscall.Statfs_t
+	_ = syscall.Statfs(mountPath, &st)
+}
+
+func countOpenHandles() int {
+	count := 0
+	handlemap.GetHandles().Range(func(_, _ any) bool {
+		count++
+		return true
+	})
+	return count
+}
+
+func isChanClosed(ch <-chan struct{}) bool {
+	if ch == nil {
+		return false
+	}
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
+	}
+}
+
+// shutdownMount unmounts the filesystem when ctx is cancelled, so that fuse_main returns. Applications
+// get shutdownTimeout in total, or until ForceShutdownDone(ctx) closes, to finish with the mount:
+//   - An idle mountpoint is unmounted right away, and a busy one, where applications keep files open,
+//     once they close them. The kernel then ends the FUSE connection, and fuse_main returns once the
+//     callbacks in flight finish.
+//   - Another mount of the filesystem, such as a bind mount or a copy in a container's mount
+//     namespace, keeps the connection after the unmount, and so do files open in a mountpoint that
+//     was unmounted outside blobfuse2. shutdownMount waits for them to go away.
+//
+// When the time is up, endSession ends the FUSE session; callbacks in flight still finish.
+//
+// With fusectl, shutdownMount finds the FUSE connection of the mount (conn). It tells from it whether
+// the connection has ended, unmounts the mountpoint by path only while the filesystem is on top there,
+// and ends a connection that something else keeps.
+func (lf *Libfuse) shutdownMount(ctx context.Context, fuseDone <-chan struct{}) {
+	// The kernel sends no FUSE_DESTROY to a regular FUSE mount, so when the FUSE loop ends, libfuse
+	// frees the state that the sweeper's invalidations use before it calls libfuse_destroy.
+	lf.stopKernelListCacheTracker()
+
+	var conn fuseConnection
+	defer func() {
+		if conn != nil {
+			conn.close()
+		}
+	}()
+
+	deadline := time.Now().Add(lf.effectiveShutdownTimeout())
+	for {
+		// Nothing can be unmounted or ended before libfuse has mounted the filesystem.
+		if !lf.waitForMountReady(fuseDone) {
+			return
+		}
+		if conn == nil {
+			var err error
+			if conn, err = lf.openConnection(lf.mountPath); err != nil {
+				conn = nil
+				log.Debug("Libfuse::shutdownMount : No fusectl files for the FUSE connection of %s [%v]", lf.mountPath, err)
+			}
+		}
+		done, unmounted := lf.unmountGracefully(ctx, fuseDone, conn, deadline)
+		if done || lf.endSession(fuseDone, conn, unmounted) {
+			return
+		}
+		log.Info("Libfuse::shutdownMount : libfuse has not mounted %s yet; retrying", lf.mountPath)
+	}
+}
+
+// isMountReady reports whether libfuse_init has run. A Libfuse without mountReady counts as ready.
+func (lf *Libfuse) isMountReady() bool {
+	return lf.mountReady == nil || isChanClosed(lf.mountReady)
+}
+
+// waitForMountReady waits until libfuse_init has run, which follows the mount within milliseconds, or
+// for up to mountReadyWait, as an extension may not call it. It returns false once fuse_main has
+// returned.
+func (lf *Libfuse) waitForMountReady(fuseDone <-chan struct{}) bool {
+	if !lf.isMountReady() {
+		timer := time.NewTimer(lf.effectiveMountReadyWait())
+		defer timer.Stop()
+		select {
+		case <-lf.mountReady:
+		case <-timer.C:
+		case <-fuseDone:
+		}
+	}
+	return !isChanClosed(fuseDone)
+}
+
+// unmountGracefully unmounts the mountpoint, retrying while it is busy, and waits for fuse_main to
+// return, until the deadline or a forced shutdown. It returns whether fuse_main has returned, and
+// whether the filesystem is no longer mounted at the mountpoint.
+func (lf *Libfuse) unmountGracefully(ctx context.Context, fuseDone <-chan struct{}, conn fuseConnection,
+	deadline time.Time) (done, unmounted bool) {
+	timer := time.NewTimer(time.Until(deadline))
+	defer timer.Stop()
+	ticker := time.NewTicker(lf.effectiveShutdownPoll())
+	defer ticker.Stop()
+
+	busy := false
+	for {
+		if !unmounted {
+			if conn != nil && !conn.mounted() {
+				// Unmounting the mountpoint by path now would unmount whatever is mounted there instead.
+				unmounted = true
+				log.Warn("Libfuse::shutdownMount : %s was unmounted outside blobfuse2; waiting for the files open in it to close", lf.mountPath)
+			} else if err := lf.unmount(lf.mountPath, false); err == nil {
+				unmounted = true
+				log.Info("Libfuse::shutdownMount : Unmounted %s", lf.mountPath)
+			} else if !errors.Is(err, syscall.EBUSY) {
+				log.Err("Libfuse::shutdownMount : Failed to unmount %s [%v]", lf.mountPath, err)
+				return false, false
+			} else if !busy {
+				busy = true
+				log.Warn("Libfuse::shutdownMount : %s is busy (%d open handles); waiting up to %v for applications to close their files",
+					lf.mountPath, countOpenHandles(), lf.effectiveShutdownTimeout())
+			}
+		}
+		// The kernel ends the connection once nothing uses the filesystem, and fuse_main then returns
+		// once the callbacks in flight finish.
+		if unmounted && conn != nil {
+			if alive, _ := conn.state(); !alive {
+				<-fuseDone
+				return true, true
+			}
+		}
+
+		select {
+		case <-fuseDone:
+			return true, unmounted
+		case <-common.ForceShutdownDone(ctx):
+			log.Warn("Libfuse::shutdownMount : Forced shutdown of %s requested", lf.mountPath)
+			return false, unmounted
+		case <-timer.C:
+			log.Warn("Libfuse::shutdownMount : %s is still in use after %v", lf.mountPath, lf.effectiveShutdownTimeout())
+			return false, unmounted
+		case <-ticker.C:
+		}
+	}
+}
+
+// endSession ends the FUSE session, so that fuse_main returns, once the graceful shutdown ran out of
+// time. Callbacks in flight still finish, as libfuse waits for its worker threads. It returns false
+// if there is neither a FUSE session nor a mount yet.
+//
+// It asks the FUSE loop to exit. Before libfuse 3.18, the loop sees that only when it receives a
+// request, so while the filesystem is mounted at the mountpoint, endSession sends it requests there;
+// libfuse then ends the connection and unmounts the mountpoint. Otherwise it waits for the
+// connection to end, see waitForConnectionEnd.
+func (lf *Libfuse) endSession(fuseDone <-chan struct{}, conn fuseConnection, unmounted bool) bool {
+	ready := lf.isMountReady()
+	exited := lf.exitLoop()
+	mounted := !unmounted && (conn == nil || conn.mounted())
+	if !exited && mounted {
+		// No FUSE session, as libfuse_init hasn't run: detach the mountpoint, so that the kernel ends
+		// the connection once nothing uses the filesystem.
+		if err := lf.unmount(lf.mountPath, true); err == nil {
+			mounted = false
+		} else if !ready {
+			return false
+		}
+	}
+
+	lf.forcedShutdown.Store(true)
+	if exited {
+		log.Warn("Libfuse::shutdownMount : Requested FUSE session exit on %s", lf.mountPath)
+	}
+	if exited && mounted {
+		lf.wakeLoop(fuseDone, conn)
+	} else {
+		lf.waitForConnectionEnd(fuseDone, conn, exited)
+	}
+	return true
+}
+
+// wakeLoop sends the FUSE loop a request through the mountpoint every 10ms until fuse_main returns.
+// Each wakes a worker thread, which then sees the exit request, or ends as a surplus idle thread. If
+// the filesystem is no longer mounted there, it waits for the connection to end instead.
+func (lf *Libfuse) wakeLoop(fuseDone <-chan struct{}, conn fuseConnection) {
+	probes := time.NewTicker(10 * time.Millisecond)
+	defer probes.Stop()
+	checks := time.NewTicker(lf.effectiveShutdownPoll())
+	defer checks.Stop()
+	for {
+		// Returns once a worker has served it, or once the connection has ended.
+		lf.probeMount(lf.mountPath)
+		select {
+		case <-fuseDone:
+			return
+		case <-checks.C:
+			if conn != nil && !conn.mounted() {
+				lf.waitForConnectionEnd(fuseDone, conn, true)
+				return
+			}
+		case <-probes.C:
+		}
+	}
+}
+
+// waitForConnectionEnd waits for fuse_main to return while the mountpoint doesn't reach the FUSE loop,
+// as another mount of the filesystem, or a file open in it, keeps the connection. Their requests make
+// the loop see the exit request. With fusectl, it aborts the connection once none of its requests
+// waits for a reply, which ends the loop with every libfuse version, without failing requests in
+// flight. Without fusectl, it can only repeat the exit request, as libfuse_init may not have run yet:
+// that ends the loop on libfuse 3.18 and later, and at its next request before.
+func (lf *Libfuse) waitForConnectionEnd(fuseDone <-chan struct{}, conn fuseConnection, exited bool) {
+	ticker := time.NewTicker(lf.effectiveShutdownPoll())
+	defer ticker.Stop()
+	for {
+		if !exited {
+			exited = lf.exitLoop()
+		}
+		if conn != nil {
+			alive, waiting := conn.state()
+			if !alive {
+				// fuse_main returns once the callbacks in flight finish.
+				<-fuseDone
+				return
+			}
+			if waiting == 0 {
+				log.Warn("Libfuse::shutdownMount : Ending the FUSE connection of %s, which another mount of it, or a file open in it, still uses",
+					lf.mountPath)
+				if err := conn.abort(); err != nil {
+					log.Err("Libfuse::shutdownMount : Failed to abort the FUSE connection of %s [%v]", lf.mountPath, err)
+				}
+				<-fuseDone
+				return
+			}
+		}
+		select {
+		case <-fuseDone:
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+// cleanupRemainingHandles closes local file descriptors and removes handlemap entries that
+// never received FUSE_RELEASE because shutdownMount ended the FUSE session, see endSession.
+// Unclosed handles are intentionally not uploaded to avoid overwriting blobs with partial data.
+func (lf *Libfuse) cleanupRemainingHandles() {
+	handlemap.GetHandles().Range(func(key, val any) bool {
+		h, ok := val.(*handlemap.Handle)
+		if ok && h != nil {
+			if _, isDir := h.GetValue(dirCacheKey); isDir {
+				log.Debug("Libfuse::cleanupRemainingHandles : Removing unclosed directory handle %d (%s) after forced shutdown",
+					h.ID, h.Path)
+			} else {
+				log.Warn("Libfuse::cleanupRemainingHandles : Closing unclosed file handle %d (%s) after forced shutdown; unflushed writes on unclosed handles are not uploaded",
+					h.ID, h.Path)
+				if f := h.GetFileObject(); f != nil {
+					_ = f.Close()
+				}
+			}
+		}
+		handlemap.Delete(key.(handlemap.HandleID))
+		return true
+	})
 }
 
 // Validate : Validate available config and convert them if required

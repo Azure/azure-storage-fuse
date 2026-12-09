@@ -29,11 +29,12 @@ func dirCacheItemSize(key string, _ *dirCacheItem) int64 {
 }
 
 type kernelListCacheTracker struct {
-	lru    *cachepolicy.LRU[string, *dirCacheItem]
-	ttl    time.Duration
-	lastOp atomic.Int64 // Unix seconds of last trackDir; used as idle gate in sweeper
-	stopCh chan struct{}
-	wg     sync.WaitGroup
+	lru      *cachepolicy.LRU[string, *dirCacheItem]
+	ttl      time.Duration
+	lastOp   atomic.Int64 // Unix seconds of last trackDir; used as idle gate in sweeper
+	stopCh   chan struct{}
+	stopOnce sync.Once
+	wg       sync.WaitGroup
 }
 
 func newKernelListCacheTracker(ttlSec uint32) *kernelListCacheTracker {
@@ -50,8 +51,21 @@ func (t *kernelListCacheTracker) start() {
 }
 
 func (t *kernelListCacheTracker) stop() {
-	close(t.stopCh)
+	t.stopOnce.Do(func() {
+		close(t.stopCh)
+	})
 	t.wg.Wait()
+}
+
+// stopping reports whether stop has been called. A stopping tracker no longer invalidates the
+// listings that the kernel caches, so opendir must not enable the cache any more.
+func (t *kernelListCacheTracker) stopping() bool {
+	select {
+	case <-t.stopCh:
+		return true
+	default:
+		return false
+	}
 }
 
 // trackDir records an opendir for the given directory name in blobfuse internal

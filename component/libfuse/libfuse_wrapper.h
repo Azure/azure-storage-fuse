@@ -16,6 +16,7 @@
 #include <errno.h>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <unistd.h>
 
 // Decide whether to add fuse2 or fuse3
@@ -160,9 +161,31 @@ static int fill_dir_entry(fuse_fill_dir_t filler, void *buf, char *name, stat_t 
 }
 
 // Capture the fuse instance pointer from init callback for later use in invalidation
+// and graceful loop shutdown. Guarded by g_fuse_mu so concurrent invalidation or
+// shutdown calls never race with libfuse_destroy clearing g_fuse before fuse_destroy(f).
+static pthread_mutex_t g_fuse_mu = PTHREAD_MUTEX_INITIALIZER;
 static struct fuse *g_fuse = NULL;
+
 static void set_fuse_ptr(struct fuse *f) {
+    pthread_mutex_lock(&g_fuse_mu);
     g_fuse = f;
+    pthread_mutex_unlock(&g_fuse_mu);
+}
+
+static void capture_fuse_context_ptr(void) {
+    struct fuse_context *ctx = fuse_get_context();
+    set_fuse_ptr(ctx != NULL ? ctx->fuse : NULL);
+}
+
+static int exit_fuse(void) {
+    int ret = -1;
+    pthread_mutex_lock(&g_fuse_mu);
+    if (g_fuse != NULL) {
+        fuse_exit(g_fuse);
+        ret = 0;
+    }
+    pthread_mutex_unlock(&g_fuse_mu);
+    return ret;
 }
 
 /*
@@ -226,12 +249,18 @@ static void invalidate_and_enable_dir_cache(fuse_file_info_t *fi) {
  */
 static int invalidate_dir_cache(const char *path) {
 #ifndef __FUSE2__
-    if (g_fuse == NULL) return -1;
+    pthread_mutex_lock(&g_fuse_mu);
+    if (g_fuse == NULL) {
+        pthread_mutex_unlock(&g_fuse_mu);
+        return -1;
+    }
     int ret = fuse_invalidate_path(g_fuse, path);
+    pthread_mutex_unlock(&g_fuse_mu);
     if (ret == -ENOENT)
         return 0;
     return ret;
 #else
+    (void)path;
     return -1;
 #endif
 }

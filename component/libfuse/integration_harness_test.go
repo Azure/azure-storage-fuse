@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -38,8 +39,10 @@ import (
 type integrationHarness struct {
 	MountDir string
 	lf       *Libfuse
+	ctx      context.Context
 	cancel   context.CancelFunc
 	done     chan struct{}
+	startErr atomic.Pointer[error]
 }
 
 // newIntegrationHarness wires up the pipeline and creates a temp mount directory.
@@ -70,10 +73,11 @@ func newIntegrationHarness(t testing.TB, backend internal.Component, libfuseCfg 
 		t.Skip(reason)
 	}
 
-	_, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(context.Background())
 	return &integrationHarness{
 		MountDir: mountDir,
 		lf:       lf,
+		ctx:      ctx,
 		cancel:   cancel,
 		done:     make(chan struct{}),
 	}
@@ -94,8 +98,9 @@ func (h *integrationHarness) start(t testing.TB) {
 	go func() {
 		defer close(h.done)
 		// Start blocks inside C.start_fuse (fuse_main) until the mount is
-		// unmounted externally via fusermount3 -u.
-		if err := h.lf.Start(context.Background()); err != nil {
+		// unmounted externally or h.ctx is cancelled.
+		if err := h.lf.Start(h.ctx); err != nil {
+			h.startErr.Store(&err)
 			// A non-nil error from Start means fuse_main failed (e.g. mount
 			// permission denied). The test will time out in waitForMount and
 			// report a clear message.
@@ -104,7 +109,7 @@ func (h *integrationHarness) start(t testing.TB) {
 	}()
 
 	if !waitForMount(h.MountDir, 5*time.Second) {
-		h.lf.Stop()
+		_ = h.lf.Stop()
 		os.RemoveAll(h.MountDir)
 		t.Fatalf("FUSE mount at %s did not appear within 5s — is FUSE available and are permissions sufficient?", h.MountDir)
 	}
@@ -115,10 +120,12 @@ func (h *integrationHarness) start(t testing.TB) {
 func (h *integrationHarness) stop(t testing.TB) {
 	t.Helper()
 
-	// Trigger unmount so fuse_main returns and the goroutine can exit.
-	for _, bin := range []string{"fusermount3", "fusermount"} {
-		if err := exec.Command(bin, "-u", h.MountDir).Run(); err == nil {
-			break
+	if !isChanClosed(h.done) {
+		// Trigger unmount so fuse_main returns and the goroutine can exit.
+		for _, bin := range []string{"fusermount3", "fusermount"} {
+			if err := exec.Command(bin, "-u", h.MountDir).Run(); err == nil {
+				break
+			}
 		}
 	}
 	h.cancel()

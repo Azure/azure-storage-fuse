@@ -6,7 +6,10 @@
 package libfuse
 
 import (
+	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	cachepolicy "github.com/Azure/azure-storage-fuse/v2/common/cache_policy"
@@ -190,6 +193,54 @@ func (s *kernelListCacheTestSuite) TestStartStop() {
 	t := newTestTracker(50 * time.Millisecond)
 	t.start()
 	t.stop()
+}
+
+// TestStopIdempotentAndConcurrent verifies that repeated and concurrent stop calls
+// (such as libfuse_destroy racing with Libfuse.Stop) never panic on closing stopCh.
+func (s *kernelListCacheTestSuite) TestStopIdempotentAndConcurrent() {
+	tracker := newTestTracker(20 * time.Millisecond)
+	tracker.start()
+	fuseFS.kernelListCacheTracker.Store(tracker)
+
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			fuseFS.stopKernelListCacheTracker()
+			tracker.stop()
+		}()
+	}
+	wg.Wait()
+	s.assert.Nil(fuseFS.kernelListCacheTracker.Load())
+}
+
+// TestConcurrentStopsWaitForSweepInProgress verifies that every caller of
+// stopKernelListCacheTracker, such as Libfuse.Stop and shutdownMount, waits for a sweep in
+// progress, so that none goes on to a teardown that frees what the sweep uses.
+func (s *kernelListCacheTestSuite) TestConcurrentStopsWaitForSweepInProgress() {
+	synctest.Test(s.T(), func(t *testing.T) {
+		lf := &Libfuse{}
+		tracker := newTestTracker(time.Hour)
+		tracker.wg.Add(1) // a sweep in progress
+		lf.kernelListCacheTracker.Store(tracker)
+
+		var returned atomic.Int32
+		for range 2 {
+			go func() {
+				lf.stopKernelListCacheTracker()
+				returned.Add(1)
+			}()
+		}
+		synctest.Wait()
+		assert.Equal(t, int32(0), returned.Load(), "a stop returned during the sweep")
+		assert.True(t, tracker.stopping(), "opendir must not enable the listing cache of a stopping tracker")
+
+		tracker.wg.Done() // the sweep ends
+		synctest.Wait()
+		assert.Equal(t, int32(2), returned.Load())
+		assert.Nil(t, lf.kernelListCacheTracker.Load())
+	})
 }
 
 // TestSweeperGoroutineEvictsEntries is an integration test that runs the sweeper

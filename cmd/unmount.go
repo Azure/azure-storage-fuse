@@ -4,9 +4,7 @@
 package cmd
 
 import (
-	"bytes"
 	"fmt"
-	"os/exec"
 	"regexp"
 	"strings"
 
@@ -55,37 +53,18 @@ var unmountCmd = &cobra.Command{
 	},
 }
 
-// Attempts to unmount the directory and returns true if the operation succeeded
+// Attempts to unmount the directory and returns nil if the operation succeeded.
 func unmountBlobfuse2(mntPath string, lazy bool, silent bool) error {
-	unmountCmd := []string{"fusermount3", "fusermount"}
-
-	var errb bytes.Buffer
-	var err error
-	for _, umntCmd := range unmountCmd {
-		var args []string
-		if lazy {
-			args = append(args, "-z")
-		}
-		args = append(args, "-u", mntPath)
-		cliOut := exec.Command(umntCmd, args...)
-		cliOut.Stderr = &errb
-		_, err = cliOut.Output()
-
-		if err == nil {
-			log.Info("unmountBlobfuse2 : successfully unmounted %s", mntPath)
-			if !silent {
-				fmt.Println("Successfully unmounted", mntPath)
-			}
-			return nil
-		}
-
-		if !strings.Contains(err.Error(), "executable file not found") {
-			log.Err("unmountBlobfuse2 : failed to unmount (%s : %s)", err.Error(), errb.String())
-			break
-		}
+	if err := common.UnmountFuse(mntPath, lazy); err != nil {
+		log.Err("unmountBlobfuse2 : %s", err.Error())
+		return err
 	}
 
-	return fmt.Errorf("%s", errb.String()+" "+err.Error())
+	log.Info("unmountBlobfuse2 : successfully unmounted %s", mntPath)
+	if !silent {
+		fmt.Println("Successfully unmounted", mntPath)
+	}
+	return nil
 }
 
 func init() {
