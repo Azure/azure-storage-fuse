@@ -6,15 +6,18 @@ package log
 import (
 	"compress/gzip"
 	"io"
+	"log"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Azure/azure-storage-fuse/v2/common"
@@ -523,4 +526,206 @@ func TestLogRotateDoesNotWaitForCompression(t *testing.T) {
 		}
 		t.Fatal("LogRotate waited for in-flight compression")
 	}
+}
+
+func TestBaseLoggerDestroyIsIdempotentAndSafeWithConcurrentLogs(t *testing.T) {
+	logFile := filepath.Join(t.TempDir(), "concurrent.log")
+	logger, err := newBaseLogger(LogFileConfig{
+		LogFile:      logFile,
+		LogSize:      10 * 1024 * 1024,
+		LogFileCount: 2,
+		LogLevel:     common.ELogLevel.LOG_DEBUG(),
+		LogTag:       "test",
+	})
+	assert.NoError(t, err)
+
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for j := range 200 {
+				logger.Info("worker %d message %d", id, j)
+			}
+		}(i)
+	}
+
+	// Destroy concurrently from multiple goroutines while writers are still active.
+	var destroyWg sync.WaitGroup
+	for range 3 {
+		destroyWg.Add(1)
+		go func() {
+			defer destroyWg.Done()
+			assert.NoError(t, logger.Destroy())
+		}()
+	}
+
+	destroyWg.Wait()
+	wg.Wait()
+
+	// Post-destroy log calls and extra Destroy calls must be safe no-ops.
+	logger.Crit("after destroy")
+	assert.NoError(t, logger.Destroy())
+}
+
+func TestBaseLoggerDestroyFlushesBufferedLogs(t *testing.T) {
+	logFile := filepath.Join(t.TempDir(), "flushed.log")
+	logger, err := newBaseLogger(LogFileConfig{
+		LogFile:      logFile,
+		LogSize:      10 * 1024 * 1024,
+		LogFileCount: 2,
+		LogLevel:     common.ELogLevel.LOG_DEBUG(),
+		LogTag:       "test",
+	})
+	assert.NoError(t, err)
+
+	logger.Info("first buffered entry")
+	logger.Crit("final buffered entry")
+	assert.NoError(t, logger.Destroy())
+
+	data, err := os.ReadFile(logFile)
+	assert.NoError(t, err)
+	assert.Contains(t, string(data), "first buffered entry")
+	assert.Contains(t, string(data), "final buffered entry")
+}
+
+func TestBaseLoggerInitWithInvalidLevelDoesNotBlock(t *testing.T) {
+	logFile := filepath.Join(t.TempDir(), "invalid_level.log")
+	logger, err := newBaseLogger(LogFileConfig{
+		LogFile:      logFile,
+		LogSize:      1024 * 1024,
+		LogFileCount: 2,
+		LogLevel:     common.ELogLevel.INVALID(),
+		LogTag:       "test",
+	})
+	assert.NoError(t, err)
+	assert.Equal(t, common.ELogLevel.LOG_DEBUG(), logger.GetLogLevel())
+	assert.NoError(t, logger.Destroy())
+}
+
+// gatedWriter records the lines the dumper writes and holds every write until release is closed.
+type gatedWriter struct {
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+	mu      sync.Mutex
+	lines   []string
+}
+
+func (w *gatedWriter) Write(p []byte) (int, error) {
+	w.once.Do(func() { close(w.entered) })
+	<-w.release
+	w.mu.Lock()
+	w.lines = append(w.lines, strings.TrimSuffix(string(p), "\n"))
+	w.mu.Unlock()
+	return len(p), nil
+}
+
+func (w *gatedWriter) Close() error {
+	return nil
+}
+
+func TestBaseLoggerDestroyWritesEntriesOfBlockedSenders(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w := &gatedWriter{entered: make(chan struct{}), release: make(chan struct{})}
+		logger := &BaseLogger{
+			logCh:         make(chan string, 1),
+			stopCh:        make(chan struct{}),
+			logger:        log.New(w, "", 0),
+			logFileHandle: w,
+			streamOutput:  true,
+			fileConfig: LogFileConfig{
+				LogLevel: common.ELogLevel.LOG_DEBUG(),
+				LogTag:   "test",
+			},
+		}
+		logger.dumperWg.Add(1)
+		go logger.logDumper()
+
+		// The dumper takes the first entry and waits in Write, and the second fills logCh.
+		logger.Info("first")
+		<-w.entered
+		logger.Info("second")
+
+		senderDone := make(chan struct{})
+		go func() {
+			logger.Info("third")
+			close(senderDone)
+		}()
+		synctest.Wait()
+		select {
+		case <-senderDone:
+			t.Fatal("logEvent returned while logCh was full")
+		default:
+		}
+
+		destroyDone := make(chan error, 1)
+		go func() {
+			destroyDone <- logger.Destroy()
+		}()
+		// RLock fails once Destroy waits for the write lock, which it can't get while the sender is blocked.
+		for i := 0; logger.fullSendMu.TryRLock(); i++ {
+			logger.fullSendMu.RUnlock()
+			if i == 100000 {
+				t.Fatal("Destroy did not wait for the sender blocked on a full logCh")
+			}
+			runtime.Gosched()
+		}
+		select {
+		case <-destroyDone:
+			t.Fatal("Destroy returned while a sender was blocked on a full logCh")
+		default:
+		}
+		close(w.release)
+
+		assert.NoError(t, <-destroyDone)
+		<-senderDone
+
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		if assert.Len(t, w.lines, 3) {
+			for i, want := range []string{"first", "second", "third"} {
+				assert.True(t, strings.HasSuffix(w.lines[i], want), "line %d is %q", i, w.lines[i])
+			}
+		}
+	})
+}
+
+// destroyingStringer destroys the logger while logEvent formats its message, after logEvent has
+// checked for shutdown.
+type destroyingStringer struct {
+	logger *BaseLogger
+}
+
+func (s destroyingStringer) String() string {
+	_ = s.logger.Destroy()
+	return "logged during Destroy"
+}
+
+func TestBaseLoggerFullChannelAfterDestroyDoesNotBlock(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		logger := &BaseLogger{
+			logCh:        make(chan string, 1),
+			stopCh:       make(chan struct{}),
+			streamOutput: true,
+			fileConfig: LogFileConfig{
+				LogLevel: common.ELogLevel.LOG_DEBUG(),
+				LogTag:   "test",
+			},
+		}
+		logger.logCh <- "buffer-full"
+
+		done := make(chan struct{})
+		go func() {
+			logger.Info("%s", destroyingStringer{logger: logger})
+			close(done)
+		}()
+		synctest.Wait()
+
+		select {
+		case <-done:
+		default:
+			t.Fatal("logEvent blocked on a full logCh after Destroy")
+		}
+	})
 }
