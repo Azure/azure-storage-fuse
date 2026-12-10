@@ -106,7 +106,7 @@ func (p *lruPolicy) StartPolicy() error {
 	p.purgeSignal = make(chan struct{}, 1)
 	p.validateChan = make(chan string, 10000)
 
-	_, err := common.GetUsage(p.tmpPath)
+	_, err := common.GetUsage(p.local.dir)
 	if err == nil {
 		p.duPresent = true
 	} else {
@@ -349,7 +349,7 @@ func (p *lruPolicy) clearCache() {
 		case <-diskUsageMonitor:
 			// File cache timeout has not occurred so just monitor the cache usage
 			cleanupCount := 0
-			pUsage := getUsagePercentage(p.tmpPath, p.maxSizeMB, p.statsFn)
+			pUsage := getUsagePercentage(p.local.dir, p.maxSizeMB, p.statsFn)
 			if pUsage > p.highThreshold {
 				continueDeletion := true
 				for continueDeletion {
@@ -360,7 +360,7 @@ func (p *lruPolicy) clearCache() {
 					p.printNodes()
 					p.deleteExpiredNodes()
 
-					pUsage := getUsagePercentage(p.tmpPath, p.maxSizeMB, p.statsFn)
+					pUsage := getUsagePercentage(p.local.dir, p.maxSizeMB, p.statsFn)
 					if pUsage < p.lowThreshold || cleanupCount >= 3 {
 						log.Info("lruPolicy::ClearCache : Threshold stabilized %f > %f", pUsage, p.lowThreshold)
 						continueDeletion = false
@@ -515,10 +515,9 @@ func (p *lruPolicy) deleteItem(name string) bool {
 	}
 
 	// There are no open handles for this file so its safe to remove this
-	localPath := filepath.Join(p.tmpPath, name)
-	err := deleteFile(localPath)
+	err := p.local.deleteFile(name)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		log.Err("lruPolicy::DeleteItem : failed to delete local file %s [%s]", localPath, err.Error())
+		log.Err("lruPolicy::DeleteItem : failed to delete local file %s [%s]", name, err.Error())
 	}
 
 	// File was deleted so try clearing its parent directory

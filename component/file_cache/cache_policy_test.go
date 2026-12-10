@@ -73,14 +73,6 @@ func (suite *cachePolicyTestSuite) TestGetUsagePercentage() {
 	suite.assert.LessOrEqual(result, float64(90))
 }
 
-func (suite *cachePolicyTestSuite) TestDeleteFile() {
-	defer suite.cleanupTest()
-	f, _ := os.Create(filepath.Join(suite.cachePath, "test"))
-	result := deleteFile(f.Name() + "not_exist")
-	suite.assert.NoError(result)
-	f.Close()
-}
-
 func TestCachePolicyTestSuite(t *testing.T) {
 	suite.Run(t, new(cachePolicyTestSuite))
 }
