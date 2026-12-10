@@ -244,7 +244,7 @@ func (p *lruPolicy) asyncCacheValid() {
 	for {
 		select {
 		case name := <-p.validateChan:
-			p.cacheValidate(name)
+			p.refresh(name)
 
 		case <-p.done:
 			return
@@ -252,25 +252,34 @@ func (p *lruPolicy) asyncCacheValid() {
 	}
 }
 
-func (p *lruPolicy) cacheValidate(name string) {
-	var node *lruNode = nil
+// refresh handles a hit that CacheValid queued for a file in the list. A file purged since then is
+// skipped, so the late hit does not add it back.
+func (p *lruPolicy) refresh(name string) {
+	if val, found := p.nodeMap.Load(name); found {
+		p.moveToFront(val.(*lruNode))
+	}
+}
 
+func (p *lruPolicy) cacheValidate(name string) {
 	val, found := p.nodeMap.Load(name)
 	if !found {
-		node = &lruNode{
-			name:    name,
-			next:    nil,
-			prev:    nil,
-			usage:   0,
-			deleted: false,
-		}
-		p.nodeMap.Store(name, node)
-	} else {
-		node = val.(*lruNode)
+		val = &lruNode{name: name}
+		p.nodeMap.Store(name, val)
 	}
 
+	p.moveToFront(val.(*lruNode))
+}
+
+// moveToFront marks the file used and moves it to the head of the list.
+func (p *lruPolicy) moveToFront(node *lruNode) {
 	p.Lock()
 	defer p.Unlock()
+
+	// removeNode deletes the map entry before it takes the lock, so the node may have been removed
+	// since the caller looked it up.
+	if val, found := p.nodeMap.Load(node.name); !found || val != node {
+		return
+	}
 
 	node.deleted = false
 

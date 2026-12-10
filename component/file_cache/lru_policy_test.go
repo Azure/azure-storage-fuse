@@ -160,6 +160,18 @@ func (suite *lruPolicyTestSuite) TestCachePurge() {
 	suite.assert.Nil(n)
 }
 
+// A hit that CacheValid queued before the file was purged must not add the file back.
+func (suite *lruPolicyTestSuite) TestQueuedHitDoesNotRestorePurgedFile() {
+	defer suite.cleanupTest()
+
+	suite.policy.CacheValid("temp")
+	suite.policy.CachePurge("temp")
+	suite.policy.refresh("temp") // the queued hit is handled after the purge
+
+	suite.False(suite.policy.IsCached("temp"))
+	suite.NotContains(suite.listNodes(), "temp")
+}
+
 func (suite *lruPolicyTestSuite) TestPurgeRetriesBusyFile() {
 	defer suite.cleanupTest()
 
