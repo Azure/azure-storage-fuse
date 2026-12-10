@@ -28,7 +28,8 @@ import (
 )
 
 // fakeListing serves hierarchical List Blobs and Get Blob Properties requests for a container of blobs, and counts them.
-// Like the service, it lists blobs and prefixes in lexicographical order, and continues a listing after the marker.
+// Like an account without a hierarchical namespace, it lists blobs and prefixes in the order of the UTF-16 code units
+// of their names, and continues a listing after the marker.
 type fakeListing struct {
 	mu      sync.Mutex
 	blobs   []string        // sorted names of the blobs
@@ -36,6 +37,10 @@ type fakeListing struct {
 	empty   map[int]bool    // list requests, counted from 1, that get a page without results but with a marker
 	lists   int
 	heads   []string // paths of the Get Blob Properties requests
+
+	// listFileForPrefix lists a file for the prefix of its name with a trailing "/", as accounts with a hierarchical
+	// namespace do
+	listFileForPrefix bool
 }
 
 func newFakeListing(markers []string, blobs ...string) *fakeListing {
@@ -43,7 +48,7 @@ func newFakeListing(markers []string, blobs ...string) *fakeListing {
 	for _, marker := range markers {
 		f.markers[marker] = true
 	}
-	slices.Sort(f.blobs)
+	slices.SortFunc(f.blobs, compareUTF16)
 	return f
 }
 
@@ -87,7 +92,7 @@ func (f *fakeListing) serveList(w http.ResponseWriter, r *http.Request) {
 		// The service can return a page without results, with a marker that continues the listing where it started
 		next := ""
 		for _, name := range f.blobs {
-			if strings.HasPrefix(name, prefix) && name >= marker {
+			if strings.HasPrefix(name, prefix) && compareUTF16(name, marker) >= 0 {
 				next = name
 				break
 			}
@@ -100,11 +105,15 @@ func (f *fakeListing) serveList(w http.ResponseWriter, r *http.Request) {
 	var entries strings.Builder
 	count, next, lastPrefix := 0, "", ""
 	for _, name := range f.blobs {
-		if !strings.HasPrefix(name, prefix) || name < marker {
+		rest, listed := strings.CutPrefix(name, prefix)
+		if !listed && f.listFileForPrefix && name+"/" == prefix {
+			rest, listed = "", true
+		}
+		if !listed || compareUTF16(name, marker) < 0 {
 			continue
 		}
 		entry, isPrefix := name, false
-		if i := strings.Index(name[len(prefix):], delimiter); delimiter != "" && i >= 0 {
+		if i := strings.Index(rest, delimiter); delimiter != "" && i >= 0 {
 			entry, isPrefix = name[:len(prefix)+i+1], true
 		}
 		if isPrefix && entry == lastPrefix {
@@ -285,6 +294,21 @@ func TestGetAttrUsingListSkipsEmptyPages(t *testing.T) {
 	}
 }
 
+// Accounts with a hierarchical namespace list a file for the prefix of its name with a trailing "/", so GetAttr must
+// not take a file that the filter leaves out for a child of a directory of the same name.
+func TestGetAttrUsingListDoesNotTakeFileForItsChild(t *testing.T) {
+	listing := newFakeListing(nil, "dir/f", "dir/f-000", "dir/f-001", "dir/f-002")
+	listing.listFileForPrefix = true
+	_, bb := newFakeListingStorage(t, listing)
+	bb.Config.virtualDirectory = true
+	bb.Config.maxResultsForList = DefaultMaxResultsForList
+	require.NoError(t, bb.SetFilter("name=^[^f].*"))
+
+	_, err := bb.GetAttr("dir/f")
+	require.ErrorIs(t, err, syscall.ENOENT)
+	assert.Equal(t, 2, listing.lists)
+}
+
 // A file hides the virtual directory of the same name only if the filter lists it, also when the file is on the page
 // before the directory.
 func TestListShowsDirectoryOfFilteredFileAtPageBoundary(t *testing.T) {
@@ -295,6 +319,40 @@ func TestListShowsDirectoryOfFilteredFileAtPageBoundary(t *testing.T) {
 
 	// Pages of two entries: [a/ b] [b.txt b/] [c/], the filter leaves out the files b and b.txt
 	assert.ElementsMatch(t, []string{"a", "b", "c"}, streamDirNames(t, az, "/", 2))
+}
+
+// A file that a tag filter left out is looked up again at a page boundary. If its tags can't be read, the directory of
+// the same name is listed rather than left out.
+func TestListShowsDirectoryWhenTagsOfFileAtPageBoundaryFail(t *testing.T) {
+	listing := newFakeListing(nil, "a/file", "b", "b.txt", "b/file", "c/file")
+	az, bb := newFakeListingStorage(t, listing)
+	require.NoError(t, bb.SetFilter("tag=domain:optical"))
+
+	// Pages of two entries: [a/ b] [b.txt b/] [c/], the files have no tags, and the fake fails Get Blob Tags
+	assert.ElementsMatch(t, []string{"a", "b", "c"}, streamDirNames(t, az, "/", 2))
+	assert.Contains(t, listing.heads, "/account/container/b")
+}
+
+// Accounts without a hierarchical namespace list these names in this order, which the Storage service returned, while Go
+// sorts strings by their UTF-8 bytes
+func TestCompareUTF16SortsLikeFlatNamespaceListings(t *testing.T) {
+	names := []string{"xＡ.txt", "x😁.txt", "x＃.txt", "x😀.txt"}
+	slices.SortFunc(names, compareUTF16)
+	assert.Equal(t, []string{"x😀.txt", "x😁.txt", "x＃.txt", "xＡ.txt"}, names)
+
+	slices.Sort(names)
+	assert.Equal(t, []string{"x＃.txt", "xＡ.txt", "x😀.txt", "x😁.txt"}, names)
+}
+
+// The prefix x😀/ sorts before the blob x＃ in UTF-16, but after it in the byte order of Go strings. The marker blob of
+// x😀 is on the previous page, so the directory is looked up and listed once.
+func TestListFindsFirstEntryOfPageInUTF16Order(t *testing.T) {
+	listing := newFakeListing([]string{"x😀"}, "a", "x😀/file", "x＃")
+	az, _ := newFakeListingStorage(t, listing)
+
+	// Pages of two entries: [a x😀] [x😀/ x＃]
+	assert.ElementsMatch(t, []string{"a", "x😀", "x＃"}, streamDirNames(t, az, "/", 2))
+	assert.Equal(t, []string{"/account/container/x😀"}, listing.heads)
 }
 
 // Listings do not filter directories, and neither does GetAttr.

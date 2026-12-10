@@ -13,10 +13,12 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf16"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/streaming"
@@ -570,12 +572,16 @@ func (bb *BlockBlob) getAttrUsingList(name string) (*internal.ObjAttr, error) {
 	}
 
 	if page.NextMarker != nil && *page.NextMarker != "" {
-		// The prefix of the directory can be on a later page, find out if the directory has any child instead
+		// The prefix of the directory can be on a later page, find out if the directory has any child instead. Accounts
+		// with a hierarchical namespace list a file for the prefix of its name with a trailing "/", which is no child.
 		page, err = bb.listPage(path+"/", 1, container.ListBlobsInclude{})
 		if err != nil {
 			return nil, listError("getAttrUsingList", name, err)
 		}
-		if len(page.Segment.BlobItems) > 0 || len(page.Segment.BlobPrefixes) > 0 {
+		isChild := func(item *container.BlobItem) bool {
+			return item.Name != nil && strings.HasPrefix(*item.Name, path+"/")
+		}
+		if len(page.Segment.BlobPrefixes) > 0 || slices.ContainsFunc(page.Segment.BlobItems, isChild) {
 			return bb.createDirAttr(path), nil
 		}
 	}
@@ -746,7 +752,10 @@ func (bb *BlockBlob) getListPath(prefix string) string {
 	return listPath
 }
 
-// firstEntryName returns the name of the first entry, a blob or a prefix, of a page of a hierarchical listing.
+// firstEntryName returns the name of the first entry, a blob or a prefix, of a page of a hierarchical listing. The SDK
+// returns the blobs and the prefixes of a page in separate lists, so it is the first of their first entries in the order
+// of the service. Only pages of accounts without a hierarchical namespace need it, which order names by UTF-16 code
+// units.
 func firstEntryName(segment *container.BlobHierarchyListSegment) string {
 	first := ""
 	if segment == nil {
@@ -756,11 +765,18 @@ func firstEntryName(segment *container.BlobHierarchyListSegment) string {
 		first = *segment.BlobItems[0].Name
 	}
 	if len(segment.BlobPrefixes) > 0 && segment.BlobPrefixes[0].Name != nil {
-		if prefix := *segment.BlobPrefixes[0].Name; first == "" || prefix < first {
+		if prefix := *segment.BlobPrefixes[0].Name; first == "" || compareUTF16(prefix, first) < 0 {
 			first = prefix
 		}
 	}
 	return first
+}
+
+// compareUTF16 compares two names in the order of their UTF-16 code units, in which accounts without a hierarchical
+// namespace list blobs. Unlike the byte order of Go strings, it sorts the characters from U+E000 to U+FFFF, such as
+// fullwidth forms, after the characters above U+FFFF, such as emoji.
+func compareUTF16(a, b string) int {
+	return slices.Compare(utf16.Encode([]rune(a)), utf16.Encode([]rune(b)))
 }
 
 // processBlobItems returns the attributes of the blobs of a listing that pass the filter, and the names of these blobs
@@ -889,10 +905,11 @@ func (bb *BlockBlob) processBlobPrefixes(blobPrefixes []*container.BlobPrefix, l
 			continue
 		}
 
-		// Blobs are listed in lexicographical order, and a blob sorts right before a prefix of the same name with a trailing
-		// "/". So a blob of the name of the directory is on this page, or only if the first entry of this page starts with
-		// that name, on an earlier one. Look it up only then. For HNS accounts mounted as FNS the prefix has properties,
-		// and the directory is listed as in blobfuse v1.
+		// Accounts without a hierarchical namespace list names in one order, the order of their UTF-16 code units, and a
+		// blob sorts before a prefix of the same name with a trailing "/" with only names that start with its name in
+		// between. So a blob of the name of the directory is on this page, or only if the first entry of this page starts
+		// with that name, on an earlier one. Look it up only then. Accounts with a hierarchical namespace list a directory
+		// once, as a prefix with properties, so it needs no lookup and is listed as in blobfuse v1.
 		name := strings.TrimSuffix(*blobInfo.Name, "/")
 		if blobInfo.Properties == nil && !firstPage && firstEntry != name && strings.HasPrefix(firstEntry, name) {
 			attr, err := bb.getAttrUsingRest(removePrefixPath(bb.Config.prefixPath, name))
@@ -908,16 +925,18 @@ func (bb *BlockBlob) processBlobPrefixes(blobPrefixes []*container.BlobPrefix, l
 }
 
 // listedOnEarlierPage : Check whether a blob with the name of a directory, which is not on the current page of a
-// listing, was listed on an earlier one. A marker blob was, and a file was unless the filter left it out.
+// listing, was listed on an earlier one. A marker blob was, and a file was unless the filter left it out. If the tags
+// of the file can't be read, the directory is listed, as when the blob can't be looked up.
 func (bb *BlockBlob) listedOnEarlierPage(attr *internal.ObjAttr) bool {
 	if attr.IsDir() || bb.Config.filter == nil {
 		return true
 	}
 	accepted, err := bb.acceptedByFilter(attr)
 	if err != nil {
-		log.Warn("BlockBlob::listedOnEarlierPage : Failed to get tags for %s [%s]", attr.Path, err.Error())
+		log.Warn("BlockBlob::listedOnEarlierPage : Failed to get tags for %s, listing the directory [%s]", attr.Path, err.Error())
+		return false
 	}
-	return err != nil || accepted
+	return accepted
 }
 
 func (bb *BlockBlob) createDirAttr(name string) *internal.ObjAttr {
