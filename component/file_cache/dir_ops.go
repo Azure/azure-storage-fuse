@@ -1,0 +1,303 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+package file_cache
+
+import (
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/Azure/azure-storage-fuse/v2/common/log"
+	"github.com/Azure/azure-storage-fuse/v2/internal"
+)
+
+// invalidateDirectory: Recursively invalidates a directory in the file cache.
+func (fc *FileCache) invalidateDirectory(name string) {
+	log.Trace("FileCache::invalidateDirectory : %s", name)
+
+	localPath := filepath.Join(fc.tmpPath, name)
+	_, err := os.Stat(localPath)
+	if os.IsNotExist(err) {
+		log.Info("FileCache::invalidateDirectory : %s does not exist in local cache.", name)
+		return
+	} else if err != nil {
+		log.Debug("FileCache::invalidateDirectory : %s stat err [%s].", name, err.Error())
+		return
+	}
+	// TODO : wouldn't this cause a race condition? a thread might get the lock before we purge - and the file would be non-existent
+	err = filepath.WalkDir(localPath, func(path string, d fs.DirEntry, err error) error {
+		if err == nil && d != nil {
+			log.Debug("FileCache::invalidateDirectory : %s (%v) getting removed from cache", path, d.IsDir())
+			if !d.IsDir() {
+				fc.policy.CachePurge(path)
+			} else {
+				_ = deleteFile(path)
+			}
+		}
+		return nil
+	})
+
+	if err != nil {
+		log.Debug("FileCache::invalidateDirectory : Failed to iterate directory %s [%s].", localPath, err.Error())
+		return
+	}
+
+	_ = deleteFile(localPath)
+}
+
+// Note: The primary purpose of the file cache is to keep track of files that are opened by the user.
+// So we do not need to support some APIs like Create Directory since the file cache will manage
+// creating local directories as needed.
+
+// DeleteDir: Recursively invalidate the directory and its children
+func (fc *FileCache) DeleteDir(options internal.DeleteDirOptions) error {
+	log.Trace("FileCache::DeleteDir : %s", options.Name)
+
+	if err := fc.validateObjectName(options.Name); err != nil {
+		log.Err("FileCache::DeleteDir : invalid path %s", options.Name)
+		return err
+	}
+
+	err := fc.NextComponent().DeleteDir(options)
+	if err != nil {
+		log.Err("FileCache::DeleteDir : %s failed", options.Name)
+		// There is a chance that meta file for directory was not created in which case
+		// rest api delete will fail while we still need to cleanup the local cache for the same
+	}
+
+	go fc.invalidateDirectory(options.Name)
+	return err
+}
+
+// Creates a new object attribute
+func newObjAttr(path string, info fs.FileInfo) *internal.ObjAttr {
+	stat := info.Sys().(*syscall.Stat_t)
+	attrs := &internal.ObjAttr{
+		Path:  path,
+		Name:  info.Name(),
+		Size:  info.Size(),
+		Mode:  info.Mode(),
+		Mtime: time.Unix(int64(stat.Mtim.Sec), int64(stat.Mtim.Nsec)),
+		Atime: time.Unix(int64(stat.Atim.Sec), int64(stat.Atim.Nsec)),
+		Ctime: time.Unix(int64(stat.Ctim.Sec), int64(stat.Ctim.Nsec)),
+	}
+
+	if info.Mode()&os.ModeSymlink != 0 {
+		attrs.Flags.Set(internal.PropFlagSymlink)
+	} else if info.IsDir() {
+		attrs.Flags.Set(internal.PropFlagIsDir)
+	}
+
+	return attrs
+}
+
+// ReadDir: Consolidate entries in storage and local cache to return the children under this path.
+func (fc *FileCache) ReadDir(options internal.ReadDirOptions) ([]*internal.ObjAttr, error) {
+	log.Trace("FileCache::ReadDir : %s", options.Name)
+
+	if err := fc.validateObjectName(options.Name); err != nil {
+		log.Err("FileCache::ReadDir : invalid path %s", options.Name)
+		return nil, err
+	}
+
+	// For read directory, there are three different child path situations we have to potentially handle.
+	// 1. Path in storage but not in local cache
+	// 2. Path not in storage but in local cache (this could happen if we recently created the file [and are currently writing to it]) (also supports immutable containers)
+	// 3. Path in storage and in local cache (this could result in dirty properties on the service if we recently wrote to the file)
+
+	// To cover case 1, grab all entries from storage
+	attrs, err := fc.NextComponent().ReadDir(options)
+	if err != nil {
+		log.Err("FileCache::ReadDir : error fetching storage attributes [%s]", err.Error())
+		// TODO : Should we return here if the directory failed to be read from storage?
+	}
+
+	// Create a mapping from path to index in the storage attributes array, so we can handle case 3 (conflicting attributes)
+	var pathToIndex = make(map[string]int)
+	for i, attr := range attrs {
+		pathToIndex[attr.Path] = i
+	}
+
+	// To cover cases 2 and 3, grab entries from the local cache
+	localPath := filepath.Join(fc.tmpPath, options.Name)
+	dirents, err := os.ReadDir(localPath)
+
+	// If the local ReadDir fails it means the directory falls under case 1.
+	// The directory will not exist locally even if it exists in the container
+	// if the directory was freshly created or no files have been updated in the directory recently.
+	if err == nil {
+		// Enumerate over the results from the local cache and update/add to attrs to return if necessary (to support case 2 and 3)
+		for _, entry := range dirents {
+			entryPath := filepath.Join(options.Name, entry.Name())
+			entryCachePath := filepath.Join(fc.tmpPath, entryPath)
+
+			info, err := os.Stat(entryCachePath) // Grab local cache attributes
+			// All directory operations are guaranteed to be synced with storage so they cannot be in a case 2 or 3 state.
+			if err == nil && !info.IsDir() {
+				idx, ok := pathToIndex[filepath.Join(options.Name, entry.Name())] // Grab the index of the corresponding storage attributes
+
+				if ok { // Case 3 (file in storage and in local cache) so update the relevant attributes
+					// Return from local cache only if file is not under download or deletion
+					// If file is under download then taking size or mod time from it will be incorrect.
+					if !fc.fileLocks.Locked(entryPath) {
+						log.Debug("FileCache::ReadDir : updating %s from local cache", entryPath)
+						attrs[idx].Size = info.Size()
+						attrs[idx].Mtime = info.ModTime()
+					}
+				} else if !fc.createEmptyFile { // Case 2 (file only in local cache) so create a new attributes and add them to the storage attributes
+					log.Debug("FileCache::ReadDir : serving %s from local cache", entryPath)
+					attr := newObjAttr(entryPath, info)
+					attrs = append(attrs, attr)
+					pathToIndex[attr.Path] = len(attrs) - 1 // append adds to the end of an array
+				}
+			}
+		}
+	} else {
+		log.Debug("FileCache::ReadDir : error fetching local attributes [%s]", err.Error())
+	}
+
+	return attrs, nil
+}
+
+// StreamDir : Add local files to the list retrieved from storage container
+func (fc *FileCache) StreamDir(options internal.StreamDirOptions) ([]*internal.ObjAttr, string, error) {
+	if err := fc.validateObjectName(options.Name); err != nil {
+		log.Err("FileCache::StreamDir : invalid path %s", options.Name)
+		return nil, "", err
+	}
+
+	attrs, token, err := fc.NextComponent().StreamDir(options)
+
+	if token == "" {
+		// This is the last set of objects retrieved from container so we need to add local files here
+		localPath := filepath.Join(fc.tmpPath, options.Name)
+		dirents, err := os.ReadDir(localPath)
+
+		if err == nil {
+			// Enumerate over the results from the local cache and add to attrs
+			for _, entry := range dirents {
+				entryPath := filepath.Join(options.Name, entry.Name())
+				entryCachePath := filepath.Join(fc.tmpPath, entryPath)
+
+				info, err := os.Stat(entryCachePath) // Grab local cache attributes
+				// If local file is not locked then only use its attributes otherwise rely on container attributes
+				if err == nil && !info.IsDir() &&
+					!fc.fileLocks.Locked(entryPath) {
+
+					// This is an overhead for streamdir for now
+					// As list is paginated we have no way to know whether this particular item exists both in local cache
+					// and container or not. So we rely on getAttr to tell if entry was cached then it exists in storage too
+					// If entry does not exists on storage then only return a local item here.
+					_, err := fc.NextComponent().GetAttr(internal.GetAttrOptions{Name: entryPath})
+					if err != nil && (err == syscall.ENOENT || os.IsNotExist(err)) {
+						log.Debug("FileCache::StreamDir : serving %s from local cache", entryPath)
+						attr := newObjAttr(entryPath, info)
+						attrs = append(attrs, attr)
+					}
+				}
+			}
+		}
+	}
+
+	return attrs, token, err
+}
+
+// IsDirEmpty: Whether or not the directory is empty
+func (fc *FileCache) IsDirEmpty(options internal.IsDirEmptyOptions) bool {
+	log.Trace("FileCache::IsDirEmpty : %s", options.Name)
+
+	if err := fc.validateObjectName(options.Name); err != nil {
+		// Fail safe: "not empty" stops callers from deleting. libfuse rejects such names first.
+		log.Err("FileCache::IsDirEmpty : invalid path %s", options.Name)
+		return false
+	}
+
+	// Check if directory is empty at remote or not, if container is not empty then return false
+	emptyAtRemote := fc.NextComponent().IsDirEmpty(options)
+	if !emptyAtRemote {
+		log.Debug("FileCache::IsDirEmpty : %s is not empty at remote", options.Name)
+		return emptyAtRemote
+	}
+
+	// Remote is empty so we need to check for the local directory
+	// While checking local directory we need to ensure that we delete all empty directories and then
+	// return the result.
+	cleanup, err := fc.deleteEmptyDirs(internal.DeleteDirOptions(options))
+	if err != nil {
+		log.Debug("FileCache::IsDirEmpty : %s failed to delete empty directories [%s]", options.Name, err.Error())
+		return false
+	}
+
+	return cleanup
+}
+
+// DeleteEmptyDirs: delete empty directories in local cache, return error if directory is not empty
+func (fc *FileCache) deleteEmptyDirs(options internal.DeleteDirOptions) (bool, error) {
+	localPath := filepath.Join(fc.tmpPath, options.Name)
+
+	log.Trace("FileCache::DeleteEmptyDirs : %s", localPath)
+
+	entries, err := os.ReadDir(localPath)
+	if err != nil {
+		if err == syscall.ENOENT || os.IsNotExist(err) {
+			return true, nil
+		}
+
+		log.Debug("FileCache::DeleteEmptyDirs : Unable to read directory %s [%s]", localPath, err.Error())
+		return false, err
+	}
+
+	for _, entry := range entries {
+		if entry.IsDir() {
+			val, err := fc.deleteEmptyDirs(internal.DeleteDirOptions{
+				Name: filepath.Join(options.Name, entry.Name()),
+			})
+			if err != nil {
+				log.Err("FileCache::deleteEmptyDirs : Unable to delete directory %s [%s]", localPath, err.Error())
+				return val, err
+			}
+		} else {
+			log.Err("FileCache::deleteEmptyDirs : Directory %s is not empty, contains file %s", localPath, entry.Name())
+			return false, fmt.Errorf("unable to delete directory %s, contains file %s", localPath, entry.Name())
+		}
+	}
+
+	if !strings.EqualFold(fc.tmpPath, localPath) {
+		err = os.Remove(localPath)
+		if err != nil {
+			return false, err
+		}
+	}
+
+	return true, nil
+}
+
+// RenameDir: Recursively invalidate the source directory and its children
+func (fc *FileCache) RenameDir(options internal.RenameDirOptions) error {
+	log.Trace("FileCache::RenameDir : src=%s, dst=%s", options.Src, options.Dst)
+
+	if err := fc.validateObjectName(options.Src); err != nil {
+		log.Err("FileCache::RenameDir : invalid src path %s", options.Src)
+		return err
+	}
+	if err := fc.validateObjectName(options.Dst); err != nil {
+		log.Err("FileCache::RenameDir : invalid dst path %s", options.Dst)
+		return err
+	}
+
+	err := fc.NextComponent().RenameDir(options)
+	if err != nil {
+		log.Err("FileCache::RenameDir : error %s [%s]", options.Src, err.Error())
+		return err
+	}
+
+	go fc.invalidateDirectory(options.Src)
+	// TLDR: Dst is guaranteed to be non-existent or empty.
+	// Note: We do not need to invalidate Dst due to the logic in our FUSE connector, see comments there.
+	return nil
+}
