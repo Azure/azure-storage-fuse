@@ -1810,6 +1810,8 @@ func (bc *BlockCache) RenameDir(options internal.RenameDirOptions) error {
 	err := bc.NextComponent().RenameDir(options)
 	if err != nil {
 		log.Err("BlockCache::RenameDir : error %s [%s]", options.Src, err.Error())
+		// A failed rename may have moved some files, so cached blocks under Src can be stale.
+		bc.invalidateDirectory(options.Src)
 		return err
 	}
 

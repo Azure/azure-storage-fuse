@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/md5"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -29,6 +30,7 @@ import (
 	"github.com/pbnjay/memory"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 )
 
@@ -2969,4 +2971,25 @@ func TestBlockCacheTestSuite(t *testing.T) {
 	_, _ = r.Read(dataBuff)
 
 	suite.Run(t, new(blockCacheTestSuite))
+}
+
+type failingRenameDir struct {
+	internal.BaseComponent
+}
+
+func (failingRenameDir) RenameDir(internal.RenameDirOptions) error {
+	return errors.New("some files moved")
+}
+
+// Cached blocks under a directory whose rename failed, possibly after moving some files, must be dropped.
+func TestBlockCacheRenameDirFailureInvalidatesSource(t *testing.T) {
+	bc := NewBlockCacheComponent().(*BlockCache)
+	bc.tmpPath = t.TempDir()
+	bc.SetNextComponent(&failingRenameDir{})
+	block := filepath.Join(bc.tmpPath, "src", "file::0")
+	require.NoError(t, os.MkdirAll(filepath.Dir(block), 0777))
+	require.NoError(t, os.WriteFile(block, []byte("data"), 0666))
+
+	require.Error(t, bc.RenameDir(internal.RenameDirOptions{Src: "src", Dst: "dst"}))
+	assert.NoFileExists(t, block)
 }

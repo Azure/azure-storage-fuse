@@ -6,6 +6,7 @@ package file_cache
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -758,6 +759,27 @@ func (suite *fileCacheTestSuite) TestRenameDir() {
 	err = suite.fileCache.RenameDir(internal.RenameDirOptions{Src: src, Dst: dst})
 	suite.assert.NoError(err)
 	suite.assert.False(suite.fileCache.policy.IsCached(src)) // Directory should not be cached
+}
+
+// Local copies under a directory whose rename failed, possibly after moving some files, must be revalidated.
+func (suite *fileCacheTestSuite) TestRenameDirFailureInvalidatesSource() {
+	defer suite.cleanupTest()
+	mockCtrl := gomock.NewController(suite.T())
+	defer mockCtrl.Finish()
+	fc, mockComponent, cachePath, cleanup := suite.setupMockFileCacheForFlush(mockCtrl)
+	defer cleanup()
+
+	local := filepath.Join(cachePath, "src", "file")
+	suite.Require().NoError(os.MkdirAll(filepath.Dir(local), 0777))
+	suite.Require().NoError(os.WriteFile(local, []byte("data"), 0666))
+	fc.policy.CacheValid(local)
+	suite.Require().True(fc.policy.IsCached(local))
+
+	options := internal.RenameDirOptions{Src: "src", Dst: "dst"}
+	mockComponent.EXPECT().RenameDir(options).Return(errors.New("some files moved"))
+	suite.assert.Error(fc.RenameDir(options))
+	fc.bgWG.Wait()
+	suite.assert.False(fc.policy.IsCached(local))
 }
 
 func (suite *fileCacheTestSuite) TestCreateFile() {

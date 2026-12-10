@@ -468,6 +468,7 @@ func (bb *BlockBlob) RenameDirectory(source string, target string) error {
 	log.Trace("BlockBlob::RenameDirectory : %s -> %s", source, target)
 
 	srcDirPresent := false
+	var firstRenameErr error
 	pager := bb.Container.NewListBlobsFlatPager(&container.ListBlobsFlatOptions{
 		Prefix: to.Ptr(filepath.Join(bb.Config.prefixPath, source) + "/"),
 	})
@@ -482,11 +483,16 @@ func (bb *BlockBlob) RenameDirectory(source string, target string) error {
 		for _, blobInfo := range listBlobResp.Segment.BlobItems {
 			srcDirPresent = true
 			srcPath := removePrefixPath(bb.Config.prefixPath, *blobInfo.Name)
-			err = bb.RenameFile(srcPath, strings.Replace(srcPath, source, target, 1), nil)
-			if err != nil {
+			if err := bb.RenameFile(srcPath, strings.Replace(srcPath, source, target, 1), nil); err != nil {
 				log.Err("BlockBlob::RenameDirectory : Failed to rename file %s [%s]", srcPath, err.Error())
+				if firstRenameErr == nil {
+					firstRenameErr = fmt.Errorf("rename file %s: %w", srcPath, err)
+				}
 			}
 		}
+	}
+	if firstRenameErr != nil {
+		return firstRenameErr
 	}
 
 	// To rename source marker blob check its properties before calling rename on it.

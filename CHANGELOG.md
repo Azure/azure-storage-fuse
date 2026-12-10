@@ -21,6 +21,7 @@ This release includes all changes of [2.5.7-preview.1](https://github.com/Azure/
 - Fix `file_cache` unmounts hanging when the cache validation queue fills up during shutdown, wait for in-flight directory cache invalidations before stopping the eviction policy, and avoid a panic on config reload when `file_cache` is not configured. ([PR #2542](https://github.com/Azure/azure-storage-fuse/pull/2542))
 - Fix `truncate` with `block_cache` of a file whose blob has no committed blocks, such as a blob uploaded with a single Put Blob request. Extending such a file now keeps its content and adds zeros after it, and shrinking it no longer fails. ([PR #2519](https://github.com/Azure/azure-storage-fuse/pull/2519))
 - Fix renaming a file on a flat namespace (non-HNS) account when the server-side copy to the destination fails, is aborted, or its status can not be read. The rename now returns an error and keeps the source file. ([PR #2519](https://github.com/Azure/azure-storage-fuse/pull/2519))
+- On flat namespace accounts, renaming a directory returns an error if any file fails to move, rather than reporting a partial move as success. Already moved files are not rolled back.
 
 **Other Changes**
 
