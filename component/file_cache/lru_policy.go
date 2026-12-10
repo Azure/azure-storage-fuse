@@ -6,7 +6,7 @@ package file_cache
 import (
 	"errors"
 	"io/fs"
-	"strings"
+	"path/filepath"
 	"sync"
 	"time"
 
@@ -495,19 +495,15 @@ func (p *lruPolicy) deleteExpiredNodes() {
 func (p *lruPolicy) deleteItem(name string) bool {
 	log.Trace("lruPolicy::deleteItem : Deleting %s", name)
 
-	azPath := strings.TrimPrefix(name, p.tmpPath)
-	if azPath == "" {
-		log.Err("lruPolicy::DeleteItem : Empty file name formed name : %s, tmpPath : %s", name, p.tmpPath)
+	// Delete only files below the cache directory, never the directory itself.
+	if !filepath.IsLocal(name) || filepath.Clean(name) == "." {
+		log.Err("lruPolicy::DeleteItem : invalid file name [%s]", name)
 		return true
 	}
 
-	if azPath[0] == '/' {
-		azPath = azPath[1:]
-	}
-
-	flock := p.fileLocks.Get(azPath)
+	flock := p.fileLocks.Get(name)
 	if !flock.TryLock() {
-		log.Debug("lruPolicy::DeleteItem : File is busy %s", azPath)
+		log.Debug("lruPolicy::DeleteItem : File is busy %s", name)
 		return false
 	}
 	defer flock.Unlock()
@@ -520,9 +516,10 @@ func (p *lruPolicy) deleteItem(name string) bool {
 	}
 
 	// There are no open handles for this file so its safe to remove this
-	err := deleteFile(name)
+	localPath := filepath.Join(p.tmpPath, name)
+	err := deleteFile(localPath)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		log.Err("lruPolicy::DeleteItem : failed to delete local file %s [%s]", name, err.Error())
+		log.Err("lruPolicy::DeleteItem : failed to delete local file %s [%s]", localPath, err.Error())
 	}
 
 	// File was deleted so try clearing its parent directory

@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"math"
 	"os"
-	"path/filepath"
 	"sync"
 	"syscall"
 
@@ -186,8 +185,7 @@ func (fc *FileCache) FileUsed(name string) error {
 		return err
 	}
 	// Mark the file as recently used in the cache policy
-	localPath := filepath.Join(fc.tmpPath, name)
-	fc.policy.CacheValid(localPath)
+	fc.policy.CacheValid(name)
 	return nil
 }
 

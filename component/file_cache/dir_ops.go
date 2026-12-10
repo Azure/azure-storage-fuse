@@ -44,7 +44,9 @@ func (fc *FileCache) invalidateDirectory(name string) {
 		if err == nil && d != nil {
 			log.Debug("FileCache::invalidateDirectory : %s (%v) getting removed from cache", path, d.IsDir())
 			if !d.IsDir() {
-				fc.policy.CachePurge(path)
+				if fileName, relErr := filepath.Rel(fc.tmpPath, path); relErr == nil {
+					fc.policy.CachePurge(fileName)
+				}
 			} else {
 				_ = deleteFile(path)
 			}

@@ -678,7 +678,7 @@ func (suite *fileCacheTestSuite) TestFileUsed() {
 	defer suite.cleanupTest()
 	err := suite.fileCache.FileUsed("temp")
 	suite.assert.NoError(err)
-	suite.fileCache.policy.IsCached("temp")
+	suite.assert.True(suite.fileCache.policy.IsCached("temp"))
 }
 
 // File cache does not have CreateDir Method implemented hence results are undefined here
@@ -1089,7 +1089,7 @@ func (suite *fileCacheTestSuite) TestCloseFileTimeout() {
 	// CloseFile
 	err := suite.fileCache.ReleaseFile(internal.ReleaseFileOptions{Handle: handle})
 	suite.assert.NoError(err)
-	suite.assert.False(suite.fileCache.policy.IsCached(path)) // File should be invalidated
+	suite.assert.True(suite.fileCache.policy.IsCached(path)) // File stays cached until the timeout expires
 
 	// File should be in cache
 	_, err = os.Stat(suite.cache_path + "/" + path)
@@ -2344,7 +2344,7 @@ func (suite *fileCacheTestSuite) TestConcurrentCloseRenamePurge() {
 
 	// Queue a backlog first so cleanup is still busy when the burst of closes and renames starts.
 	for i := 0; i < 1000; i++ {
-		fc.policy.CachePurge(filepath.Join(suite.cache_path, fmt.Sprintf("unused-%d", i)))
+		fc.policy.CachePurge(fmt.Sprintf("unused-%d", i))
 	}
 
 	start := make(chan struct{})

@@ -175,24 +175,40 @@ func (suite *lruPolicyTestSuite) TestQueuedHitDoesNotRestorePurgedFile() {
 func (suite *lruPolicyTestSuite) TestPurgeRetriesBusyFile() {
 	defer suite.cleanupTest()
 
-	name := filepath.Join(suite.cachePath, "busy")
-	suite.Require().NoError(os.WriteFile(name, []byte("content"), 0600))
+	name := filepath.Join("dir", "busy")
+	path := filepath.Join(suite.cachePath, name)
+	suite.Require().NoError(os.Mkdir(filepath.Dir(path), 0777))
+	suite.Require().NoError(os.WriteFile(path, []byte("content"), 0600))
 
-	flock := suite.policy.fileLocks.Get("busy")
+	flock := suite.policy.fileLocks.Get(name)
 	flock.Lock()
 	suite.False(suite.policy.deleteItem(name), "deleteItem must not wait for a busy file lock")
 
 	suite.policy.CachePurge(name)
 	suite.Never(func() bool {
-		_, err := os.Stat(name)
+		_, err := os.Stat(path)
 		return os.IsNotExist(err)
 	}, 300*time.Millisecond, 10*time.Millisecond)
 
 	flock.Unlock()
 	suite.Eventually(func() bool {
-		_, err := os.Stat(name)
+		_, err := os.Stat(path)
 		return os.IsNotExist(err)
 	}, 5*time.Second, 10*time.Millisecond)
+}
+
+// deleteItem must never delete the cache directory itself or anything outside it.
+func (suite *lruPolicyTestSuite) TestDeleteItemStaysInCacheDir() {
+	defer suite.cleanupTest()
+
+	outside := filepath.Join(filepath.Dir(suite.cachePath), "outside")
+	suite.Require().NoError(os.WriteFile(outside, []byte("content"), 0600))
+
+	for _, name := range []string{"", ".", "dir/..", "../outside"} {
+		suite.True(suite.policy.deleteItem(name), name)
+	}
+	suite.DirExists(suite.cachePath)
+	suite.FileExists(outside)
 }
 
 // A busy file must wait for the retry timer instead of being retried on every new cleanup request.
@@ -215,7 +231,7 @@ func (suite *lruPolicyTestSuite) TestNewPurgesDoNotRetryBusyFile() {
 	purgeAndWait := func(name string) {
 		path := filepath.Join(suite.cachePath, name)
 		suite.Require().NoError(os.WriteFile(path, []byte("content"), 0600))
-		suite.policy.CachePurge(path)
+		suite.policy.CachePurge(name)
 		suite.Require().Eventually(func() bool {
 			_, err := os.Stat(path)
 			return os.IsNotExist(err)
@@ -226,7 +242,7 @@ func (suite *lruPolicyTestSuite) TestNewPurgesDoNotRetryBusyFile() {
 	suite.Require().NoError(os.WriteFile(busy, []byte("content"), 0600))
 	flock := suite.policy.fileLocks.Get("busy")
 	flock.Lock()
-	suite.policy.CachePurge(busy)
+	suite.policy.CachePurge("busy")
 	// The worker handles one batch at a time, so once two later requests are done it has tried the busy file.
 	purgeAndWait("first")
 	purgeAndWait("second")
@@ -340,22 +356,21 @@ func (suite *lruPolicyTestSuite) TestPartialEvictionKeepsListLinked() {
 		fileLocks:     &common.LockMap{},
 	})
 	p := suite.policy
-	path := func(name string) string { return filepath.Join(suite.cachePath, name) }
 
 	for _, name := range []string{"a", "b", "c", "d"} {
-		p.CacheValid(path(name))
+		p.CacheValid(name)
 	}
 	// Expire all four files, then evict only the two newest because max-eviction is 2.
 	p.updateMarker()
 	p.updateMarker()
 	p.deleteExpiredNodes()
-	suite.Equal([]string{"__", "##", path("b"), path("a")}, suite.listNodes())
+	suite.Equal([]string{"__", "##", "b", "a"}, suite.listNodes())
 
-	p.cacheValidate(path("b"))
-	suite.Equal([]string{path("b"), "__", "##", path("a")}, suite.listNodes())
+	p.cacheValidate("b")
+	suite.Equal([]string{"b", "__", "##", "a"}, suite.listNodes())
 
-	p.removeNode(path("a"))
-	suite.Equal([]string{path("b"), "__", "##"}, suite.listNodes())
+	p.removeNode("a")
+	suite.Equal([]string{"b", "__", "##"}, suite.listNodes())
 }
 
 func (suite *lruPolicyTestSuite) TestShutdownPolicyIdempotent() {
@@ -381,15 +396,15 @@ func (suite *lruPolicyTestSuite) TestShutdownDoesNotHangWhenValidateQueueFull() 
 	defer suite.cleanupTest()
 
 	p := suite.policy
-	busyPath := filepath.Join(suite.cachePath, "busy")
-	suite.Require().NoError(os.WriteFile(busyPath, []byte("content"), 0600))
+	const busy = "busy"
+	suite.Require().NoError(os.WriteFile(filepath.Join(suite.cachePath, busy), []byte("content"), 0600))
 
-	flock := p.fileLocks.Get("busy")
+	flock := p.fileLocks.Get(busy)
 	flock.Inc()
 	defer flock.Dec()
 
-	// Ensure busyPath is already in nodeMap so CacheValid takes the validateChan path.
-	p.cacheValidate(busyPath)
+	// Ensure busy is already in nodeMap so CacheValid takes the validateChan path.
+	p.cacheValidate(busy)
 
 	// Hold purgeLock while waking clearCache so clearCache enters the purge branch and waits
 	// at takePurges() before ShutdownPolicy closes done.
@@ -399,7 +414,7 @@ func (suite *lruPolicyTestSuite) TestShutdownDoesNotHangWhenValidateQueueFull() 
 		unlockOnce.Do(p.purgeLock.Unlock)
 	}
 	defer unlockPurge()
-	p.purgePending[busyPath] = struct{}{}
+	p.purgePending[busy] = struct{}{}
 	p.purgeSignal <- struct{}{}
 	suite.Require().Eventually(func() bool {
 		return len(p.purgeSignal) == 0
@@ -428,7 +443,7 @@ func (suite *lruPolicyTestSuite) TestShutdownDoesNotHangWhenValidateQueueFull() 
 		defer fillWG.Done()
 		for {
 			select {
-			case p.validateChan <- busyPath:
+			case p.validateChan <- busy:
 			case <-stopFill:
 				return
 			}
