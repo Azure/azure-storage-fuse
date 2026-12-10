@@ -22,6 +22,7 @@ This release includes all changes of [2.5.7-preview.1](https://github.com/Azure/
 - Fix `truncate` with `block_cache` of a file whose blob has no committed blocks, such as a blob uploaded with a single Put Blob request. Extending such a file now keeps its content and adds zeros after it, and shrinking it no longer fails. ([PR #2550](https://github.com/Azure/azure-storage-fuse/pull/2550))
 - Fix renaming a file on a flat namespace (non-HNS) account when the server-side copy to the destination fails, is aborted, or its status can not be read. The rename now returns an error and keeps the source file. ([PR #2550](https://github.com/Azure/azure-storage-fuse/pull/2550))
 - On flat namespace accounts, renaming a directory returns an error if any file fails to move, rather than reporting a partial move as success. Already moved files are not rolled back. ([PR #2550](https://github.com/Azure/azure-storage-fuse/pull/2550))
+- On flat namespace accounts, renaming over an existing file leaves its contents readable until BlobFuse commits the replacement. A transfer that fails before publication leaves the existing file intact. ([PR #2551](https://github.com/Azure/azure-storage-fuse/pull/2551))
 
 **Other Changes**
 

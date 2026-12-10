@@ -314,12 +314,19 @@ func (bb *BlockBlob) CreateLink(source string, target string) error {
 }
 
 // DeleteFile : Delete a blob in the container/virtual directory
-func (bb *BlockBlob) DeleteFile(name string) (err error) {
+func (bb *BlockBlob) DeleteFile(name string) error {
+	return bb.deleteFile(name, nil)
+}
+
+func (bb *BlockBlob) deleteFile(name string, etag *azcore.ETag) error {
 	log.Trace("BlockBlob::DeleteFile : name %s", name)
 
 	blobClient := bb.Container.NewBlobClient(filepath.Join(bb.Config.prefixPath, name))
-	_, err = blobClient.Delete(context.Background(), &blob.DeleteOptions{
+	_, err := blobClient.Delete(context.Background(), &blob.DeleteOptions{
 		DeleteSnapshots: to.Ptr(blob.DeleteSnapshotsOptionTypeInclude),
+		AccessConditions: &blob.AccessConditions{
+			ModifiedAccessConditions: &blob.ModifiedAccessConditions{IfMatch: etag},
+		},
 	})
 	if err != nil {
 		serr := storeBlobErrToErr(err)
@@ -359,57 +366,81 @@ func (bb *BlockBlob) DeleteDirectory(name string) (err error) {
 // Copy the LMT to the src attr if the copy is success.
 // https://learn.microsoft.com/en-us/rest/api/storageservices/copy-blob?tabs=microsoft-entra-id
 func (bb *BlockBlob) RenameFile(source string, target string, srcAttr *internal.ObjAttr) error {
+	return bb.renameFile(source, target, srcAttr, nil)
+}
+
+// renameFile renames source to target. srcETag, when known from a listing, saves reading the source properties
+// in the common case of a target that does not exist.
+func (bb *BlockBlob) renameFile(source string, target string, srcAttr *internal.ObjAttr, srcETag *azcore.ETag) error {
 	log.Trace("BlockBlob::RenameFile : %s -> %s", source, target)
 
-	blobClient := bb.Container.NewBlockBlobClient(filepath.Join(bb.Config.prefixPath, source))
-	newBlobClient := bb.Container.NewBlockBlobClient(filepath.Join(bb.Config.prefixPath, target))
+	ctx := context.Background()
+	src := bb.Container.NewBlockBlobClient(filepath.Join(bb.Config.prefixPath, source))
+	dst := bb.Container.NewBlockBlobClient(filepath.Join(bb.Config.prefixPath, target))
+	if src.URL() == dst.URL() {
+		return nil
+	}
+	if srcETag == nil {
+		props, err := src.GetProperties(ctx, &blob.GetPropertiesOptions{CPKInfo: bb.blobCPKOpt})
+		if err != nil {
+			log.Err("BlockBlob::RenameFile : Failed to read source %s [%s]", source, err.Error())
+			if storeBlobErrToErr(err) == ErrFileNotFound {
+				return syscall.ENOENT
+			}
+			return err
+		}
+		if props.ETag == nil {
+			log.Err("BlockBlob::RenameFile : Missing source ETag for %s", source)
+			return fmt.Errorf("missing source ETag for %s", source)
+		}
+		srcETag = props.ETag
+	}
 
-	// not specifying source blob metadata, since passing empty metadata headers copies
-	// the source blob metadata to destination blob
-	copyResponse, err := newBlobClient.StartCopyFromURL(context.Background(), blobClient.URL(), &blob.StartCopyFromURLOptions{
-		Tier: bb.Config.defaultTier,
+	// Most targets do not exist, so try the copy that cannot overwrite one before looking for it.
+	var dstLMT *time.Time
+	var dstETag string
+	response, err := dst.StartCopyFromURL(ctx, src.URL(), &blob.StartCopyFromURLOptions{
+		Tier:                           bb.Config.defaultTier,
+		SourceModifiedAccessConditions: &blob.SourceModifiedAccessConditions{SourceIfMatch: srcETag},
+		AccessConditions: &blob.AccessConditions{
+			ModifiedAccessConditions: &blob.ModifiedAccessConditions{IfNoneMatch: to.Ptr(azcore.ETagAny)},
+		},
 	})
-
+	switch {
+	case err == nil:
+		dstLMT, dstETag, err = bb.waitForCopy(dst, target, &response)
+	case bloberror.HasCode(err, bloberror.BlobAlreadyExists, bloberror.ConditionNotMet, bloberror.TargetConditionNotMet):
+		dstLMT, dstETag, srcETag, err = bb.replaceExisting(ctx, src, dst)
+	}
 	if err != nil {
-		serr := storeBlobErrToErr(err)
-		if serr == ErrFileNotFound {
-			//Ideally this case doesn't hit as we are checking for the existence of src
-			//before making the call for RenameFile
-			log.Err("BlockBlob::RenameFile : Src Blob doesn't Exist %s [%s]", source, err.Error())
+		log.Err("BlockBlob::RenameFile : Failed to copy %s to %s [%s]", source, target, err.Error())
+		if storeBlobErrToErr(err) == ErrFileNotFound {
 			return syscall.ENOENT
 		}
-		log.Err("BlockBlob::RenameFile : Failed to start copy of file %s [%s]", source, err.Error())
 		return err
 	}
-
-	dstLMT, dstETag, err := bb.waitForCopy(newBlobClient, target, &copyResponse)
-	if err != nil {
-		// The source is kept, so a rename whose copy did not succeed fails without losing data.
-		log.Err("BlockBlob::RenameFile : Failed to copy %s to %s [%s]", source, target, err.Error())
-		return err
-	}
-
-	if dstLMT != nil {
-		modifyLMTandEtag(srcAttr, dstLMT, dstETag)
-	}
-
-	log.Trace("BlockBlob::RenameFile : %s -> %s done", source, target)
 
 	// Copy of the file is done so now delete the older file
-	err = bb.DeleteFile(source)
+	err = bb.deleteFile(source, srcETag)
 	for retry := 0; retry < 3 && err == syscall.ENOENT; retry++ {
 		// Sometimes backend is able to copy source file to destination but when we try to delete the
 		// source files it returns back with ENOENT. If file was just created on backend it might happen
 		// that it has not been synced yet at all layers and hence delete is not able to find the source file
 		log.Trace("BlockBlob::RenameFile : %s -> %s, unable to find source. Retrying %d", source, target, retry)
 		time.Sleep(1 * time.Second)
-		err = bb.DeleteFile(source)
+		err = bb.deleteFile(source, srcETag)
 	}
 
 	if err == syscall.ENOENT {
 		// Even after 3 retries, 1 second apart if server returns 404 then source file no longer
 		// exists on the backend and its safe to assume rename was successful
 		err = nil
+	}
+	if err == nil {
+		if dstLMT != nil {
+			modifyLMTandEtag(srcAttr, dstLMT, dstETag)
+		}
+		log.Trace("BlockBlob::RenameFile : %s -> %s done", source, target)
 	}
 
 	return err
@@ -434,8 +465,8 @@ func (bb *BlockBlob) waitForCopy(dst *blockblob.Client, name string, copyRespons
 			return nil, "", fmt.Errorf("failed to get the status of the copy to %s: %w", name, err)
 		}
 
-		if copyResponse.CopyID != nil && prop.CopyID != nil && *prop.CopyID != *copyResponse.CopyID {
-			return nil, "", fmt.Errorf("copy to %s was replaced by another copy", name)
+		if copyResponse.CopyID == nil || prop.CopyID == nil || *prop.CopyID != *copyResponse.CopyID {
+			return nil, "", fmt.Errorf("could not verify the identity of the copy to %s", name)
 		}
 
 		status, lmt, etag = prop.CopyStatus, prop.LastModified, prop.ETag
@@ -447,7 +478,7 @@ func (bb *BlockBlob) waitForCopy(dst *blockblob.Client, name string, copyRespons
 
 	if *status != blob.CopyStatusTypeSuccess {
 		// The destination does not hold a valid copy, remove it unless it changed since.
-		if etag != nil {
+		if etag != nil && (*status == blob.CopyStatusTypeFailed || *status == blob.CopyStatusTypeAborted) {
 			_, err := dst.Delete(context.Background(), &blob.DeleteOptions{
 				AccessConditions: &blob.AccessConditions{
 					ModifiedAccessConditions: &blob.ModifiedAccessConditions{IfMatch: etag},
@@ -483,7 +514,11 @@ func (bb *BlockBlob) RenameDirectory(source string, target string) error {
 		for _, blobInfo := range listBlobResp.Segment.BlobItems {
 			srcDirPresent = true
 			srcPath := removePrefixPath(bb.Config.prefixPath, *blobInfo.Name)
-			if err := bb.RenameFile(srcPath, strings.Replace(srcPath, source, target, 1), nil); err != nil {
+			var srcETag *azcore.ETag
+			if blobInfo.Properties != nil {
+				srcETag = blobInfo.Properties.ETag
+			}
+			if err := bb.renameFile(srcPath, strings.Replace(srcPath, source, target, 1), nil, srcETag); err != nil {
 				log.Err("BlockBlob::RenameDirectory : Failed to rename file %s [%s]", srcPath, err.Error())
 				if firstRenameErr == nil {
 					firstRenameErr = fmt.Errorf("rename file %s: %w", srcPath, err)
