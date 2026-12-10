@@ -424,7 +424,41 @@ func (suite *fileCacheTestSuite) TestDeleteDir() {
 	suite.assert.False(suite.fileCache.policy.IsCached(dir)) // Directory should not be cached
 }
 
-// TODO: Test Deleting a directory that has a file in the file cache
+func (suite *fileCacheTestSuite) TestDirectoryOperationsPurgeObjectNames() {
+	for _, operation := range []string{"delete", "rename"} {
+		suite.Run(operation, func() {
+			cfg := fmt.Sprintf("file_cache:\n  path: %s\n  offload-io: true\n  timeout-sec: 3600\n\nloopbackfs:\n  path: %s",
+				suite.cache_path, suite.fake_storage_path)
+			suite.setupTestHelper(cfg)
+			defer suite.cleanupTest()
+
+			for _, dir := range []string{"dir", "dir/sub"} {
+				suite.Require().NoError(suite.fileCache.CreateDir(internal.CreateDirOptions{Name: dir, Mode: 0755}))
+			}
+			const name = "dir/sub/file"
+			handle, err := suite.fileCache.CreateFile(internal.CreateFileOptions{Name: name, Mode: 0600})
+			suite.Require().NoError(err)
+			suite.Require().NoError(suite.fileCache.ReleaseFile(internal.ReleaseFileOptions{Handle: handle}))
+			suite.Require().True(suite.fileCache.policy.IsCached(name))
+			path := filepath.Join(suite.cache_path, name)
+			suite.Require().FileExists(path)
+
+			if operation == "delete" {
+				suite.Require().NoError(suite.loopback.DeleteFile(internal.DeleteFileOptions{Name: name}))
+				suite.Require().NoError(suite.loopback.DeleteDir(internal.DeleteDirOptions{Name: "dir/sub"}))
+				err = suite.fileCache.DeleteDir(internal.DeleteDirOptions{Name: "dir"})
+			} else {
+				err = suite.fileCache.RenameDir(internal.RenameDirOptions{Src: "dir", Dst: "renamed"})
+			}
+			suite.Require().NoError(err)
+
+			suite.Eventually(func() bool {
+				_, err := os.Stat(path)
+				return !suite.fileCache.policy.IsCached(name) && os.IsNotExist(err)
+			}, 5*time.Second, time.Millisecond)
+		})
+	}
+}
 
 func (suite *fileCacheTestSuite) TestReadDirCase1() {
 	defer suite.cleanupTest()
@@ -2034,19 +2068,16 @@ func (suite *fileCacheTestSuite) TestRenameFileInCache() {
 	}, 5*time.Second, 10*time.Millisecond)
 }
 
-// TestValidateObjectName exercises the containment guard directly, covering
-// names that stay within the cache root, names that escape it, and names
-// containing a backslash.
+// TestValidateObjectName checks containment and canonical names, so policy and lock keys agree.
 func (suite *fileCacheTestSuite) TestValidateObjectName() {
 	defer suite.cleanupTest()
 
-	// Names that stay within the cache root must be accepted.
+	// Canonical names within the cache root must be accepted.
 	validNames := []string{
 		"",
 		"file",
 		"dir/file",
 		"a/b/c/file.txt",
-		"a/./b",
 		"a..b",
 		"..file",
 	}
@@ -2054,8 +2085,7 @@ func (suite *fileCacheTestSuite) TestValidateObjectName() {
 		suite.assert.NoError(suite.fileCache.validateObjectName(name), "expected %q to be valid", name)
 	}
 
-	// Names that escape or leave and re-enter the cache root are invalid. So are names with a
-	// backslash, which Azure Storage treats as '/'.
+	// Reject aliases as well as escaping paths and backslashes, which Azure treats as '/'.
 	invalidNames := []string{
 		"..",
 		"../file",
@@ -2067,6 +2097,11 @@ func (suite *fileCacheTestSuite) TestValidateObjectName() {
 		`../dir\file`,
 		`..\..\etc\crontab`,
 		`dir\file`,
+		"./file",
+		"a/./b",
+		"dir//file",
+		"dir/file/",
+		"dir/../file",
 	}
 	for _, name := range invalidNames {
 		suite.assert.Equal(syscall.EINVAL, suite.fileCache.validateObjectName(name), "expected %q to be rejected", name)
@@ -2125,6 +2160,11 @@ func (suite *fileCacheTestSuite) TestFileCachePathTraversalRejected() {
 		"../" + filepath.Base(suite.cache_path) + "/file",
 		"/absolute",
 		`../dir\file`,
+		"./file",
+		"dir/./file",
+		"dir//file",
+		"dir/file/",
+		"dir/../file",
 	}
 
 	for _, name := range escapingNames {

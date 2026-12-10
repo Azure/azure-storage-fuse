@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"path/filepath"
 	"sync"
 	"syscall"
 
@@ -172,9 +173,9 @@ func (fc *FileCache) logCacheReuse() {
 	log.Crit("FileCache::Start : reusing non-empty cache directory [%s]", fc.tmpPath)
 }
 
-// validateObjectName rejects names that would resolve outside the cache directory.
+// validateObjectName requires canonical names so file locks and cache policy keys agree.
 func (fc *FileCache) validateObjectName(name string) error {
-	if !common.IsValidObjectName(name) {
+	if !common.IsValidObjectName(name) || (name != "" && filepath.Clean(name) != name) {
 		return syscall.EINVAL
 	}
 	return nil
@@ -182,6 +183,7 @@ func (fc *FileCache) validateObjectName(name string) error {
 
 func (fc *FileCache) FileUsed(name string) error {
 	if err := fc.validateObjectName(name); err != nil {
+		log.Err("FileCache::FileUsed : invalid path %s", name)
 		return err
 	}
 	// Mark the file as recently used in the cache policy

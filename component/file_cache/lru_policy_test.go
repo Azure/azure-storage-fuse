@@ -164,12 +164,43 @@ func (suite *lruPolicyTestSuite) TestCachePurge() {
 func (suite *lruPolicyTestSuite) TestQueuedHitDoesNotRestorePurgedFile() {
 	defer suite.cleanupTest()
 
-	suite.policy.CacheValid("temp")
-	suite.policy.CachePurge("temp")
-	suite.policy.refresh("temp") // the queued hit is handled after the purge
+	p := suite.policy
+	suite.Require().NoError(p.ShutdownPolicy())
+	p.done = make(chan struct{})
+	p.stopOnce = sync.Once{}
 
-	suite.False(suite.policy.IsCached("temp"))
+	p.CacheValid("temp")
+	p.CacheValid("temp")
+	suite.Require().Len(p.validateChan, 1)
+	p.CachePurge("temp")
+
+	p.wg.Add(1)
+	go p.asyncCacheValid()
+	suite.Require().Eventually(func() bool {
+		return len(p.validateChan) == 0
+	}, 5*time.Second, time.Millisecond)
+	suite.Require().NoError(p.ShutdownPolicy())
+
+	suite.False(p.IsCached("temp"))
 	suite.NotContains(suite.listNodes(), "temp")
+}
+
+func (suite *lruPolicyTestSuite) TestStaleNodeDoesNotReplaceCurrentEntry() {
+	defer suite.cleanupTest()
+
+	p := suite.policy
+	p.cacheValidate("temp")
+	stale, found := p.nodeMap.Load("temp")
+	suite.Require().True(found)
+	p.removeNode("temp")
+	p.cacheValidate("temp")
+	current, found := p.nodeMap.Load("temp")
+	suite.Require().True(found)
+
+	p.moveToFront(stale.(*lruNode))
+
+	suite.Same(current, p.head)
+	suite.Equal([]string{"temp", "__", "##"}, suite.listNodes())
 }
 
 func (suite *lruPolicyTestSuite) TestPurgeRetriesBusyFile() {
