@@ -62,29 +62,45 @@ func (s *localStore) createFile(name string, flag int, perm fs.FileMode) (*os.Fi
 	return os.OpenFile(path, flag, perm)
 }
 
-// openForUpload opens the named file for reading. If the file's mode doesn't allow that, it adds read
-// permission until the file is open.
-func (s *localStore) openForUpload(name string) (*os.File, error) {
+// openForUpload keeps temporary read permission until the returned cleanup runs after upload.
+// This preserves reads on NFS and the final ctime update at upload completion.
+func (s *localStore) openForUpload(name string) (*os.File, func(), error) {
+	return s.openForUploadWith(name, os.Open)
+}
+
+func (s *localStore) openForUploadWith(name string, open func(string) (*os.File, error)) (*os.File, func(), error) {
 	path := s.path(name)
-	f, err := os.Open(path)
+	f, err := open(path)
+	if err == nil {
+		return f, func() { _ = f.Close() }, nil
+	}
 	if !errors.Is(err, fs.ErrPermission) {
-		return f, err
+		return nil, nil, err
 	}
 
 	info, statErr := os.Stat(path)
 	if statErr != nil {
-		return nil, err
+		return nil, nil, statErr
 	}
 	if chmodErr := os.Chmod(path, info.Mode()|0444); chmodErr != nil {
-		return nil, err
+		return nil, nil, chmodErr
 	}
 	log.Info("localStore::openForUpload : read mode added to file %s", name)
 
-	f, err = os.Open(path)
-	if chmodErr := os.Chmod(path, info.Mode()); chmodErr != nil {
-		log.Err("localStore::openForUpload : failed to remove read mode from file %s [%s]", name, chmodErr.Error())
+	restoreMode := func() {
+		if chmodErr := os.Chmod(path, info.Mode()); chmodErr != nil {
+			log.Err("localStore::openForUpload : failed to remove read mode from file %s [%s]", name, chmodErr.Error())
+		}
 	}
-	return f, err
+	f, err = open(path)
+	if err != nil {
+		restoreMode()
+		return nil, nil, err
+	}
+	return f, func() {
+		_ = f.Close()
+		restoreMode()
+	}, nil
 }
 
 func (s *localStore) chmod(name string, mode fs.FileMode) error {

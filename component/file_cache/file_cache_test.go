@@ -1398,6 +1398,59 @@ func (suite *fileCacheTestSuite) TestFlushFile() {
 	suite.assert.Equal(data, d)
 }
 
+func (suite *fileCacheTestSuite) TestFlushFileRestoresUploadMode() {
+	for _, tc := range []struct {
+		name      string
+		uploadErr error
+	}{
+		{name: "success"},
+		{name: "failure", uploadErr: syscall.EIO},
+	} {
+		suite.Run(tc.name, func() {
+			mockCtrl := gomock.NewController(suite.T())
+			defer mockCtrl.Finish()
+			fc, mockComponent, cachePath, cleanup := suite.setupMockFileCacheForFlush(mockCtrl)
+			defer cleanup()
+
+			const name = "upload"
+			handle := suite.createFileForFlush(fc, name)
+			defer handle.GetFileObject().Close()
+			_, err := fc.WriteFile(&internal.WriteFileOptions{Handle: handle, Data: []byte("data")})
+			suite.Require().NoError(err)
+			path := filepath.Join(cachePath, name)
+			suite.Require().NoError(os.Chmod(path, 0200))
+
+			ordinary, err := os.Open(path)
+			if err == nil {
+				suite.Require().NoError(ordinary.Close())
+				suite.T().Skip("ordinary open succeeded; permission fallback cannot be exercised")
+			}
+			suite.Require().ErrorIs(err, fs.ErrPermission)
+
+			mockComponent.EXPECT().CopyFromFile(gomock.Any()).DoAndReturn(func(opts internal.CopyFromFileOptions) error {
+				info, err := opts.File.Stat()
+				suite.Require().NoError(err)
+				suite.Equal(fs.FileMode(0644), info.Mode().Perm(), "read permission must remain during upload")
+				data, err := io.ReadAll(opts.File)
+				suite.NoError(err)
+				suite.Equal("data", string(data))
+				return tc.uploadErr
+			})
+
+			err = fc.FlushFile(internal.FlushFileOptions{Handle: handle})
+			if tc.uploadErr != nil {
+				suite.ErrorIs(err, tc.uploadErr)
+			} else {
+				suite.NoError(err)
+			}
+			info, err := os.Stat(path)
+			suite.Require().NoError(err)
+			suite.Equal(fs.FileMode(0200), info.Mode().Perm())
+			suite.Equal(tc.uploadErr != nil, handle.Dirty())
+		})
+	}
+}
+
 func (suite *fileCacheTestSuite) TestFlushFileErrorBadFd() {
 	defer suite.cleanupTest()
 	// Setup

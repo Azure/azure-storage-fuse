@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 
 	"github.com/Azure/azure-storage-fuse/v2/common"
@@ -31,22 +32,57 @@ func (suite *localStoreTestSuite) TestDeleteMissingFile() {
 	suite.NoError(suite.store.deleteFile("missing"))
 }
 
-// openForUpload must open a file whose mode denies reading, and restore the mode before it returns.
 func (suite *localStoreTestSuite) TestOpenForUploadRestoresMode() {
 	path := filepath.Join(suite.store.dir, "file")
 	suite.Require().NoError(os.WriteFile(path, []byte("data"), 0200))
 
-	f, err := suite.store.openForUpload("file")
+	ordinary, err := os.Open(path)
+	if err == nil {
+		suite.Require().NoError(ordinary.Close())
+		suite.T().Skip("ordinary open succeeded; permission fallback cannot be exercised")
+	}
+	suite.Require().ErrorIs(err, fs.ErrPermission)
+
+	f, finishUpload, err := suite.store.openForUpload("file")
 	suite.Require().NoError(err)
 	defer f.Close()
 
 	info, err := os.Stat(path)
 	suite.Require().NoError(err)
-	suite.Equal(fs.FileMode(0200), info.Mode().Perm())
+	suite.Equal(fs.FileMode(0644), info.Mode().Perm())
 
 	data, err := io.ReadAll(f)
 	suite.NoError(err)
 	suite.Equal("data", string(data))
+
+	finishUpload()
+	info, err = os.Stat(path)
+	suite.Require().NoError(err)
+	suite.Equal(fs.FileMode(0200), info.Mode().Perm())
+}
+
+func (suite *localStoreTestSuite) TestOpenForUploadRestoresModeOnReopenFailure() {
+	path := filepath.Join(suite.store.dir, "file")
+	suite.Require().NoError(os.WriteFile(path, []byte("data"), 0200))
+
+	attempts := 0
+	f, finishUpload, err := suite.store.openForUploadWith("file", func(path string) (*os.File, error) {
+		attempts++
+		if attempts == 1 {
+			return nil, &os.PathError{Op: "open", Path: path, Err: syscall.EACCES}
+		}
+		info, err := os.Stat(path)
+		suite.Require().NoError(err)
+		suite.Equal(fs.FileMode(0644), info.Mode().Perm())
+		return nil, &os.PathError{Op: "open", Path: path, Err: syscall.EMFILE}
+	})
+	suite.ErrorIs(err, syscall.EMFILE)
+	suite.Nil(f)
+	suite.Nil(finishUpload)
+
+	info, err := os.Stat(path)
+	suite.Require().NoError(err)
+	suite.Equal(fs.FileMode(0200), info.Mode().Perm())
 }
 
 func (suite *localStoreTestSuite) TestWalkPassesObjectNames() {
