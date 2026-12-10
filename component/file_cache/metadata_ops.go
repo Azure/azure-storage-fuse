@@ -66,10 +66,11 @@ func (fc *FileCache) DeleteFile(options internal.DeleteFileOptions) error {
 		return err
 	}
 
-	err = fc.local.deleteFile(options.Name)
+	err = entry.deleteLocalCopy(fc.local)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		log.Err("FileCache::DeleteFile : failed to delete local file %s [%s]", options.Name, err.Error())
 	}
+	entry.chmodPending.Store(false)
 
 	fc.policy.CachePurge(options.Name)
 
@@ -172,15 +173,18 @@ func (fc *FileCache) RenameFile(options internal.RenameFileOptions) error {
 		// If there was a problem in local rename then delete the destination file
 		// it might happen that dest file was already there and local rename failed
 		// so deleting local dest file ensures next open of that will get the updated file from container
-		err = fc.local.deleteFile(options.Dst)
+		err = dstEntry.deleteLocalCopy(fc.local)
 		if err != nil && !errors.Is(err, fs.ErrNotExist) {
 			log.Err("FileCache::RenameFile : failed to delete local file %s [%s]", options.Dst, err.Error())
 		}
 
 		fc.policy.CachePurge(options.Dst)
+	} else {
+		// The local copy has the new name now, and so does a mode that storage doesn't have yet.
+		dstEntry.chmodPending.Store(srcEntry.chmodPending.Load())
 	}
 
-	err = fc.local.deleteFile(options.Src)
+	err = srcEntry.deleteLocalCopy(fc.local)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		log.Err("FileCache::RenameFile : failed to delete local file %s [%s]", options.Src, err.Error())
 	}

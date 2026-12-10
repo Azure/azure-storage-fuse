@@ -11,21 +11,42 @@ import (
 
 // fileEntry is the state that file_cache keeps for one file between operations.
 type fileEntry struct {
+	name string
+
 	mu     sync.Mutex  // held by an operation on the file; see fileTable.lock
 	locked atomic.Bool // whether mu is held
 
+	refs int // guarded by fileTable.mu: operations that hold or wait for mu
+
 	// Guarded by mu.
 	handles      int       // open handles
-	downloadTime time.Time // when the local copy was downloaded, or last found to match storage
+	downloadTime time.Time // when the local copy was downloaded, or last found to match storage; zero without one
 
-	// chmodPending reports that storage doesn't have the file's mode yet, because the file wasn't in storage when
-	// the mode was set. FlushFile sets the mode in storage after the next upload.
+	// chmodPending reports that storage doesn't have the mode of the file's local copy yet, because the file wasn't in
+	// storage when the mode was set. FlushFile sets the local copy's mode in storage after the next upload, so the
+	// flag goes away with the copy.
 	chmodPending atomic.Bool
 }
 
-// fileTable holds the entries of the files that file_cache works on, by object name.
+// deleteLocalCopy deletes the file's local copy with local.deleteFile and, once the copy is gone, forgets what
+// file_cache knew about it: when it was downloaded, and that storage doesn't have its mode yet. The caller must hold
+// the entry's lock.
+func (e *fileEntry) deleteLocalCopy(local *localStore) error {
+	err := local.deleteFile(e.name)
+	if err == nil {
+		e.downloadTime = time.Time{}
+		e.chmodPending.Store(false)
+	}
+	return err
+}
+
+// fileTable holds the entries of the files that file_cache works on, by object name. A file keeps its entry while
+// an operation holds or waits for its lock, while it has open handles, and while its local copy has a download time,
+// which refresh-sec needs, or a mode that storage doesn't have yet. unlock removes the entry when none of these holds
+// anymore.
 type fileTable struct {
-	entries sync.Map // object name -> *fileEntry
+	mu      sync.Mutex // serializes adding and removing entries and changing their refs
+	entries sync.Map   // object name -> *fileEntry; locked reads it without mu
 }
 
 func newFileTable() *fileTable {
@@ -35,7 +56,7 @@ func newFileTable() *fileTable {
 // lock waits until no other operation holds the named file's lock, takes it and returns the file's entry.
 // The caller must pass the entry to unlock when the operation is done.
 func (t *fileTable) lock(name string) *fileEntry {
-	e := t.get(name)
+	e := t.acquire(name)
 	e.mu.Lock()
 	e.locked.Store(true)
 	return e
@@ -43,17 +64,32 @@ func (t *fileTable) lock(name string) *fileEntry {
 
 // tryLock is lock, except that it reports false instead of waiting when another operation holds the lock.
 func (t *fileTable) tryLock(name string) (*fileEntry, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	e := t.get(name)
+	// TryLock doesn't wait, so taking it under t.mu can't deadlock with unlock. A failed attempt takes no reference,
+	// which leaves removing the entry to the operation that holds the lock.
 	if !e.mu.TryLock() {
 		return nil, false
 	}
+	e.refs++
 	e.locked.Store(true)
 	return e, true
 }
 
-// unlock releases the lock on an entry that lock or tryLock returned.
+// unlock releases the lock on an entry that lock or tryLock returned, and removes the entry if the file doesn't
+// need one anymore.
 func (t *fileTable) unlock(e *fileEntry) {
+	inUse := e.handles > 0 || !e.downloadTime.IsZero()
 	e.locked.Store(false)
+
+	t.mu.Lock()
+	e.refs--
+	if e.refs == 0 && !inUse && !e.chmodPending.Load() {
+		t.entries.Delete(e.name)
+	}
+	t.mu.Unlock()
+
 	e.mu.Unlock()
 }
 
@@ -65,11 +101,26 @@ func (t *fileTable) locked(name string) bool {
 
 // setChmodPending records that storage doesn't have the named file's mode yet. It doesn't take the file's lock.
 func (t *fileTable) setChmodPending(name string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	t.get(name).chmodPending.Store(true)
 }
 
-// get returns the named file's entry, adding one if the file has none.
+// acquire returns the named file's entry with a reference for the caller.
+func (t *fileTable) acquire(name string) *fileEntry {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	e := t.get(name)
+	e.refs++
+	return e
+}
+
+// get returns the named file's entry, adding one if the file has none. t.mu must be held.
 func (t *fileTable) get(name string) *fileEntry {
-	v, _ := t.entries.LoadOrStore(name, &fileEntry{})
-	return v.(*fileEntry)
+	if v, ok := t.entries.Load(name); ok {
+		return v.(*fileEntry)
+	}
+	e := &fileEntry{name: name}
+	t.entries.Store(name, e)
+	return e
 }

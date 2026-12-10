@@ -1,0 +1,97 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+package file_cache
+
+import (
+	"runtime"
+	"sync"
+	"sync/atomic"
+	"testing"
+
+	"github.com/Azure/azure-storage-fuse/v2/common"
+	"github.com/Azure/azure-storage-fuse/v2/common/log"
+
+	"github.com/stretchr/testify/suite"
+)
+
+type fileTableTestSuite struct {
+	suite.Suite
+}
+
+func (suite *fileTableTestSuite) SetupTest() {
+	err := log.SetDefaultLogger("silent", common.LogConfig{Level: common.ELogLevel.LOG_DEBUG()})
+	suite.Require().NoError(err)
+}
+
+// tableSize returns the number of entries in t.
+func tableSize(t *fileTable) int {
+	n := 0
+	t.entries.Range(func(_, _ any) bool {
+		n++
+		return true
+	})
+	return n
+}
+
+// unlock removes an idle entry, which must not let an operation that waited for the removed entry hold the lock at
+// the same time as one that locked a new entry for the same file.
+func (suite *fileTableTestSuite) TestLockIsExclusiveWhileEntriesAreRemoved() {
+	t := newFileTable()
+	var holders, overlaps atomic.Int32
+	var wg sync.WaitGroup
+	for w := 0; w < 8; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			for i := 0; i < 2000; i++ {
+				var e *fileEntry
+				if (w+i)%2 == 0 {
+					e = t.lock("file")
+				} else {
+					for ok := false; !ok; runtime.Gosched() {
+						e, ok = t.tryLock("file")
+					}
+				}
+				if holders.Add(1) != 1 {
+					overlaps.Add(1)
+				}
+				holders.Add(-1)
+				t.unlock(e)
+			}
+		}(w)
+	}
+	wg.Wait()
+
+	suite.Zero(overlaps.Load(), "two operations held the file's lock at the same time")
+	suite.Zero(tableSize(t), "the idle entry must be removed")
+}
+
+// A tryLock that finds the lock busy must leave removing the entry to the operation that holds the lock, even when
+// that operation unlocks while tryLock is running.
+func (suite *fileTableTestSuite) TestFailedTryLockLeavesNoIdleEntry() {
+	t := newFileTable()
+	for round := 0; round < 10000; round++ {
+		held := t.lock("file")
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for w := 0; w < 8; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				if e, ok := t.tryLock("file"); ok {
+					t.unlock(e)
+				}
+			}()
+		}
+		close(start)
+		t.unlock(held)
+		wg.Wait()
+		suite.Require().Zero(tableSize(t), "round %d left the idle entry", round)
+	}
+}
+
+func TestFileTableTestSuite(t *testing.T) {
+	suite.Run(t, new(fileTableTestSuite))
+}

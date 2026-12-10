@@ -3604,6 +3604,80 @@ func (suite *fileCacheTestSuite) TestChmodPropagatesStorageIOError() {
 	}
 }
 
+// file_cache must not keep state for files that are no longer open or cached.
+func (suite *fileCacheTestSuite) TestFileTableForgetsFilesThatLeaveTheCache() {
+	defer suite.cleanupTest()
+	fc := suite.fileCache
+
+	for i := 0; i < 10; i++ {
+		downloaded := fmt.Sprintf("downloaded%d", i)
+		suite.Require().NoError(os.WriteFile(filepath.Join(suite.fake_storage_path, downloaded), []byte("data"), 0644))
+		h, err := fc.OpenFile(internal.OpenFileOptions{Name: downloaded, Flags: os.O_RDONLY, Mode: 0644})
+		suite.Require().NoError(err)
+		suite.Require().NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: h}))
+
+		created := fmt.Sprintf("created%d", i)
+		h, err = fc.CreateFile(internal.CreateFileOptions{Name: created, Mode: 0644})
+		suite.Require().NoError(err)
+		suite.Require().NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: h}))
+		suite.Require().NoError(fc.RenameFile(internal.RenameFileOptions{Src: created, Dst: created + ".renamed"}))
+		suite.Require().NoError(fc.DeleteFile(internal.DeleteFileOptions{Name: created + ".renamed"}))
+	}
+
+	// With timeout-sec 0, closing a file evicts it in the background. While the purge worker deletes a file it holds
+	// the file's entry, so the table is empty only once the worker is done.
+	suite.EventuallyWithT(func(c *assert.CollectT) {
+		assert.Zero(c, tableSize(fc.files), "entries left")
+	}, 5*time.Second, 10*time.Millisecond)
+}
+
+// A pending chmod belongs to the file: DeleteFile drops it and RenameFile moves it to the new name.
+func (suite *fileCacheTestSuite) TestPendingChmodFollowsFile() {
+	defer suite.cleanupTest()
+	suite.cleanupTest()
+	cfg := fmt.Sprintf("file_cache:\n  path: %s\n  offload-io: true\n  create-empty-file: true\n  timeout-sec: 120\n\nloopbackfs:\n  path: %s",
+		suite.cache_path, suite.fake_storage_path)
+	suite.setupTestHelper(cfg)
+	fc := suite.fileCache
+
+	// The handles aren't dirty with create-empty-file, so closing them doesn't upload or set the mode in storage.
+	for _, name := range []string{"deleted", "renamed"} {
+		h, err := fc.CreateFile(internal.CreateFileOptions{Name: name, Mode: 0600})
+		suite.Require().NoError(err)
+		suite.Require().NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: h}))
+		suite.Require().True(chmodPending(fc, name), name)
+	}
+
+	suite.Require().NoError(fc.DeleteFile(internal.DeleteFileOptions{Name: "deleted"}))
+	suite.False(chmodPending(fc, "deleted"))
+
+	suite.Require().NoError(fc.RenameFile(internal.RenameFileOptions{Src: "renamed", Dst: "renamed.new"}))
+	suite.False(chmodPending(fc, "renamed"))
+	suite.True(chmodPending(fc, "renamed.new"))
+}
+
+// With create-empty-file, closing a created file that wasn't written doesn't upload it, so its mode doesn't reach
+// storage. Evicting the local copy must forget that mode with the copy, and the file's entry with it.
+func (suite *fileCacheTestSuite) TestEvictionForgetsPendingChmod() {
+	defer suite.cleanupTest()
+	suite.cleanupTest()
+	cfg := fmt.Sprintf("file_cache:\n  path: %s\n  offload-io: true\n  create-empty-file: true\n  timeout-sec: 0\n\nloopbackfs:\n  path: %s",
+		suite.cache_path, suite.fake_storage_path)
+	suite.setupTestHelper(cfg)
+	fc := suite.fileCache
+
+	for i := 0; i < 10; i++ {
+		h, err := fc.CreateFile(internal.CreateFileOptions{Name: fmt.Sprintf("touched%d", i), Mode: 0600})
+		suite.Require().NoError(err)
+		suite.Require().NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: h}))
+	}
+
+	// With timeout-sec 0, closing a file evicts it in the background.
+	suite.EventuallyWithT(func(c *assert.CollectT) {
+		assert.Zero(c, tableSize(fc.files), "entries left")
+	}, 5*time.Second, 10*time.Millisecond)
+}
+
 // In order for 'go test' to run this suite, we need to create
 // a normal test function and pass our suite.Run
 func TestFileCacheTestSuite(t *testing.T) {
