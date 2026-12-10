@@ -15,8 +15,11 @@ import (
 type fileEntry struct {
 	name string
 
-	mu     sync.Mutex  // held by an operation on the file; see fileTable.lock
-	locked atomic.Bool // whether mu is held
+	mu sync.Mutex // held by an operation on the file; see fileTable.lock
+
+	// localStale is set by the operation that holds mu before it downloads, changes or deletes the local copy to
+	// match storage, when the copy's size and times may not be the file's. unlock clears it.
+	localStale atomic.Bool
 
 	refs int // guarded by fileTable.mu: operations that hold or wait for mu, and setChmodPending while it runs
 
@@ -40,7 +43,7 @@ type fileEntry struct {
 // anymore.
 type fileTable struct {
 	mu      sync.Mutex // serializes adding and removing entries and changing their refs
-	entries sync.Map   // object name -> *fileEntry; locked reads it without mu
+	entries sync.Map   // object name -> *fileEntry; localStale reads it without mu
 }
 
 func newFileTable() *fileTable {
@@ -52,7 +55,6 @@ func newFileTable() *fileTable {
 func (t *fileTable) lock(name string) *fileEntry {
 	e := t.acquire(name)
 	e.mu.Lock()
-	e.locked.Store(true)
 	return e
 }
 
@@ -67,7 +69,6 @@ func (t *fileTable) tryLock(name string) (*fileEntry, bool) {
 		return nil, false
 	}
 	e.refs++
-	e.locked.Store(true)
 	return e, true
 }
 
@@ -75,7 +76,7 @@ func (t *fileTable) tryLock(name string) (*fileEntry, bool) {
 // need one anymore.
 func (t *fileTable) unlock(e *fileEntry) {
 	inUse := e.handles > 0 || !e.downloadTime.IsZero()
-	e.locked.Store(false)
+	e.localStale.Store(false)
 
 	t.mu.Lock()
 	e.refs--
@@ -87,10 +88,11 @@ func (t *fileTable) unlock(e *fileEntry) {
 	e.mu.Unlock()
 }
 
-// locked reports whether an operation holds the named file's lock.
-func (t *fileTable) locked(name string) bool {
+// localStale reports whether an operation is downloading, changing or deleting the named file's local copy to match
+// storage, so that the copy's size and times may not be the file's.
+func (t *fileTable) localStale(name string) bool {
 	v, ok := t.entries.Load(name)
-	return ok && v.(*fileEntry).locked.Load()
+	return ok && v.(*fileEntry).localStale.Load()
 }
 
 // deleteLocalCopy deletes the file's local copy with local.deleteFile and, once the copy is gone, forgets what

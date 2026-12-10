@@ -58,6 +58,7 @@ func (fc *FileCache) DeleteFile(options internal.DeleteFileOptions) error {
 
 	entry := fc.files.lock(options.Name)
 	defer fc.files.unlock(entry)
+	entry.localStale.Store(true) // storage deletes the file before the local copy is deleted
 
 	err := fc.NextComponent().DeleteFile(options)
 	_, err = fc.validateStorageError(options.Name, err, "DeleteFile", false)
@@ -110,14 +111,14 @@ func (fc *FileCache) GetAttr(options internal.GetAttrOptions) (*internal.ObjAttr
 	// All directory operations are guaranteed to be synced with storage so they cannot be in a case 2 or 3 state.
 	if err == nil && !info.IsDir() {
 		if exists { // Case 3 (file in storage and in local cache) so update the relevant attributes
-			// Return from local cache only if file is not under download or deletion
-			// If file is under download then taking size or mod time from it will be incorrect.
-			if !fc.files.locked(options.Name) {
+			// Use the local copy's size and time unless an operation is downloading, changing or deleting it to match
+			// storage: then they may be wrong.
+			if !fc.files.localStale(options.Name) {
 				log.Debug("FileCache::GetAttr : updating %s from local cache", options.Name)
 				attrs.Size = info.Size()
 				attrs.Mtime = info.ModTime()
 			} else {
-				log.Debug("FileCache::GetAttr : %s is locked, use storage attributes", options.Name)
+				log.Debug("FileCache::GetAttr : local copy of %s is being updated, use storage attributes", options.Name)
 			}
 		} else { // Case 2 (file only in local cache) so create a new attributes and add them to the storage attributes
 			log.Debug("FileCache::GetAttr : serving %s attr from local cache", options.Name)
@@ -151,6 +152,10 @@ func (fc *FileCache) RenameFile(options internal.RenameFileOptions) error {
 
 	dstEntry := fc.files.lock(options.Dst)
 	defer fc.files.unlock(dstEntry)
+
+	// Storage renames the file before the local copies are renamed or deleted.
+	srcEntry.localStale.Store(true)
+	dstEntry.localStale.Store(true)
 
 	err := fc.NextComponent().RenameFile(options)
 	_, err = fc.validateStorageError(options.Src, err, "RenameFile", false)
@@ -247,6 +252,7 @@ func (fc *FileCache) TruncateFile(options internal.TruncateFileOptions) error {
 
 	entry := fc.files.lock(options.Name)
 	defer fc.files.unlock(entry)
+	entry.localStale.Store(true) // storage truncates the file before the local copy is truncated
 
 	err := fc.NextComponent().TruncateFile(options)
 	_, err = fc.validateStorageError(options.Name, err, "TruncateFile", true)

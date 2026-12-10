@@ -185,6 +185,7 @@ func (fc *FileCache) OpenFile(options internal.OpenFileOptions) (*handlemap.Hand
 
 	if downloadRequired {
 		log.Debug("FileCache::OpenFile : Need to re-download %s", options.Name)
+		entry.localStale.Store(true) // the local copy is incomplete until the download is done
 
 		fileSize := int64(0)
 		if attr != nil {
@@ -351,6 +352,7 @@ func (fc *FileCache) ReleaseFile(options internal.ReleaseFileOptions) error {
 		// Another handle may still use this path, possibly for a new file created after a rename.
 		// In that case, leave deletion to the cache policy, which skips files with open handles.
 		if entry.handles == 0 {
+			entry.localStale.Store(true)
 			err = fc.files.deleteLocalCopy(entry, fc.local)
 			if err != nil && !errors.Is(err, fs.ErrNotExist) {
 				log.Err("FileCache::releaseFileInternal : failed to delete local file %s [%s]", options.Handle.Path, err.Error())
