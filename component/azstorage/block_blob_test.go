@@ -820,28 +820,9 @@ func TestTestPipelineFailsWithoutClient(t *testing.T) {
 	require.Error(t, (&Datalake{}).TestPipeline())
 }
 
-func TestIsSinglePageListing(t *testing.T) {
-	tests := []struct {
-		name       string
-		marker     *string
-		nextMarker *string
-		expected   bool
-	}{
-		{name: "nil markers", expected: true},
-		{name: "empty markers", marker: to.Ptr(""), nextMarker: to.Ptr(""), expected: true},
-		{name: "first page", nextMarker: to.Ptr("next")},
-		{name: "middle page", marker: to.Ptr("current"), nextMarker: to.Ptr("next")},
-		{name: "last page", marker: to.Ptr("current")},
-	}
-
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			assert.Equal(t, test.expected, isSinglePageListing(test.marker, test.nextMarker))
-		})
-	}
-}
-
-func TestProcessBlobPrefixesSinglePageSkipsMarkerLookups(t *testing.T) {
+// The first page of a listing holds the marker blob of every directory on it, so it needs no lookups. The BlockBlob has
+// no client, so a lookup would fail the test.
+func TestProcessBlobPrefixesFirstPageSkipsMarkerLookups(t *testing.T) {
 	bb := &BlockBlob{}
 	blobPrefixes := make([]*container.BlobPrefix, 0, 201)
 	for index := 0; index < 200; index++ {
@@ -851,7 +832,7 @@ func TestProcessBlobPrefixesSinglePageSkipsMarkerLookups(t *testing.T) {
 
 	dirList := map[string]bool{"directory-with-marker/": true}
 	blobList := make([]*internal.ObjAttr, 0)
-	err := bb.processBlobPrefixes(blobPrefixes, dirList, &blobList, true)
+	err := bb.processBlobPrefixes(blobPrefixes, dirList, &blobList, true, "directory-with-marker/")
 
 	assert.NoError(t, err)
 	assert.Len(t, blobList, 200)

@@ -471,13 +471,14 @@ func (dl *Datalake) GetAttr(name string) (blobAttr *internal.ObjAttr, err error)
 		}
 	}
 
-	if dl.Config.filter != nil {
+	// Directories are not filtered, as in listings
+	if dl.Config.filter != nil && !blobAttr.IsDir() {
 		filterAttr := &blobfilter.BlobAttr{
 			Name:  blobAttr.Name,
 			Mtime: blobAttr.Mtime,
 			Size:  blobAttr.Size,
 		}
-		if dl.Config.filterHasTag && !blobAttr.IsDir() {
+		if dl.Config.filterHasTag {
 			tagResp, err := fileClient.GetTags(context.Background(), nil)
 			if err != nil {
 				log.Err("Datalake::GetAttr : Failed to get tags for %s [%s]", name, err.Error())
