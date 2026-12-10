@@ -56,9 +56,8 @@ func (fc *FileCache) DeleteFile(options internal.DeleteFileOptions) error {
 		return err
 	}
 
-	flock := fc.fileLocks.Get(options.Name)
-	flock.Lock()
-	defer flock.Unlock()
+	entry := fc.files.lock(options.Name)
+	defer fc.files.unlock(entry)
 
 	err := fc.NextComponent().DeleteFile(options)
 	_, err = fc.validateStorageError(options.Name, err, "DeleteFile", false)
@@ -113,7 +112,7 @@ func (fc *FileCache) GetAttr(options internal.GetAttrOptions) (*internal.ObjAttr
 		if exists { // Case 3 (file in storage and in local cache) so update the relevant attributes
 			// Return from local cache only if file is not under download or deletion
 			// If file is under download then taking size or mod time from it will be incorrect.
-			if !fc.fileLocks.Locked(options.Name) {
+			if !fc.files.locked(options.Name) {
 				log.Debug("FileCache::GetAttr : updating %s from local cache", options.Name)
 				attrs.Size = info.Size()
 				attrs.Mtime = info.ModTime()
@@ -147,13 +146,11 @@ func (fc *FileCache) RenameFile(options internal.RenameFileOptions) error {
 		return err
 	}
 
-	sflock := fc.fileLocks.Get(options.Src)
-	sflock.Lock()
-	defer sflock.Unlock()
+	srcEntry := fc.files.lock(options.Src)
+	defer fc.files.unlock(srcEntry)
 
-	dflock := fc.fileLocks.Get(options.Dst)
-	dflock.Lock()
-	defer dflock.Unlock()
+	dstEntry := fc.files.lock(options.Dst)
+	defer fc.files.unlock(dstEntry)
 
 	err := fc.NextComponent().RenameFile(options)
 	_, err = fc.validateStorageError(options.Src, err, "RenameFile", false)
@@ -240,9 +237,8 @@ func (fc *FileCache) TruncateFile(options internal.TruncateFileOptions) error {
 		return nil
 	}
 
-	flock := fc.fileLocks.Get(options.Name)
-	flock.Lock()
-	defer flock.Unlock()
+	entry := fc.files.lock(options.Name)
+	defer fc.files.unlock(entry)
 
 	err := fc.NextComponent().TruncateFile(options)
 	_, err = fc.validateStorageError(options.Name, err, "TruncateFile", true)
@@ -285,7 +281,7 @@ func (fc *FileCache) Chmod(options internal.ChmodOptions) error {
 		return err
 	}
 	if deferred {
-		fc.missedChmodList.LoadOrStore(options.Name, true)
+		fc.files.setChmodPending(options.Name)
 	}
 
 	// Update the mode of the file in the local cache

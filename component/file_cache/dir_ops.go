@@ -150,7 +150,7 @@ func (fc *FileCache) ReadDir(options internal.ReadDirOptions) ([]*internal.ObjAt
 				if ok { // Case 3 (file in storage and in local cache) so update the relevant attributes
 					// Return from local cache only if file is not under download or deletion
 					// If file is under download then taking size or mod time from it will be incorrect.
-					if !fc.fileLocks.Locked(entryPath) {
+					if !fc.files.locked(entryPath) {
 						log.Debug("FileCache::ReadDir : updating %s from local cache", entryPath)
 						attrs[idx].Size = info.Size()
 						attrs[idx].Mtime = info.ModTime()
@@ -190,7 +190,7 @@ func (fc *FileCache) StreamDir(options internal.StreamDirOptions) ([]*internal.O
 
 				info, statErr := fc.local.stat(entryPath) // Grab local cache attributes
 				// If local file is not locked then only use its attributes otherwise rely on container attributes
-				if statErr == nil && !info.IsDir() && !fc.fileLocks.Locked(entryPath) {
+				if statErr == nil && !info.IsDir() && !fc.files.locked(entryPath) {
 					// This is an overhead for streamdir for now
 					// As list is paginated we have no way to know whether this particular item exists both in local cache
 					// and container or not. So we rely on getAttr to tell if entry was cached then it exists in storage too

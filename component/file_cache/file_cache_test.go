@@ -1555,6 +1555,26 @@ func (suite *fileCacheTestSuite) setupMockFileCacheForFlush(mockCtrl *gomock.Con
 	return fc, mockComponent, cachePath, cleanup
 }
 
+// addOpenHandle makes fc count one more open handle for the named file, as OpenFile does.
+func addOpenHandle(fc *FileCache, name string) {
+	entry := fc.files.lock(name)
+	entry.handles++
+	fc.files.unlock(entry)
+}
+
+// openHandles returns the number of open handles that fc counts for the named file.
+func openHandles(fc *FileCache, name string) int {
+	entry := fc.files.lock(name)
+	defer fc.files.unlock(entry)
+	return entry.handles
+}
+
+// chmodPending reports whether fc has to set the named file's mode in storage after its next upload.
+func chmodPending(fc *FileCache, name string) bool {
+	v, ok := fc.files.entries.Load(name)
+	return ok && v.(*fileEntry).chmodPending.Load()
+}
+
 // TestFlushFileConcurrent verifies that concurrent FlushFile calls for the same file
 // are serialized by the per-file lock.
 //
@@ -1586,7 +1606,7 @@ func (suite *fileCacheTestSuite) TestFlushFileConcurrent() {
 	handle.UnixFD = uint64(f.Fd())
 	handle.SetFileObject(f)
 	handle.Flags.Set(handlemap.HandleFlagDirty)
-	fc.fileLocks.Get(path).Inc() // simulate an open handle
+	addOpenHandle(fc, path)
 
 	// Track concurrent in-flight CopyFromFile calls.
 	var inFlight atomic.Int32
@@ -1672,7 +1692,7 @@ func (suite *fileCacheTestSuite) TestFlushFileConcurrentWithRelease() {
 	handle.UnixFD = uint64(f.Fd())
 	handle.SetFileObject(f)
 	handle.Flags.Set(handlemap.HandleFlagDirty)
-	fc.fileLocks.Get(path).Inc() // simulate an open handle
+	addOpenHandle(fc, path)
 
 	var inFlight atomic.Int32
 	var maxInFlight atomic.Int32
@@ -1741,7 +1761,7 @@ func (suite *fileCacheTestSuite) TestFlushFileSyncFileConcurrent() {
 	handle.UnixFD = uint64(f.Fd())
 	handle.SetFileObject(f)
 	handle.Flags.Set(handlemap.HandleFlagDirty)
-	fc.fileLocks.Get(path).Inc() // simulate an open handle
+	addOpenHandle(fc, path)
 
 	var inFlight atomic.Int32
 	var maxInFlight atomic.Int32
@@ -2033,7 +2053,7 @@ func (suite *fileCacheTestSuite) TestReleaseFileUploadFailureFreesHandle() {
 	err := fc.ReleaseFile(internal.ReleaseFileOptions{Handle: handle})
 	suite.assert.Equal(syscall.EIO, err)
 	suite.assert.ErrorIs(handle.GetFileObject().Close(), os.ErrClosed, "local file must be closed")
-	suite.assert.Zero(fc.fileLocks.Get(name).Count())
+	suite.assert.Zero(openHandles(fc, name))
 }
 
 func (suite *fileCacheTestSuite) TestGetAttrCase1() {
@@ -2649,10 +2669,7 @@ func (suite *fileCacheTestSuite) TestConcurrentCloseRenamePurge() {
 		suite.NoError(err)
 	}
 
-	flock := fc.fileLocks.Get(stable)
-	flock.Lock()
-	suite.Equal(uint32(0), flock.Count())
-	flock.Unlock()
+	suite.Zero(openHandles(fc, stable))
 	suite.Eventually(func() bool {
 		_, err := os.Stat(filepath.Join(suite.cache_path, stable))
 		return os.IsNotExist(err)
@@ -3578,7 +3595,7 @@ func (suite *fileCacheTestSuite) TestChmodPropagatesStorageIOError() {
 		err := fc.Chmod(opts)
 		suite.assert.ErrorIs(err, syscall.EIO, tc.name)
 
-		_, queued := fc.missedChmodList.Load(tc.target)
+		queued := chmodPending(fc, tc.target)
 		suite.assert.False(queued, "%s must not queue deferred chmod on storage I/O failure", tc.name)
 
 		info, statErr := os.Stat(localCached)

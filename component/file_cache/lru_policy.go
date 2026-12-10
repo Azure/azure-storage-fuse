@@ -500,15 +500,15 @@ func (p *lruPolicy) deleteItem(name string) bool {
 		return true
 	}
 
-	flock := p.fileLocks.Get(name)
-	if !flock.TryLock() {
+	entry, ok := p.files.tryLock(name)
+	if !ok {
 		log.Debug("lruPolicy::DeleteItem : File is busy %s", name)
 		return false
 	}
-	defer flock.Unlock()
+	defer p.files.unlock(entry)
 
 	// Check if there are any open handles to this file or not
-	if flock.Count() > 0 {
+	if entry.handles > 0 {
 		log.Warn("lruPolicy::DeleteItem : File in use %s", name)
 		p.CacheValid(name)
 		return true

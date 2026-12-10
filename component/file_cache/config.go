@@ -282,7 +282,7 @@ func (fc *FileCache) GetPolicyConfig(conf FileCacheOptions) cachePolicyConfig {
 		lowThreshold:  float64(conf.LowThreshold),
 		cacheTimeout:  uint32(fc.cacheTimeout),
 		maxSizeMB:     fc.maxCacheSizeMB,
-		fileLocks:     fc.fileLocks,
+		files:         fc.files,
 		policyTrace:   conf.EnablePolicyTrace,
 		statsFn:       fc.updateStats,
 	}
