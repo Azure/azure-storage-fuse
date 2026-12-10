@@ -44,6 +44,11 @@ func TestSDKLogDoesNotRevealSASOfRenameSource(t *testing.T) {
 			w.WriteHeader(http.StatusAccepted)
 		case r.Header.Get("x-ms-rename-source") != "":
 			w.WriteHeader(http.StatusCreated)
+		case r.Method == http.MethodHead && strings.HasSuffix(r.URL.Path, "/src"):
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodHead:
+			w.Header().Set("x-ms-error-code", "BlobNotFound")
+			w.WriteHeader(http.StatusNotFound)
 		case r.Method == http.MethodDelete:
 			w.WriteHeader(http.StatusAccepted)
 		default:
