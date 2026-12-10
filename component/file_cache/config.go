@@ -4,8 +4,10 @@
 package file_cache
 
 import (
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"strings"
 	"syscall"
@@ -146,7 +148,7 @@ func (fc *FileCache) Configure(_ bool) error {
 
 	// Extract values from 'conf' and store them as you wish here
 	_, err = os.Stat(fc.tmpPath)
-	if os.IsNotExist(err) {
+	if errors.Is(err, fs.ErrNotExist) {
 		log.Err("FileCache: config error [tmp-path does not exist. attempting to create tmp-path.]")
 		err := os.MkdirAll(fc.tmpPath, os.FileMode(0755))
 		if err != nil {
@@ -243,6 +245,7 @@ func (fc *FileCache) OnConfigChange() {
 	err := config.UnmarshalKey(compName, &conf)
 	if err != nil {
 		log.Err("FileCache: config error [invalid config attributes]")
+		return
 	}
 
 	fc.createEmptyFile = conf.CreateEmptyFile
@@ -254,7 +257,9 @@ func (fc *FileCache) OnConfigChange() {
 	}
 	fc.syncToFlush = conf.SyncToFlush
 	fc.syncToDelete = !conf.SyncNoOp
-	_ = fc.policy.UpdateConfig(fc.GetPolicyConfig(conf))
+	if fc.policy != nil {
+		_ = fc.policy.UpdateConfig(fc.GetPolicyConfig(conf))
+	}
 }
 
 func (fc *FileCache) GetPolicyConfig(conf FileCacheOptions) cachePolicyConfig {
@@ -269,7 +274,7 @@ func (fc *FileCache) GetPolicyConfig(conf FileCacheOptions) cachePolicyConfig {
 		conf.LowThreshold = defaultMinThreshold
 	}
 
-	cacheConfig := cachePolicyConfig{
+	return cachePolicyConfig{
 		tmpPath:       fc.tmpPath,
 		maxEviction:   conf.MaxEviction,
 		highThreshold: float64(conf.HighThreshold),
@@ -278,12 +283,11 @@ func (fc *FileCache) GetPolicyConfig(conf FileCacheOptions) cachePolicyConfig {
 		maxSizeMB:     fc.maxCacheSizeMB,
 		fileLocks:     fc.fileLocks,
 		policyTrace:   conf.EnablePolicyTrace,
+		statsFn:       fc.updateStats,
 	}
-
-	return cacheConfig
 }
 
-// isLocalDirEmpty: Whether or not the local directory is empty.
+// isLocalDirEmpty reports whether the local directory has no entries.
 func isLocalDirEmpty(path string) (bool, error) {
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_DIRECTORY, 0)
 	if err != nil {
@@ -292,7 +296,7 @@ func isLocalDirEmpty(path string) (bool, error) {
 	defer f.Close()
 
 	_, err = f.Readdirnames(1)
-	if err == io.EOF {
+	if errors.Is(err, io.EOF) {
 		return true, nil
 	}
 	return false, err

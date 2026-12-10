@@ -4,6 +4,8 @@
 package file_cache
 
 import (
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,40 +17,38 @@ import (
 	"github.com/Azure/azure-storage-fuse/v2/internal/handlemap"
 )
 
-// Validate that storage 404 errors truly correspond to Does Not Exist.
-// path: the storage path
-// err: the storage error
-// method: the caller method name
-// recoverable: whether or not case 2 is recoverable on flush/close of the file
-func (fc *FileCache) validateStorageError(path string, err error, method string, recoverable bool) error {
+// validateStorageError checks whether storage not-exist errors correspond to a missing file or an unflushed local file.
+// When recoverable is true and the file exists only in the local cache, deferred reports that the caller must apply the
+// change locally and replay or upload it when the file is flushed/closed.
+func (fc *FileCache) validateStorageError(path string, err error, method string, recoverable bool) (bool, error) {
 	// For methods that take in file name, the goal is to update the path in storage and the local cache.
 	// See comments in GetAttr for the different situations we can run into. This specifically handles case 2.
-	if err != nil {
-		if err == syscall.ENOENT || os.IsNotExist(err) {
-			log.Debug("FileCache::%s : %s does not exist in storage", method, path)
-			if !fc.createEmptyFile {
-				// Check if the file exists in the local cache
-				// (policy might not think the file exists if the file is merely marked for evication and not actually evicted yet)
-				localPath := filepath.Join(fc.tmpPath, path)
-				_, err := os.Stat(localPath)
-				if os.IsNotExist(err) { // If the file is not in the local cache, then the file does not exist.
-					log.Err("FileCache::%s : %s does not exist in local cache", method, path)
-					return syscall.ENOENT
-				} else {
-					if !recoverable {
-						log.Err("FileCache::%s : %s has not been closed/flushed yet, unable to recover this operation on close", method, path)
-						return syscall.EIO
-					} else {
-						log.Info("FileCache::%s : %s has not been closed/flushed yet, we can recover this operation on close", method, path)
-						return nil
-					}
-				}
-			}
-		} else {
-			return err
-		}
+	if err == nil {
+		return false, nil
 	}
-	return nil
+	if !errors.Is(err, fs.ErrNotExist) {
+		return false, err
+	}
+
+	log.Debug("FileCache::%s : %s does not exist in storage", method, path)
+	if fc.createEmptyFile {
+		return false, nil
+	}
+
+	// Check if the file exists in the local cache
+	// (policy might not think the file exists if the file is merely marked for eviction and not actually evicted yet)
+	localPath := filepath.Join(fc.tmpPath, path)
+	if _, statErr := os.Stat(localPath); errors.Is(statErr, fs.ErrNotExist) {
+		log.Err("FileCache::%s : %s does not exist in local cache", method, path)
+		return false, syscall.ENOENT
+	}
+	if !recoverable {
+		log.Err("FileCache::%s : %s has not been closed/flushed yet, unable to recover this operation on close", method, path)
+		return false, syscall.EIO
+	}
+
+	log.Info("FileCache::%s : %s has not been closed/flushed yet, we can recover this operation on close", method, path)
+	return true, nil
 }
 
 // DeleteFile: Invalidate the file in local cache.
@@ -65,7 +65,7 @@ func (fc *FileCache) DeleteFile(options internal.DeleteFileOptions) error {
 	defer flock.Unlock()
 
 	err := fc.NextComponent().DeleteFile(options)
-	err = fc.validateStorageError(options.Name, err, "DeleteFile", false)
+	_, err = fc.validateStorageError(options.Name, err, "DeleteFile", false)
 	if err != nil {
 		log.Err("FileCache::DeleteFile : error  %s [%s]", options.Name, err.Error())
 		return err
@@ -73,7 +73,7 @@ func (fc *FileCache) DeleteFile(options internal.DeleteFileOptions) error {
 
 	localPath := filepath.Join(fc.tmpPath, options.Name)
 	err = deleteFile(localPath)
-	if err != nil && !os.IsNotExist(err) {
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		log.Err("FileCache::DeleteFile : failed to delete local file %s [%s]", localPath, err.Error())
 	}
 
@@ -100,7 +100,7 @@ func (fc *FileCache) GetAttr(options internal.GetAttrOptions) (*internal.ObjAttr
 	var exists bool
 	attrs, err := fc.NextComponent().GetAttr(options)
 	if err != nil {
-		if err == syscall.ENOENT || os.IsNotExist(err) {
+		if errors.Is(err, fs.ErrNotExist) {
 			log.Debug("FileCache::GetAttr : %s does not exist in storage", options.Name)
 			exists = false
 		} else {
@@ -115,7 +115,7 @@ func (fc *FileCache) GetAttr(options internal.GetAttrOptions) (*internal.ObjAttr
 	localPath := filepath.Join(fc.tmpPath, options.Name)
 	info, err := os.Lstat(localPath)
 	// All directory operations are guaranteed to be synced with storage so they cannot be in a case 2 or 3 state.
-	if (err == nil || os.IsExist(err)) && !info.IsDir() {
+	if err == nil && !info.IsDir() {
 		if exists { // Case 3 (file in storage and in local cache) so update the relevant attributes
 			// Return from local cache only if file is not under download or deletion
 			// If file is under download then taking size or mod time from it will be incorrect.
@@ -167,7 +167,7 @@ func (fc *FileCache) RenameFile(options internal.RenameFileOptions) error {
 	defer dflock.Unlock()
 
 	err := fc.NextComponent().RenameFile(options)
-	err = fc.validateStorageError(options.Src, err, "RenameFile", false)
+	_, err = fc.validateStorageError(options.Src, err, "RenameFile", false)
 	if err != nil {
 		log.Err("FileCache::RenameFile : %s failed to rename file [%s]", options.Src, err.Error())
 		return err
@@ -176,12 +176,12 @@ func (fc *FileCache) RenameFile(options internal.RenameFileOptions) error {
 	localSrcPath := filepath.Join(fc.tmpPath, options.Src)
 	localDstPath := filepath.Join(fc.tmpPath, options.Dst)
 
-	// in case of git clone multiple rename requests come for which destination files already exists in system
+	// in case of git clone multiple rename requests come for which destination files already exist in system
 	// if we do not perform rename operation locally and those destination files are cached then next time they are read
 	// we will be serving the wrong content (as we did not rename locally, we still be having older destination files with
 	// stale content). We either need to remove dest file as well from cache or just run rename to replace the content.
 	err = os.Rename(localSrcPath, localDstPath)
-	if err != nil && !os.IsNotExist(err) {
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		log.Err("FileCache::RenameFile : %s failed to rename local file %s [%s]", localSrcPath, localDstPath, err.Error())
 	}
 
@@ -190,7 +190,7 @@ func (fc *FileCache) RenameFile(options internal.RenameFileOptions) error {
 		// it might happen that dest file was already there and local rename failed
 		// so deleting local dest file ensures next open of that will get the updated file from container
 		err = deleteFile(localDstPath)
-		if err != nil && !os.IsNotExist(err) {
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
 			log.Err("FileCache::RenameFile : failed to delete local file %s [%s]", localDstPath, err.Error())
 		}
 
@@ -198,7 +198,7 @@ func (fc *FileCache) RenameFile(options internal.RenameFileOptions) error {
 	}
 
 	err = deleteFile(localSrcPath)
-	if err != nil && !os.IsNotExist(err) {
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		log.Err("FileCache::RenameFile : failed to delete local file %s [%s]", localSrcPath, err.Error())
 	}
 
@@ -228,11 +228,9 @@ func (fc *FileCache) TruncateFile(options internal.TruncateFileOptions) error {
 		currSize, err := common.GetUsage(fc.tmpPath)
 		if err != nil {
 			log.Err("FileCache::TruncateFile : error getting current usage of cache [%s]", err.Error())
-		} else {
-			if (currSize + float64(options.NewSize)) > fc.diskHighWaterMark {
-				log.Err("FileCache::TruncateFile : cache size limit reached [%f] failed to open %s", fc.maxCacheSizeMB, options.Name)
-				return syscall.ENOSPC
-			}
+		} else if (currSize + float64(options.NewSize)) > fc.diskHighWaterMark {
+			log.Err("FileCache::TruncateFile : cache size limit reached [%f] failed to open %s", fc.maxCacheSizeMB, options.Name)
+			return syscall.ENOSPC
 		}
 	}
 
@@ -261,7 +259,7 @@ func (fc *FileCache) TruncateFile(options internal.TruncateFileOptions) error {
 	defer flock.Unlock()
 
 	err := fc.NextComponent().TruncateFile(options)
-	err = fc.validateStorageError(options.Name, err, "TruncateFile", true)
+	_, err = fc.validateStorageError(options.Name, err, "TruncateFile", true)
 	if err != nil {
 		log.Err("FileCache::TruncateFile : %s failed to truncate [%s]", options.Name, err.Error())
 		return err
@@ -270,7 +268,7 @@ func (fc *FileCache) TruncateFile(options internal.TruncateFileOptions) error {
 	// Update the size of the file in the local cache
 	localPath := filepath.Join(fc.tmpPath, options.Name)
 	info, err := os.Stat(localPath)
-	if err == nil || os.IsExist(err) {
+	if err == nil {
 		fc.policy.CacheValid(localPath)
 
 		if info.Size() != options.NewSize {
@@ -296,20 +294,19 @@ func (fc *FileCache) Chmod(options internal.ChmodOptions) error {
 
 	// Update the file in storage
 	err := fc.NextComponent().Chmod(options)
-	err = fc.validateStorageError(options.Name, err, "Chmod", false)
+	deferred, err := fc.validateStorageError(options.Name, err, "Chmod", true)
 	if err != nil {
-		if err != syscall.EIO {
-			log.Err("FileCache::Chmod : %s failed to change mode [%s]", options.Name, err.Error())
-			return err
-		} else {
-			fc.missedChmodList.LoadOrStore(options.Name, true)
-		}
+		log.Err("FileCache::Chmod : %s failed to change mode [%s]", options.Name, err.Error())
+		return err
+	}
+	if deferred {
+		fc.missedChmodList.LoadOrStore(options.Name, true)
 	}
 
 	// Update the mode of the file in the local cache
 	localPath := filepath.Join(fc.tmpPath, options.Name)
 	info, err := os.Stat(localPath)
-	if err == nil || os.IsExist(err) {
+	if err == nil {
 		fc.policy.CacheValid(localPath)
 
 		if info.Mode() != options.Mode {
@@ -335,7 +332,7 @@ func (fc *FileCache) Chown(options internal.ChownOptions) error {
 
 	// Update the file in storage
 	err := fc.NextComponent().Chown(options)
-	err = fc.validateStorageError(options.Name, err, "Chown", false)
+	_, err = fc.validateStorageError(options.Name, err, "Chown", false)
 	if err != nil {
 		log.Err("FileCache::Chown : %s failed to change owner [%s]", options.Name, err.Error())
 		return err
@@ -343,8 +340,7 @@ func (fc *FileCache) Chown(options internal.ChownOptions) error {
 
 	// Update the owner and group of the file in the local cache
 	localPath := filepath.Join(fc.tmpPath, options.Name)
-	_, err = os.Stat(localPath)
-	if err == nil || os.IsExist(err) {
+	if _, err = os.Stat(localPath); err == nil {
 		fc.policy.CacheValid(localPath)
 
 		err = os.Chown(localPath, options.Owner, options.Group)

@@ -10,7 +10,6 @@ import (
 	"io"
 	"io/fs"
 	"math"
-	"math/rand"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -35,8 +34,6 @@ import (
 	"github.com/stretchr/testify/suite"
 )
 
-var home_dir, _ = os.UserHomeDir()
-
 type fileCacheTestSuite struct {
 	suite.Suite
 	assert            *assert.Assertions
@@ -55,7 +52,6 @@ func newLoopbackFS() internal.Component {
 }
 
 func newTestFileCache(next internal.Component) *FileCache {
-
 	fileCache := NewFileCacheComponent()
 	fileCache.SetNextComponent(next)
 	err := fileCache.Configure(true)
@@ -66,31 +62,30 @@ func newTestFileCache(next internal.Component) *FileCache {
 	return fileCache.(*FileCache)
 }
 
-func randomString(length int) string {
-	r := rand.New(rand.NewSource(time.Now().UnixNano()))
-	b := make([]byte, length)
-	r.Read(b)
-	return fmt.Sprintf("%x", b)[:length]
-}
-
 func (suite *fileCacheTestSuite) SetupTest() {
 	err := log.SetDefaultLogger("silent", common.LogConfig{Level: common.ELogLevel.LOG_DEBUG()})
 	if err != nil {
 		panic("Unable to set silent logger as default.")
 	}
-	rand := randomString(8)
-	suite.cache_path = filepath.Join(home_dir, "file_cache"+rand)
-	suite.fake_storage_path = filepath.Join(home_dir, "fake_storage"+rand)
+	base := suite.T().TempDir()
+	suite.cache_path = filepath.Join(base, "file_cache")
+	suite.fake_storage_path = filepath.Join(base, "fake_storage")
 	defaultConfig := fmt.Sprintf("file_cache:\n  path: %s\n  offload-io: true\n  timeout-sec: 0\n\nloopbackfs:\n  path: %s", suite.cache_path, suite.fake_storage_path)
 	log.Debug("%s", defaultConfig)
 
-	// Delete the temp directories created
-	os.RemoveAll(suite.cache_path)
-	os.RemoveAll(suite.fake_storage_path)
 	suite.setupTestHelper(defaultConfig)
 }
 
 func (suite *fileCacheTestSuite) setupTestHelper(configuration string) {
+	if suite.fileCache != nil {
+		_ = suite.fileCache.Stop()
+		suite.fileCache = nil
+	}
+	if suite.loopback != nil {
+		_ = suite.loopback.Stop()
+		suite.loopback = nil
+	}
+
 	suite.assert = assert.New(suite.T())
 	suite.configString = configuration
 
@@ -104,15 +99,24 @@ func (suite *fileCacheTestSuite) setupTestHelper(configuration string) {
 	if err != nil {
 		panic(fmt.Sprintf("Unable to start file cache [%s]", err.Error()))
 	}
+}
 
+func (suite *fileCacheTestSuite) TearDownTest() {
+	suite.cleanupTest()
 }
 
 func (suite *fileCacheTestSuite) cleanupTest() {
-	err := suite.loopback.Stop()
-	suite.assert.NoError(err)
-	err = suite.fileCache.Stop()
-	if err != nil {
-		panic(fmt.Sprintf("Unable to stop file cache [%s]", err.Error()))
+	if suite.loopback != nil {
+		err := suite.loopback.Stop()
+		suite.assert.NoError(err)
+		suite.loopback = nil
+	}
+	if suite.fileCache != nil {
+		err := suite.fileCache.Stop()
+		if err != nil {
+			panic(fmt.Sprintf("Unable to stop file cache [%s]", err.Error()))
+		}
+		suite.fileCache = nil
 	}
 
 	// Delete the temp directories created
@@ -1327,8 +1331,7 @@ func (suite *fileCacheTestSuite) TestFlushFileErrorBadFd() {
 func (suite *fileCacheTestSuite) setupMockFileCacheForFlush(mockCtrl *gomock.Controller) (*FileCache, *internal.MockComponent, string, func()) {
 	mockComponent := internal.NewMockComponent(mockCtrl)
 
-	randStr := randomString(8)
-	cachePath := filepath.Join(home_dir, "file_cache"+randStr)
+	cachePath := filepath.Join(suite.T().TempDir(), "file_cache")
 	cfg := fmt.Sprintf("file_cache:\n  path: %s\n  offload-io: true\n  timeout-sec: 0", cachePath)
 
 	// Overwrite global config to configure the independent FileCache, then immediately
@@ -1925,10 +1928,17 @@ func (suite *fileCacheTestSuite) TestGetAttrCase4() {
 	}
 	suite.assert.True(os.IsNotExist(err))
 
-	// open the file in parallel and try getting the size of file while open is on going
+	// open the file in parallel and try getting the size of file while open is ongoing
+	var (
+		openWG     sync.WaitGroup
+		openHandle *handlemap.Handle
+		openErr    error
+	)
+	fc := suite.fileCache
+	openWG.Add(1)
 	go func() {
-		_, _ = suite.fileCache.OpenFile(internal.OpenFileOptions{Name: file, Mode: 0666})
-		suite.assert.NoError(err)
+		defer openWG.Done()
+		openHandle, openErr = fc.OpenFile(internal.OpenFileOptions{Name: file, Mode: 0666})
 	}()
 
 	// Read the Directory
@@ -1937,6 +1947,12 @@ func (suite *fileCacheTestSuite) TestGetAttrCase4() {
 	suite.assert.NotNil(attr)
 	suite.assert.Equal(file, attr.Path)
 	suite.assert.EqualValues(size, attr.Size)
+
+	openWG.Wait()
+	suite.assert.NoError(openErr)
+	if openHandle != nil {
+		suite.assert.NoError(suite.fileCache.ReleaseFile(internal.ReleaseFileOptions{Handle: openHandle}))
+	}
 }
 
 // func (suite *fileCacheTestSuite) TestGetAttrError() {
@@ -2063,7 +2079,7 @@ func (suite *fileCacheTestSuite) TestRenameFilePathTraversal() {
 	defer suite.cleanupTest()
 
 	// Create a canary file outside the cache root that must not be overwritten.
-	victim := filepath.Join(home_dir, "file_cache_victim_"+randomString(6))
+	victim := filepath.Join(filepath.Dir(suite.cache_path), "file_cache_victim")
 	err := os.WriteFile(victim, []byte("original"), 0644)
 	suite.assert.NoError(err)
 	defer os.Remove(victim)
@@ -3072,16 +3088,12 @@ func (suite *fileCacheTestSuite) TestOpenFileDownloadFailure() {
 
 	// Create a new file cache with the mock component
 	// First, stop the default file cache
-	err := suite.fileCache.Stop()
-	suite.assert.NoError(err)
-	err = suite.loopback.Stop()
-	suite.assert.NoError(err)
+	suite.cleanupTest()
 
-	randStr := randomString(8)
-	cachePath := filepath.Join(home_dir, "file_cache"+randStr)
+	cachePath := filepath.Join(suite.T().TempDir(), "file_cache")
 	defaultConfig := fmt.Sprintf("file_cache:\n  path: %s\n  offload-io: true\n  timeout-sec: 0", cachePath)
 
-	err = config.ReadConfigFromReader(strings.NewReader(defaultConfig))
+	err := config.ReadConfigFromReader(strings.NewReader(defaultConfig))
 	suite.assert.NoError(err)
 
 	fileCache := NewFileCacheComponent()
@@ -3142,18 +3154,156 @@ func (suite *fileCacheTestSuite) TestOpenFileDownloadFailure() {
 	err = mockComponent.Stop()
 	suite.assert.NoError(err)
 	os.RemoveAll(cachePath)
+}
 
-	// Restart the default file cache for other tests
-	suite.loopback = newLoopbackFS()
-	suite.fileCache = newTestFileCache(suite.loopback)
-	err = suite.loopback.Start(context.Background())
-	suite.assert.NoError(err)
-	err = suite.fileCache.Start(context.Background())
-	suite.assert.NoError(err)
+type blockingPurgePolicy struct {
+	cachePolicy
+	purgeEntered chan struct{}
+	allowPurge   chan struct{}
+	shutdown     atomic.Bool
+	purgedAfter  atomic.Bool
+	once         sync.Once
+	allowOnce    sync.Once
+}
+
+func (p *blockingPurgePolicy) unblock() {
+	p.allowOnce.Do(func() { close(p.allowPurge) })
+}
+
+func (p *blockingPurgePolicy) CachePurge(name string) {
+	p.once.Do(func() { close(p.purgeEntered) })
+	<-p.allowPurge
+	if p.shutdown.Load() {
+		p.purgedAfter.Store(true)
+	}
+	p.cachePolicy.CachePurge(name)
+}
+
+func (p *blockingPurgePolicy) ShutdownPolicy() error {
+	p.shutdown.Store(true)
+	return p.cachePolicy.ShutdownPolicy()
+}
+
+func (suite *fileCacheTestSuite) TestStopWaitsForDirectoryInvalidation() {
+	for _, op := range []string{"delete", "rename"} {
+		func() {
+			cfg := fmt.Sprintf("file_cache:\n  path: %s\n  offload-io: true\n  timeout-sec: 120\n\nloopbackfs:\n  path: %s",
+				suite.cache_path, suite.fake_storage_path)
+			suite.setupTestHelper(cfg)
+
+			dir := "dir_to_" + op
+			suite.Require().NoError(suite.fileCache.CreateDir(internal.CreateDirOptions{Name: dir, Mode: 0755}))
+			h, err := suite.fileCache.CreateFile(internal.CreateFileOptions{Name: filepath.Join(dir, "f"), Mode: 0644})
+			suite.Require().NoError(err)
+			suite.Require().NoError(suite.fileCache.ReleaseFile(internal.ReleaseFileOptions{Handle: h}))
+
+			bp := &blockingPurgePolicy{
+				cachePolicy:  suite.fileCache.policy,
+				purgeEntered: make(chan struct{}),
+				allowPurge:   make(chan struct{}),
+			}
+			defer bp.unblock()
+			suite.fileCache.policy = bp
+
+			if op == "delete" {
+				suite.Require().NoError(os.Remove(filepath.Join(suite.fake_storage_path, dir, "f")))
+				suite.Require().NoError(suite.fileCache.DeleteDir(internal.DeleteDirOptions{Name: dir}))
+			} else {
+				suite.Require().NoError(suite.fileCache.RenameDir(internal.RenameDirOptions{Src: dir, Dst: dir + "_dst"}))
+			}
+
+			select {
+			case <-bp.purgeEntered:
+			case <-time.After(5 * time.Second):
+				suite.FailNow("timed out waiting for invalidateDirectory to reach CachePurge")
+			}
+
+			stopDone := make(chan error, 1)
+			fc := suite.fileCache
+			suite.fileCache = nil
+			go func() {
+				stopDone <- fc.Stop()
+			}()
+
+			suite.Never(func() bool {
+				select {
+				case <-stopDone:
+					return true
+				default:
+					return bp.shutdown.Load()
+				}
+			}, 100*time.Millisecond, 10*time.Millisecond, "Stop must wait for invalidateDirectory before shutting down policy")
+
+			bp.unblock()
+			select {
+			case stopErr := <-stopDone:
+				suite.assert.NoError(stopErr)
+			case <-time.After(5 * time.Second):
+				suite.FailNow("timed out waiting for Stop to finish")
+			}
+			suite.assert.False(bp.purgedAfter.Load(), "CachePurge must finish before ShutdownPolicy")
+			suite.cleanupTest()
+		}()
+	}
+}
+
+func (suite *fileCacheTestSuite) TestOnConfigChangeUnconfiguredDoesNotPanic() {
+	fc := NewFileCacheComponent().(*FileCache)
+	suite.assert.NotPanics(func() {
+		fc.OnConfigChange()
+	})
+}
+
+func (suite *fileCacheTestSuite) TestChmodPropagatesStorageIOError() {
+	mockCtrl := gomock.NewController(suite.T())
+	defer mockCtrl.Finish()
+
+	fc, mockComponent, cachePath, cleanup := suite.setupMockFileCacheForFlush(mockCtrl)
+	defer cleanup()
+
+	cachedName := "cached_io_err"
+	localCached := filepath.Join(cachePath, cachedName)
+	suite.Require().NoError(os.WriteFile(localCached, []byte("data"), 0644))
+	suite.Require().NoError(os.Chmod(localCached, 0644))
+
+	for _, tc := range []struct {
+		name       string
+		target     string
+		storageErr error
+	}{
+		{
+			name:       "wrapped EIO on cached file",
+			target:     cachedName,
+			storageErr: &os.PathError{Op: "chmod", Path: cachedName, Err: syscall.EIO},
+		},
+		{
+			name:       "bare EIO on cached file",
+			target:     cachedName,
+			storageErr: syscall.EIO,
+		},
+		{
+			name:       "wrapped EIO on uncached file",
+			target:     "uncached_io_err",
+			storageErr: &os.PathError{Op: "chmod", Path: "uncached_io_err", Err: syscall.EIO},
+		},
+	} {
+		opts := internal.ChmodOptions{Name: tc.target, Mode: 0600}
+		mockComponent.EXPECT().Chmod(opts).Return(tc.storageErr).Times(1)
+
+		err := fc.Chmod(opts)
+		suite.assert.ErrorIs(err, syscall.EIO, tc.name)
+
+		_, queued := fc.missedChmodList.Load(tc.target)
+		suite.assert.False(queued, "%s must not queue deferred chmod on storage I/O failure", tc.name)
+
+		info, statErr := os.Stat(localCached)
+		suite.Require().NoError(statErr)
+		suite.assert.Equal(os.FileMode(0644), info.Mode().Perm(), "%s must not mutate local permissions when storage chmod fails", tc.name)
+	}
 }
 
 // In order for 'go test' to run this suite, we need to create
-// a normal test function and pass our suite to suite.Run
+// a normal test function and pass our suite.Run
 func TestFileCacheTestSuite(t *testing.T) {
 	suite.Run(t, new(fileCacheTestSuite))
 }

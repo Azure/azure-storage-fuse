@@ -4,7 +4,9 @@
 package file_cache
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 
 	"github.com/Azure/azure-storage-fuse/v2/common"
@@ -26,6 +28,7 @@ type cachePolicyConfig struct {
 	fileLocks *common.LockMap
 
 	policyTrace bool
+	statsFn     func(op, key string, val any)
 }
 
 type cachePolicy interface {
@@ -43,12 +46,8 @@ type cachePolicy interface {
 	Name() string // The name of the policy
 }
 
-// getUsagePercentage:  The current cache usage as a percentage of the maxSize
-func getUsagePercentage(path string, maxSizeMB float64) float64 {
-	var curSize float64
-	var usagePercent float64
-	var err error
-
+// getUsagePercentage returns the current cache usage as a percentage of maxSizeMB.
+func getUsagePercentage(path string, maxSizeMB float64, statsFn func(op, key string, val any)) float64 {
 	if maxSizeMB <= 0 {
 		// This should not happen as we validate config during startup. But log and return 0 to avoid division by zero
 		// Even if the user doesn't set max size, it will be set to the default value
@@ -57,27 +56,29 @@ func getUsagePercentage(path string, maxSizeMB float64) float64 {
 	}
 
 	// We need to compute % usage of temp directory against configured limit
-	curSize, err = common.GetUsage(path)
+	curSize, err := common.GetUsage(path)
 	if err != nil {
 		log.Err("cachePolicy::getUsagePercentage : failed to get directory usage for %s [%v]", path, err)
 	}
 
-	usagePercent = (curSize / maxSizeMB) * 100
+	usagePercent := (curSize / maxSizeMB) * 100
 
 	log.Debug("cachePolicy::getUsagePercentage : current cache usage : %f%%", usagePercent)
 
-	fileCacheStatsCollector.UpdateStats(stats_manager.Replace, cacheUsage, fmt.Sprintf("%f MB", curSize))
-	fileCacheStatsCollector.UpdateStats(stats_manager.Replace, usgPer, fmt.Sprintf("%f%%", usagePercent))
+	if statsFn != nil {
+		statsFn(stats_manager.Replace, cacheUsage, fmt.Sprintf("%f MB", curSize))
+		statsFn(stats_manager.Replace, usgPer, fmt.Sprintf("%f%%", usagePercent))
+	}
 
 	return usagePercent
 }
 
-// Delete a given file
+// deleteFile deletes a local cache file, adjusting permissions if needed.
 func deleteFile(name string) error {
 	log.Debug("cachePolicy::deleteFile : attempting to delete %s", name)
 
 	err := os.Remove(name)
-	if err != nil && os.IsPermission(err) {
+	if err != nil && errors.Is(err, fs.ErrPermission) {
 		// File is not having delete permissions so change the mode and retry deletion
 		log.Warn("cachePolicy::deleteFile : failed to delete %s due to permission", name)
 
@@ -88,7 +89,7 @@ func deleteFile(name string) error {
 		}
 
 		err = os.Remove(name)
-	} else if err != nil && os.IsNotExist(err) {
+	} else if err != nil && errors.Is(err, fs.ErrNotExist) {
 		log.Debug("cachePolicy::deleteFile : %s does not exist in local cache", name)
 		return nil
 	}

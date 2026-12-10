@@ -26,6 +26,7 @@ type FileCache struct {
 	tmpPath   string
 	fileLocks *common.LockMap
 	policy    cachePolicy
+	statsMgr  *stats_manager.StatsCollector
 
 	createEmptyFile bool
 	allowNonEmpty   bool
@@ -47,6 +48,7 @@ type FileCache struct {
 
 	lazyWrite    bool
 	fileCloseOpt sync.WaitGroup
+	bgWG         sync.WaitGroup
 }
 
 const (
@@ -56,8 +58,6 @@ const (
 
 // Verification to check satisfaction criteria with Component Interface
 var _ internal.Component = &FileCache{}
-
-var fileCacheStatsCollector *stats_manager.StatsCollector
 
 func (fc *FileCache) Name() string {
 	return compName
@@ -89,13 +89,15 @@ func (fc *FileCache) Start(ctx context.Context) error {
 		fc.logCacheReuse()
 	}
 
+	// Create stats collector before starting background policy goroutines so policy reads see it without races.
+	fc.statsMgr = stats_manager.NewStatsCollector(fc.Name())
+
 	err := fc.policy.StartPolicy()
 	if err != nil {
+		fc.statsMgr.Destroy()
+		fc.statsMgr = nil
 		return fmt.Errorf("config error in %s error [fail to start policy]", fc.Name())
 	}
-
-	// create stats collector for file cache
-	fileCacheStatsCollector = stats_manager.NewStatsCollector(fc.Name())
 
 	return nil
 }
@@ -110,12 +112,25 @@ func (fc *FileCache) Stop() error {
 		fc.fileCloseOpt.Wait()
 	}
 
-	_ = fc.policy.ShutdownPolicy()
+	fc.bgWG.Wait()
+
+	if fc.policy != nil {
+		_ = fc.policy.ShutdownPolicy()
+	}
 	_ = common.TempCacheCleanup(fc.tmpPath)
 
-	fileCacheStatsCollector.Destroy()
+	if fc.statsMgr != nil {
+		fc.statsMgr.Destroy()
+		fc.statsMgr = nil
+	}
 
 	return nil
+}
+
+func (fc *FileCache) updateStats(op string, key string, val any) {
+	if fc.statsMgr != nil {
+		fc.statsMgr.UpdateStats(op, key, val)
+	}
 }
 
 func (fc *FileCache) StatFs() (*syscall.Statfs_t, bool, error) {
