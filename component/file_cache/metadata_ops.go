@@ -70,6 +70,8 @@ func (fc *FileCache) DeleteFile(options internal.DeleteFileOptions) error {
 	err = fc.local.deleteFile(options.Name)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		log.Err("FileCache::DeleteFile : failed to delete local file %s [%s]", options.Name, err.Error())
+	} else {
+		fc.failedUploads.Delete(options.Name)
 	}
 
 	fc.policy.CachePurge(options.Name)
@@ -167,6 +169,12 @@ func (fc *FileCache) RenameFile(options internal.RenameFileOptions) error {
 	// we will be serving the wrong content (as we did not rename locally, we still be having older destination files with
 	// stale content). We either need to remove dest file as well from cache or just run rename to replace the content.
 	err = fc.local.rename(options.Src, options.Dst)
+	if err == nil {
+		fc.failedUploads.Delete(options.Dst)
+		if _, failed := fc.failedUploads.LoadAndDelete(options.Src); failed {
+			fc.failedUploads.Store(options.Dst, struct{}{})
+		}
+	}
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		log.Err("FileCache::RenameFile : %s failed to rename local file %s [%s]", options.Src, options.Dst, err.Error())
 	}

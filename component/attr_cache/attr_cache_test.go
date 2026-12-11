@@ -440,6 +440,24 @@ func (suite *attrCacheTestSuite) TestReadDirError() {
 	}
 }
 
+// A failed rename may have moved some entries, so neither directory may stay cached.
+func (suite *attrCacheTestSuite) TestRenameDirFailureInvalidatesBothDirectories() {
+	defer suite.cleanupTest()
+	options := internal.RenameDirOptions{Src: "a", Dst: "ab"}
+	a, ab, ac := addDirectoryToCache(suite.assert, suite.attrCache, "a", false)
+
+	suite.mock.EXPECT().RenameDir(options).Return(errors.New("some files moved"))
+	suite.assert.Error(suite.attrCache.RenameDir(options))
+	for _, paths := range []*list.List{a, ab} {
+		for p := paths.Front(); p != nil; p = p.Next() {
+			assertInvalid(suite, internal.TruncateDirName(p.Value.(string)))
+		}
+	}
+	for p := ac.Front(); p != nil; p = p.Next() {
+		assertUntouched(suite, internal.TruncateDirName(p.Value.(string)))
+	}
+}
+
 // Tests Rename Directory
 func (suite *attrCacheTestSuite) TestRenameDir() {
 	defer suite.cleanupTest()

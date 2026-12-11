@@ -24,6 +24,10 @@ This release includes all changes of [2.5.7-preview.1](https://github.com/Azure/
 - With `file_cache`, restore the original permissions when opening a write-only cached file for upload fails after temporarily adding read access. ([PR #2548](https://github.com/Azure/azure-storage-fuse/pull/2548))
 - With `file_cache`, a failed local cache deletion no longer changes the file's permissions to `0666` or replaces the original removal error with a chmod error. ([PR #2548](https://github.com/Azure/azure-storage-fuse/pull/2548))
 - Restore `file_cache`'s temporary upload permissions through its cached-file descriptor even when the parent directory becomes inaccessible, and return restoration errors instead of reporting a successful flush. ([PR #2548](https://github.com/Azure/azure-storage-fuse/pull/2548))
+- `block_cache` preserves existing bytes when growing or shrinking blobs with no committed blocks that are at most 256 MiB before truncation. Growth zero-fills the added space. ([PR #2550](https://github.com/Azure/azure-storage-fuse/pull/2550))
+- On flat-namespace accounts, a file rename keeps the source and returns an error if the copy fails, is aborted, or its status cannot be read. ([PR #2550](https://github.com/Azure/azure-storage-fuse/pull/2550))
+- On flat-namespace accounts, partial directory renames return an error without rolling back. Concurrently deleted files are skipped, and cache invalidation covers both paths on failure. ([PR #2550](https://github.com/Azure/azure-storage-fuse/pull/2550))
+- `file_cache` retains files whose upload failed during the current mount and retries the upload when a reopened file is closed. A directory rename rejected with `EBUSY` never reaches storage; `EIO` can mean storage moved the directory but the cache could not finish. Retry the upload or save a copy before unmounting, which clears the cache. ([PR #2550](https://github.com/Azure/azure-storage-fuse/pull/2550))
 
 **Other Changes**
 

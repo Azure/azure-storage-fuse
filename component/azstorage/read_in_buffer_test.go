@@ -578,3 +578,38 @@ func TestTruncateBlobShorterThanCachedSize(t *testing.T) {
 		})
 	}
 }
+
+func TestTruncateBlobWithoutBlocksUsingBlockSize(t *testing.T) {
+	// block_cache passes its block size, so a blob uploaded without blocks is split into blocks of that size
+	for _, tc := range []struct {
+		name    string
+		newSize int64
+		staged  [][]byte
+	}{
+		{
+			name:    "extend",
+			newSize: 20,
+			staged:  [][]byte{[]byte("01234567"), append([]byte("89"), make([]byte, 6)...), make([]byte, 4)},
+		},
+		{
+			name:    "shrink",
+			newSize: 5,
+			staged:  [][]byte{[]byte("01234")},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, bb, blob := newFakeBlobStorage(t, []byte("0123456789"))
+
+			require.NoError(t, bb.TruncateFile(internal.TruncateFileOptions{Name: "f", OldSize: 10, NewSize: tc.newSize, BlockSize: 8}))
+
+			uploads := blob.takeUploads()
+			require.Len(t, uploads, len(tc.staged)+1)
+			for i, data := range tc.staged {
+				assert.Equal(t, fakeUpload{comp: "block", body: data}, uploads[i])
+			}
+			commit := uploads[len(tc.staged)]
+			assert.Equal(t, "blocklist", commit.comp)
+			assert.Equal(t, len(tc.staged), bytes.Count(commit.body, []byte("<Latest>")))
+		})
+	}
+}
