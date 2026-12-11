@@ -28,8 +28,9 @@ func TestBackgroundStartupOwnedByDaemon(t *testing.T) {
 	}
 	var mu sync.Mutex
 	var events []event
-	resultStarted, release, cancelled := make(chan struct{}), make(chan struct{}), make(chan struct{})
-	var resultOnce, releaseOnce, cancelOnce sync.Once
+	resultStarted, release := make(chan struct{}), make(chan struct{})
+	delivery := make(chan error, 1)
+	var resultOnce, releaseOnce sync.Once
 	m := startTelemetryMount(t, func(w http.ResponseWriter, r *http.Request) {
 		var batch []event
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxItem)).Decode(&batch); err != nil {
@@ -46,9 +47,17 @@ func TestBackgroundStartupOwnedByDaemon(t *testing.T) {
 				select {
 				case <-release:
 				case <-r.Context().Done():
-					cancelOnce.Do(func() { close(cancelled) })
-					return
 				}
+				err := r.Context().Err()
+				if err == nil {
+					w.WriteHeader(http.StatusOK)
+				}
+				select {
+				case delivery <- err:
+				default:
+					t.Error("unexpected extra mount result")
+				}
+				return
 			}
 		}
 		w.WriteHeader(200)
@@ -69,12 +78,13 @@ func TestBackgroundStartupOwnedByDaemon(t *testing.T) {
 	mounted, err := isMounted(m.mountPath)
 	require.NoError(t, err)
 	require.True(t, mounted, "daemon exited with parent")
-	select {
-	case <-cancelled:
-		t.Fatal("parent exit cancelled the mount result request")
-	default:
-	}
 	releaseOnce.Do(func() { close(release) })
+	select {
+	case err := <-delivery:
+		require.NoError(t, err, "parent exit cancelled the mount result request")
+	case <-time.After(3 * time.Second):
+		t.Fatal("telemetry handler did not finish")
+	}
 	mu.Lock()
 	defer mu.Unlock()
 	require.Len(t, events, 1)
