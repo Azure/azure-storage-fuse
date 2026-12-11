@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"syscall"
@@ -407,6 +408,12 @@ func (ac *AttrCache) CopyFromFile(options internal.CopyFromFileOptions) error {
 	err = ac.NextComponent().CopyFromFile(options)
 	if err == nil {
 		ac.lru.invalidatePath(options.Name)
+		// Uploading a blob can make previously missing virtual directories exist.
+		for parent := filepath.Dir(options.Name); parent != "." && parent != "/"; parent = filepath.Dir(parent) {
+			if item, ok := ac.lru.Peek(parent); ok && item.isNegativeEntry() {
+				ac.lru.invalidatePath(parent)
+			}
+		}
 	}
 	return err
 }

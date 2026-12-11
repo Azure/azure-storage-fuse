@@ -112,6 +112,7 @@ block_cache:
   cleanup-on-start: true|false <clear the disk cache directory at startup; also enabled by --cleanup-on-start=true. Default - false>
 
 # Disk cache related configuration
+# Reopening and closing a file retained after an upload failure retries the upload during the current mount.
 file_cache:
   # Required
   path: <path to local disk cache>
