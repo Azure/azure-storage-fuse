@@ -165,6 +165,12 @@ func (fc *FileCache) RenameFile(options internal.RenameFileOptions) error {
 	sflock.Lock()
 	defer sflock.Unlock()
 
+	retained := fc.hasFailedUpload(options.Src)
+	if retained && sflock.Count() > 0 {
+		log.Err("FileCache::RenameFile : %s with unuploaded data is open", options.Src)
+		return fmt.Errorf("%s with unuploaded data is open: %w", options.Src, syscall.EBUSY)
+	}
+
 	dflock := fc.fileLocks.Get(options.Dst)
 	dflock.Lock()
 	invalidateDst := false
@@ -182,7 +188,7 @@ func (fc *FileCache) RenameFile(options internal.RenameFileOptions) error {
 		return err
 	}
 
-	if fc.hasFailedUpload(options.Src) {
+	if retained {
 		if err := fc.relocateRetainedFile(options.Src, options.Dst); err != nil {
 			invalidateDst = true
 			log.Err("FileCache::RenameFile : failed to move unuploaded file %s to %s [%s]", options.Src, options.Dst, err.Error())
