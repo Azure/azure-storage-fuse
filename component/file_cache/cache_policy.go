@@ -25,7 +25,8 @@ type cachePolicyConfig struct {
 	highThreshold float64
 	lowThreshold  float64
 
-	fileLocks *common.LockMap
+	fileLocks       *common.LockMap
+	hasFailedUpload func(string) bool
 
 	policyTrace bool
 	statsFn     func(op, key string, val any)
@@ -40,6 +41,7 @@ type cachePolicy interface {
 	CacheValid(name string)      // Mark the file as hit
 	CacheInvalidate(name string) // Invalidate the file
 	CachePurge(name string)      // Schedule the file for deletion
+	CachePurgeNow(name string)   // Try deletion immediately without waiting for a busy file
 
 	IsCached(name string) bool // Whether or not the cache policy considers this file cached
 

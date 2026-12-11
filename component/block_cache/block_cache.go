@@ -1786,7 +1786,9 @@ func (bc *BlockCache) invalidateDirectory(name string) {
 	}
 
 	localPath := filepath.Join(bc.tmpPath, name)
-	_ = os.RemoveAll(localPath)
+	if err := os.RemoveAll(localPath); err != nil {
+		log.Err("BlockCache::invalidateDirectory : failed to remove %s [%s]", name, err.Error())
+	}
 }
 
 // DeleteDir: Recursively invalidate the directory and its children
@@ -1810,6 +1812,9 @@ func (bc *BlockCache) RenameDir(options internal.RenameDirOptions) error {
 	err := bc.NextComponent().RenameDir(options)
 	if err != nil {
 		log.Err("BlockCache::RenameDir : error %s [%s]", options.Src, err.Error())
+		// A failed rename may have moved some files, leaving stale blocks under either path.
+		bc.invalidateDirectory(options.Src)
+		bc.invalidateDirectory(options.Dst)
 		return err
 	}
 

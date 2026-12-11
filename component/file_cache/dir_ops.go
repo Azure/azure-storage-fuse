@@ -13,6 +13,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/Azure/azure-storage-fuse/v2/common"
 	"github.com/Azure/azure-storage-fuse/v2/common/log"
 	"github.com/Azure/azure-storage-fuse/v2/internal"
 )
@@ -22,12 +23,12 @@ func (fc *FileCache) scheduleInvalidateDir(name string) {
 	fc.bgWG.Add(1)
 	go func() {
 		defer fc.bgWG.Done()
-		fc.invalidateDirectory(name)
+		fc.invalidateDirectory(name, fc.policy.CachePurge)
 	}()
 }
 
 // invalidateDirectory recursively invalidates a directory in the file cache.
-func (fc *FileCache) invalidateDirectory(name string) {
+func (fc *FileCache) invalidateDirectory(name string, purge func(string)) {
 	log.Trace("FileCache::invalidateDirectory : %s", name)
 
 	localPath := filepath.Join(fc.tmpPath, name)
@@ -44,7 +45,7 @@ func (fc *FileCache) invalidateDirectory(name string) {
 		if err == nil && d != nil {
 			log.Debug("FileCache::invalidateDirectory : %s (%v) getting removed from cache", path, d.IsDir())
 			if !d.IsDir() {
-				fc.policy.CachePurge(path)
+				purge(path)
 			} else {
 				_ = deleteFile(path)
 			}
@@ -106,6 +107,20 @@ func newObjAttr(path string, info fs.FileInfo) *internal.ObjAttr {
 	return attrs
 }
 
+// hasRetainedDescendant keeps a local-only ancestor reachable while it holds unuploaded data.
+func (fc *FileCache) hasRetainedDescendant(name string) bool {
+	prefix := strings.TrimSuffix(name, "/")
+	if prefix != "" {
+		prefix += "/"
+	}
+	found := false
+	fc.failedUploads.Range(func(key, _ any) bool {
+		found = strings.HasPrefix(key.(string), prefix)
+		return !found
+	})
+	return found
+}
+
 // ReadDir: Consolidate entries in storage and local cache to return the children under this path.
 func (fc *FileCache) ReadDir(options internal.ReadDirOptions) ([]*internal.ObjAttr, error) {
 	log.Trace("FileCache::ReadDir : %s", options.Name)
@@ -147,10 +162,11 @@ func (fc *FileCache) ReadDir(options internal.ReadDirOptions) ([]*internal.ObjAt
 			entryCachePath := filepath.Join(fc.tmpPath, entryPath)
 
 			info, err := os.Stat(entryCachePath) // Grab local cache attributes
-			// All directory operations are guaranteed to be synced with storage so they cannot be in a case 2 or 3 state.
+			idx, ok := pathToIndex[entryPath]
+			if err == nil && info.IsDir() && !ok && fc.hasRetainedDescendant(entryPath) {
+				attrs = append(attrs, newObjAttr(entryPath, info))
+			}
 			if err == nil && !info.IsDir() {
-				idx, ok := pathToIndex[entryPath] // Grab the index of the corresponding storage attributes
-
 				if ok { // Case 3 (file in storage and in local cache) so update the relevant attributes
 					// Return from local cache only if file is not under download or deletion
 					// If file is under download then taking size or mod time from it will be incorrect.
@@ -159,7 +175,7 @@ func (fc *FileCache) ReadDir(options internal.ReadDirOptions) ([]*internal.ObjAt
 						attrs[idx].Size = info.Size()
 						attrs[idx].Mtime = info.ModTime()
 					}
-				} else if !fc.createEmptyFile { // Case 2 (file only in local cache) so create a new attributes and add them to the storage attributes
+				} else if !fc.createEmptyFile || fc.hasFailedUpload(entryPath) { // Case 2 (file only in local cache)
 					log.Debug("FileCache::ReadDir : serving %s from local cache", entryPath)
 					attr := newObjAttr(entryPath, info)
 					attrs = append(attrs, attr)
@@ -182,9 +198,13 @@ func (fc *FileCache) StreamDir(options internal.StreamDirOptions) ([]*internal.O
 	}
 
 	attrs, token, err := fc.NextComponent().StreamDir(options)
+	if err != nil && (!errors.Is(err, fs.ErrNotExist) || !fc.hasRetainedDescendant(options.Name)) {
+		return attrs, token, err
+	}
 
 	if token == "" {
 		// This is the last set of objects retrieved from container so we need to add local files here
+		storageEntries := len(attrs)
 		localPath := filepath.Join(fc.tmpPath, options.Name)
 		dirents, readErr := os.ReadDir(localPath)
 
@@ -196,7 +216,8 @@ func (fc *FileCache) StreamDir(options internal.StreamDirOptions) ([]*internal.O
 
 				info, statErr := os.Stat(entryCachePath) // Grab local cache attributes
 				// If local file is not locked then only use its attributes otherwise rely on container attributes
-				if statErr == nil && !info.IsDir() && !fc.fileLocks.Locked(entryPath) {
+				if statErr == nil && !fc.fileLocks.Locked(entryPath) &&
+					(!info.IsDir() || fc.hasRetainedDescendant(entryPath)) {
 					// This is an overhead for streamdir for now
 					// As list is paginated we have no way to know whether this particular item exists both in local cache
 					// and container or not. So we rely on getAttr to tell if entry was cached then it exists in storage too
@@ -207,6 +228,9 @@ func (fc *FileCache) StreamDir(options internal.StreamDirOptions) ([]*internal.O
 						attr := newObjAttr(entryPath, info)
 						attrs = append(attrs, attr)
 					}
+				}
+				if len(attrs) > storageEntries {
+					err = nil // A local listing is available even if the directory no longer exists in storage.
 				}
 			}
 		}
@@ -298,14 +322,116 @@ func (fc *FileCache) RenameDir(options internal.RenameDirOptions) error {
 		return err
 	}
 
-	err := fc.NextComponent().RenameDir(options)
+	// Files whose upload failed exist only locally. Check them before storage changes, and keep them locked until they
+	// have moved, so a failed check leaves both storage and the cache unchanged.
+	moves, err := fc.lockRetainedMoves(options.Src, options.Dst)
 	if err != nil {
-		log.Err("FileCache::RenameDir : error %s [%s]", options.Src, err.Error())
+		log.Err("FileCache::RenameDir : cannot rename %s [%s]", options.Src, err.Error())
 		return err
 	}
 
-	fc.scheduleInvalidateDir(options.Src)
-	// TLDR: Dst is guaranteed to be non-existent or empty.
-	// Note: We do not need to invalidate Dst due to the logic in our FUSE connector, see comments there.
-	return nil
+	err = fc.NextComponent().RenameDir(options)
+	if err == nil {
+		localErr := fc.relocateRetained(moves)
+		// A new failed upload may belong to a file created at the old name after storage moved it.
+		// Only the files locked before the rename are eligible for relocation.
+		if localErr == nil {
+			fc.failedUploads.Range(func(key, _ any) bool {
+				if name := key.(string); strings.HasPrefix(name, options.Src+"/") {
+					localErr = fmt.Errorf("unuploaded file retained at %s", name)
+					return false
+				}
+				return true
+			})
+		}
+		if localErr != nil {
+			err = fmt.Errorf("storage renamed %s to %s but cache reconciliation failed: %v: %w", options.Src, options.Dst, localErr, syscall.EIO)
+		}
+	} else if errors.Is(err, syscall.EBUSY) {
+		// Once storage has been called, EBUSY must not imply that nothing moved.
+		err = fmt.Errorf("storage rename %s to %s returned %v: %w", options.Src, options.Dst, err, syscall.EIO)
+	}
+	for _, m := range moves {
+		m.dstLock.Unlock()
+		m.srcLock.Unlock()
+	}
+	if err != nil {
+		log.Err("FileCache::RenameDir : error %s [%s]", options.Src, err.Error())
+		// A partial move can leave stale cache entries under either name.
+		fc.invalidateDirectory(options.Src, fc.policy.CachePurgeNow)
+		fc.invalidateDirectory(options.Dst, fc.policy.CachePurgeNow)
+	} else {
+		fc.scheduleInvalidateDir(options.Src)
+	}
+	return err
+}
+
+type retainedMove struct {
+	src, dst         string
+	srcLock, dstLock *common.LockMapItem
+}
+
+// retainedUnder returns the files under src whose upload failed, with their names under dst.
+func (fc *FileCache) retainedUnder(src, dst string) (names, newNames []string) {
+	fc.failedUploads.Range(func(key, _ any) bool {
+		if name := key.(string); strings.HasPrefix(name, src+"/") {
+			names = append(names, name)
+			newNames = append(newNames, dst+strings.TrimPrefix(name, src))
+		}
+		return true
+	})
+	return names, newNames
+}
+
+// lockRetainedMoves locks each file under src whose upload failed, and its destination, without waiting. It returns
+// EBUSY, holding no locks, if any of them is in use or if the destination also holds unuploaded data.
+func (fc *FileCache) lockRetainedMoves(src, dst string) ([]retainedMove, error) {
+	names, newNames := fc.retainedUnder(src, dst)
+	moves := make([]retainedMove, 0, len(names))
+	release := func() {
+		for _, m := range moves {
+			m.dstLock.Unlock()
+			m.srcLock.Unlock()
+		}
+	}
+
+	for i, name := range names {
+		m := retainedMove{src: name, dst: newNames[i], srcLock: fc.fileLocks.Get(name), dstLock: fc.fileLocks.Get(newNames[i])}
+		if !m.srcLock.TryLock() {
+			release()
+			return nil, fmt.Errorf("%s with unuploaded data is in use: %w", name, syscall.EBUSY)
+		}
+		if !m.dstLock.TryLock() {
+			m.srcLock.Unlock()
+			release()
+			return nil, fmt.Errorf("%s is in use: %w", m.dst, syscall.EBUSY)
+		}
+		moves = append(moves, m)
+
+		switch {
+		case !fc.hasFailedUpload(name):
+			// Uploaded since the scan, so nothing has to move.
+		case m.srcLock.Count() > 0 || m.dstLock.Count() > 0:
+			release()
+			return nil, fmt.Errorf("%s with unuploaded data is open: %w", name, syscall.EBUSY)
+		case fc.hasFailedUpload(m.dst):
+			release()
+			return nil, fmt.Errorf("%s and %s both hold unuploaded data: %w", name, m.dst, syscall.EBUSY)
+		}
+	}
+	return moves, nil
+}
+
+// relocateRetained moves locked files whose upload failed to their destination paths.
+func (fc *FileCache) relocateRetained(moves []retainedMove) error {
+	var moveErr error
+	for _, m := range moves {
+		if !fc.hasFailedUpload(m.src) {
+			continue
+		}
+		if err := fc.relocateRetainedFile(m.src, m.dst); err != nil {
+			moveErr = errors.Join(moveErr, fmt.Errorf("move retained %s to %s: %w", m.src, m.dst, err))
+		}
+	}
+	return moveErr
 }

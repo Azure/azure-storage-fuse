@@ -28,6 +28,8 @@ type FileCache struct {
 	policy    cachePolicy
 	statsMgr  *stats_manager.StatsCollector
 
+	failedUploads sync.Map // Blob paths with local data retained after a failed flush.
+
 	createEmptyFile bool
 	allowNonEmpty   bool
 	cacheTimeout    float64
@@ -55,6 +57,11 @@ const (
 	compName = "file_cache"
 	MB       = 1024 * 1024
 )
+
+func (fc *FileCache) hasFailedUpload(name string) bool {
+	_, failed := fc.failedUploads.Load(name)
+	return failed
+}
 
 // Verification to check satisfaction criteria with Component Interface
 var _ internal.Component = &FileCache{}

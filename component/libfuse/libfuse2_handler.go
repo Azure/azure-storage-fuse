@@ -972,7 +972,7 @@ func libfuse2_rename(src *C.char, dst *C.char) C.int {
 		err = fuseFS.NextComponent().RenameDir(internal.RenameDirOptions{Src: srcPath, Dst: dstPath})
 		if err != nil {
 			log.Err("Libfuse::libfuse2_rename : error renaming directory %s -> %s [%s]", srcPath, dstPath, err.Error())
-			return -C.int(errnoOf(err, syscall.ENAMETOOLONG))
+			return -C.int(errnoOf(err, syscall.ENAMETOOLONG, syscall.EBUSY))
 		}
 
 		libfuseStatsCollector.PushEvents(renameDir, srcPath, map[string]any{source: srcPath, dest: dstPath})
@@ -986,7 +986,7 @@ func libfuse2_rename(src *C.char, dst *C.char) C.int {
 		})
 		if err != nil {
 			log.Err("Libfuse::libfuse2_rename : error renaming file %s -> %s [%s]", srcPath, dstPath, err.Error())
-			return -C.EIO
+			return -C.int(errnoOf(err, syscall.EBUSY))
 		}
 
 		libfuseStatsCollector.PushEvents(renameFile, srcPath, map[string]any{source: srcPath, dest: dstPath})
