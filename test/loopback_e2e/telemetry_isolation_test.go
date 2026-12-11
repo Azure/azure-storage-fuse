@@ -30,7 +30,7 @@ func TestOrdinaryLoopbackMountDisablesTelemetry(t *testing.T) {
 		key, value, _ := strings.Cut(entry, "=")
 		t.Setenv(key, value)
 	}
-	mount := mountLoopback(t)
+	mount := mountLoopback(t, false)
 	if os.Getenv("BLOBFUSE_DISABLE_TELEMETRY") != "false" {
 		t.Fatal("ordinary mount launcher changed the parent environment")
 	}
