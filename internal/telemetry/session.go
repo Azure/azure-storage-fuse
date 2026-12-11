@@ -173,7 +173,8 @@ func (s *Session) configureLocked(properties map[string]string) {
 var approvedConfig = map[string]bool{
 	"pipeline_components": true, "stream_mode": true, "auth_mode": true,
 	"fuse_api_major": true, "libfuse_runtime_version": true,
-	"distro_name": true, "distro_version": true, "kernel_release": true,
+	"fuse_max_threads_configured": true,
+	"distro_name":                 true, "distro_version": true, "kernel_release": true,
 	"config_source": true, "deployment_environment": true,
 	"azstorage.account_type": true, "azstorage.endpoint_type": true, "azstorage.account_name": true,
 }
