@@ -44,7 +44,9 @@ func (fc *FileCache) invalidateDirectory(name string) {
 		if err == nil && d != nil {
 			log.Debug("FileCache::invalidateDirectory : %s (%v) getting removed from cache", path, d.IsDir())
 			if !d.IsDir() {
-				fc.policy.CachePurge(path)
+				if fileName, relErr := filepath.Rel(fc.tmpPath, path); relErr == nil {
+					fc.policy.CachePurge(fileName)
+				}
 			} else {
 				_ = deleteFile(path)
 			}
@@ -110,7 +112,7 @@ func newObjAttr(path string, info fs.FileInfo) *internal.ObjAttr {
 func (fc *FileCache) ReadDir(options internal.ReadDirOptions) ([]*internal.ObjAttr, error) {
 	log.Trace("FileCache::ReadDir : %s", options.Name)
 
-	if err := fc.validateObjectName(options.Name); err != nil {
+	if err := fc.validateDirListName(options.Name); err != nil {
 		log.Err("FileCache::ReadDir : invalid path %s", options.Name)
 		return nil, err
 	}
@@ -176,7 +178,7 @@ func (fc *FileCache) ReadDir(options internal.ReadDirOptions) ([]*internal.ObjAt
 
 // StreamDir : Add local files to the list retrieved from storage container
 func (fc *FileCache) StreamDir(options internal.StreamDirOptions) ([]*internal.ObjAttr, string, error) {
-	if err := fc.validateObjectName(options.Name); err != nil {
+	if err := fc.validateDirListName(options.Name); err != nil {
 		log.Err("FileCache::StreamDir : invalid path %s", options.Name)
 		return nil, "", err
 	}

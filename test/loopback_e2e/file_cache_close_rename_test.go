@@ -106,6 +106,25 @@ func TestFileCacheCloseRenameDoesNotHang(t *testing.T) {
 	t.Logf("completed %d file operations in %v", w.progress.Load(), *runDuration)
 }
 
+func TestFileCacheListsSubdirectory(t *testing.T) {
+	m := mountLoopback(t, true)
+	dir := filepath.Join("parent", "child")
+	if err := os.MkdirAll(filepath.Join(m.storage, dir), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(m.storage, dir, "file"), []byte("data"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	entries, err := os.ReadDir(filepath.Join(m.dir, dir))
+	if err != nil {
+		t.Fatalf("listing a subdirectory through file_cache: %v", err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "file" {
+		t.Fatalf("subdirectory listing: got %v, want only file", entries)
+	}
+}
+
 func TestReadOnlyMountRefreshesFileSize(t *testing.T) {
 	m := mountLoopback(t, false, "--read-only")
 	backendPath := filepath.Join(m.storage, "data")

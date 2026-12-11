@@ -31,6 +31,8 @@ type cachePolicyConfig struct {
 	statsFn     func(op, key string, val any)
 }
 
+// cachePolicy tracks cached files by object name: the path relative to the cache directory,
+// which is also the key of the file's lock in fileLocks.
 type cachePolicy interface {
 	StartPolicy() error
 	ShutdownPolicy() error

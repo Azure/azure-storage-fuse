@@ -9,6 +9,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 
@@ -173,21 +174,29 @@ func (fc *FileCache) logCacheReuse() {
 	log.Crit("FileCache::Start : reusing non-empty cache directory [%s]", fc.tmpPath)
 }
 
-// validateObjectName rejects names that would resolve outside the cache directory.
+// validateObjectName requires canonical names so file locks and cache policy keys agree.
 func (fc *FileCache) validateObjectName(name string) error {
-	if !common.IsValidObjectName(name) {
+	if name == "." || !common.IsValidObjectName(name) || (name != "" && filepath.Clean(name) != name) {
 		return syscall.EINVAL
 	}
 	return nil
 }
 
+// Directory listings may include the trailing slash that libfuse adds to non-root names.
+func (fc *FileCache) validateDirListName(name string) error {
+	if !common.IsValidObjectName(name) {
+		return syscall.EINVAL
+	}
+	return fc.validateObjectName(strings.TrimSuffix(name, "/"))
+}
+
 func (fc *FileCache) FileUsed(name string) error {
 	if err := fc.validateObjectName(name); err != nil {
+		log.Err("FileCache::FileUsed : invalid path %s", name)
 		return err
 	}
 	// Mark the file as recently used in the cache policy
-	localPath := filepath.Join(fc.tmpPath, name)
-	fc.policy.CacheValid(localPath)
+	fc.policy.CacheValid(name)
 	return nil
 }
 

@@ -6,7 +6,7 @@ package file_cache
 import (
 	"errors"
 	"io/fs"
-	"strings"
+	"path/filepath"
 	"sync"
 	"time"
 
@@ -244,7 +244,7 @@ func (p *lruPolicy) asyncCacheValid() {
 	for {
 		select {
 		case name := <-p.validateChan:
-			p.cacheValidate(name)
+			p.refresh(name)
 
 		case <-p.done:
 			return
@@ -252,25 +252,33 @@ func (p *lruPolicy) asyncCacheValid() {
 	}
 }
 
-func (p *lruPolicy) cacheValidate(name string) {
-	var node *lruNode = nil
+// refresh handles a hit that CacheValid queued for a file in the list. A file purged since then is
+// skipped, so the late hit does not add it back.
+func (p *lruPolicy) refresh(name string) {
+	if val, found := p.nodeMap.Load(name); found {
+		p.moveToFront(val.(*lruNode))
+	}
+}
 
+func (p *lruPolicy) cacheValidate(name string) {
 	val, found := p.nodeMap.Load(name)
 	if !found {
-		node = &lruNode{
-			name:    name,
-			next:    nil,
-			prev:    nil,
-			usage:   0,
-			deleted: false,
-		}
-		p.nodeMap.Store(name, node)
-	} else {
-		node = val.(*lruNode)
+		val, _ = p.nodeMap.LoadOrStore(name, &lruNode{name: name})
 	}
 
+	p.moveToFront(val.(*lruNode))
+}
+
+// moveToFront marks the file used and moves it to the head of the list.
+func (p *lruPolicy) moveToFront(node *lruNode) {
 	p.Lock()
 	defer p.Unlock()
+
+	// removeNode deletes the map entry before it takes the lock, so the node may have been removed
+	// since the caller looked it up.
+	if val, found := p.nodeMap.Load(node.name); !found || val != node {
+		return
+	}
 
 	node.deleted = false
 
@@ -486,19 +494,15 @@ func (p *lruPolicy) deleteExpiredNodes() {
 func (p *lruPolicy) deleteItem(name string) bool {
 	log.Trace("lruPolicy::deleteItem : Deleting %s", name)
 
-	azPath := strings.TrimPrefix(name, p.tmpPath)
-	if azPath == "" {
-		log.Err("lruPolicy::DeleteItem : Empty file name formed name : %s, tmpPath : %s", name, p.tmpPath)
+	// Delete only files below the cache directory, never the directory itself.
+	if !filepath.IsLocal(name) || filepath.Clean(name) == "." {
+		log.Err("lruPolicy::DeleteItem : invalid file name [%s]", name)
 		return true
 	}
 
-	if azPath[0] == '/' {
-		azPath = azPath[1:]
-	}
-
-	flock := p.fileLocks.Get(azPath)
+	flock := p.fileLocks.Get(name)
 	if !flock.TryLock() {
-		log.Debug("lruPolicy::DeleteItem : File is busy %s", azPath)
+		log.Debug("lruPolicy::DeleteItem : File is busy %s", name)
 		return false
 	}
 	defer flock.Unlock()
@@ -511,9 +515,10 @@ func (p *lruPolicy) deleteItem(name string) bool {
 	}
 
 	// There are no open handles for this file so its safe to remove this
-	err := deleteFile(name)
+	localPath := filepath.Join(p.tmpPath, name)
+	err := deleteFile(localPath)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		log.Err("lruPolicy::DeleteItem : failed to delete local file %s [%s]", name, err.Error())
+		log.Err("lruPolicy::DeleteItem : failed to delete local file %s [%s]", localPath, err.Error())
 	}
 
 	// File was deleted so try clearing its parent directory
