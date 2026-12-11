@@ -5,6 +5,8 @@ package cmd
 
 import (
 	"fmt"
+	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -81,12 +83,44 @@ func beginMountTelemetry() *telemetry.Session {
 			log.Warn("Microsoft telemetry: cannot clear daemon handoff")
 		}
 	}
+	if !input.Disabled && input.ConnectionString != "" {
+		input.HTTPClient, err = telemetryProxyClient()
+		if err != nil {
+			log.Warn("Microsoft telemetry inactive: invalid Storage proxy configuration")
+			return nil
+		}
+	}
 	session, err := telemetry.Start(input)
 	if err != nil {
 		log.Warn("Microsoft telemetry inactive: configuration or initialization failed")
 		return nil
 	}
 	return session
+}
+
+// telemetryProxyClient uses the explicit Storage proxy, if any, for HTTPS ingestion.
+func telemetryProxyClient() (*http.Client, error) {
+	for _, scheme := range []string{"https", "http"} {
+		var address string
+		if err := config.UnmarshalKey("azstorage."+scheme+"-proxy", &address); err != nil {
+			return nil, err
+		}
+		address = strings.TrimSpace(address)
+		if address == "" {
+			continue
+		}
+		if !strings.Contains(address, "://") {
+			address = scheme + "://" + address
+		}
+		proxy, err := url.Parse(address)
+		if err != nil || proxy.Hostname() == "" || (proxy.Scheme != "https" && proxy.Scheme != "http") {
+			return nil, fmt.Errorf("invalid %s proxy URL", scheme)
+		}
+		transport := http.DefaultTransport.(*http.Transport).Clone()
+		transport.Proxy = http.ProxyURL(proxy)
+		return &http.Client{Transport: transport}, nil
+	}
+	return nil, nil
 }
 
 func applyTelemetryHandoff(input *telemetry.Options, value string) error {

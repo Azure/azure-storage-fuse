@@ -211,7 +211,10 @@ func PipelineStartFailed() {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		if s.collectingLocked() && !s.resultRecorded {
-			s.stage, s.failure, s.errorCode = "pipeline_start", "component_start_failed", ""
+			if s.stage != "fuse_initialization" {
+				s.stage = "pipeline_start"
+			}
+			s.failure, s.errorCode = "component_start_failed", ""
 			s.reportFailureLocked()
 		}
 	}
