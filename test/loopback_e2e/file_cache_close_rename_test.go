@@ -423,7 +423,7 @@ func mountLoopbackWithCache(t *testing.T, directIO, prepopulateCache, cleanupOnS
 	args = append(args, mountArgs...)
 	m.cmd = exec.Command(bin, args...)
 	m.cmd.Stdout, m.cmd.Stderr = out, out
-	m.cmd.Env = append(os.Environ(), "GOTRACEBACK=all")
+	m.cmd.Env = append(os.Environ(), "GOTRACEBACK=all", "BLOBFUSE_DISABLE_TELEMETRY=true")
 	if err := m.cmd.Start(); err != nil {
 		_ = out.Close()
 		t.Fatalf("failed to start blobfuse2: %v", err)
