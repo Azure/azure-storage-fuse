@@ -1133,7 +1133,7 @@ func libfuse_rename(src *C.char, dst *C.char, flags C.uint) C.int {
 		})
 		if err != nil {
 			log.Err("Libfuse::libfuse_rename : error renaming directory %s -> %s [%s]", srcPath, dstPath, err.Error())
-			return -C.int(errnoOf(err, syscall.ENAMETOOLONG))
+			return -C.int(errnoOf(err, syscall.ENAMETOOLONG, syscall.EBUSY))
 		}
 
 		libfuseStatsCollector.PushEvents(renameDir, srcPath, map[string]any{source: srcPath, dest: dstPath})

@@ -13,6 +13,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/Azure/azure-storage-fuse/v2/common"
 	"github.com/Azure/azure-storage-fuse/v2/common/log"
 	"github.com/Azure/azure-storage-fuse/v2/internal"
 )
@@ -22,12 +23,12 @@ func (fc *FileCache) scheduleInvalidateDir(name string) {
 	fc.bgWG.Add(1)
 	go func() {
 		defer fc.bgWG.Done()
-		fc.invalidateDirectory(name)
+		fc.invalidateDirectory(name, fc.policy.CachePurge)
 	}()
 }
 
 // invalidateDirectory recursively invalidates a directory in the file cache.
-func (fc *FileCache) invalidateDirectory(name string) {
+func (fc *FileCache) invalidateDirectory(name string, purge func(string)) {
 	log.Trace("FileCache::invalidateDirectory : %s", name)
 
 	localPath := filepath.Join(fc.tmpPath, name)
@@ -44,7 +45,7 @@ func (fc *FileCache) invalidateDirectory(name string) {
 		if err == nil && d != nil {
 			log.Debug("FileCache::invalidateDirectory : %s (%v) getting removed from cache", path, d.IsDir())
 			if !d.IsDir() {
-				fc.policy.CachePurge(path)
+				purge(path)
 			} else {
 				_ = deleteFile(path)
 			}
@@ -298,14 +299,124 @@ func (fc *FileCache) RenameDir(options internal.RenameDirOptions) error {
 		return err
 	}
 
-	err := fc.NextComponent().RenameDir(options)
+	// Files whose upload failed exist only locally. Check them before storage changes, and keep them locked until they
+	// have moved, so a failed check leaves both storage and the cache unchanged.
+	moves, err := fc.lockRetainedMoves(options.Src, options.Dst)
 	if err != nil {
-		log.Err("FileCache::RenameDir : error %s [%s]", options.Src, err.Error())
+		log.Err("FileCache::RenameDir : cannot rename %s [%s]", options.Src, err.Error())
 		return err
 	}
 
+	err = fc.NextComponent().RenameDir(options)
+	if err == nil {
+		localErr := fc.relocateRetained(moves)
+		// A new failed upload may belong to a file created at the old name after storage moved it.
+		// Only the files locked before the rename are eligible for relocation.
+		if localErr == nil {
+			fc.failedUploads.Range(func(key, _ any) bool {
+				if name := key.(string); strings.HasPrefix(name, options.Src+"/") {
+					localErr = fmt.Errorf("unuploaded file retained at %s", name)
+					return false
+				}
+				return true
+			})
+		}
+		if localErr != nil {
+			err = fmt.Errorf("storage renamed %s to %s but cache reconciliation failed: %v: %w", options.Src, options.Dst, localErr, syscall.EIO)
+		}
+	} else if errors.Is(err, syscall.EBUSY) {
+		// Once storage has been called, EBUSY must not imply that nothing moved.
+		err = fmt.Errorf("storage rename %s to %s returned %v: %w", options.Src, options.Dst, err, syscall.EIO)
+	}
+	for _, m := range moves {
+		m.dstLock.Unlock()
+		m.srcLock.Unlock()
+	}
 	fc.scheduleInvalidateDir(options.Src)
-	// TLDR: Dst is guaranteed to be non-existent or empty.
-	// Note: We do not need to invalidate Dst due to the logic in our FUSE connector, see comments there.
-	return nil
+	if err != nil {
+		log.Err("FileCache::RenameDir : error %s [%s]", options.Src, err.Error())
+		// A caller may open a moved child as soon as the rename returns.
+		fc.invalidateDirectory(options.Dst, fc.policy.CachePurgeNow)
+	}
+	return err
+}
+
+type retainedMove struct {
+	src, dst         string
+	srcLock, dstLock *common.LockMapItem
+}
+
+// retainedUnder returns the files under src whose upload failed, with their names under dst.
+func (fc *FileCache) retainedUnder(src, dst string) (names, newNames []string) {
+	fc.failedUploads.Range(func(key, _ any) bool {
+		if name := key.(string); strings.HasPrefix(name, src+"/") {
+			names = append(names, name)
+			newNames = append(newNames, dst+strings.TrimPrefix(name, src))
+		}
+		return true
+	})
+	return names, newNames
+}
+
+// lockRetainedMoves locks each file under src whose upload failed, and its destination, without waiting. It returns
+// EBUSY, holding no locks, if any of them is in use or if the destination also holds unuploaded data.
+func (fc *FileCache) lockRetainedMoves(src, dst string) ([]retainedMove, error) {
+	names, newNames := fc.retainedUnder(src, dst)
+	moves := make([]retainedMove, 0, len(names))
+	release := func() {
+		for _, m := range moves {
+			m.dstLock.Unlock()
+			m.srcLock.Unlock()
+		}
+	}
+
+	for i, name := range names {
+		m := retainedMove{src: name, dst: newNames[i], srcLock: fc.fileLocks.Get(name), dstLock: fc.fileLocks.Get(newNames[i])}
+		if !m.srcLock.TryLock() {
+			release()
+			return nil, fmt.Errorf("%s with unuploaded data is in use: %w", name, syscall.EBUSY)
+		}
+		if !m.dstLock.TryLock() {
+			m.srcLock.Unlock()
+			release()
+			return nil, fmt.Errorf("%s is in use: %w", m.dst, syscall.EBUSY)
+		}
+		moves = append(moves, m)
+
+		switch {
+		case !fc.hasFailedUpload(name):
+			// Uploaded since the scan, so nothing has to move.
+		case m.srcLock.Count() > 0 || m.dstLock.Count() > 0:
+			release()
+			return nil, fmt.Errorf("%s with unuploaded data is open: %w", name, syscall.EBUSY)
+		case fc.hasFailedUpload(m.dst):
+			release()
+			return nil, fmt.Errorf("%s and %s both hold unuploaded data: %w", name, m.dst, syscall.EBUSY)
+		}
+	}
+	return moves, nil
+}
+
+// relocateRetained moves locked files whose upload failed to their destination paths.
+func (fc *FileCache) relocateRetained(moves []retainedMove) error {
+	var moveErr error
+	for _, m := range moves {
+		if !fc.hasFailedUpload(m.src) {
+			continue
+		}
+		from, to := filepath.Join(fc.tmpPath, m.src), filepath.Join(fc.tmpPath, m.dst)
+		err := os.MkdirAll(filepath.Dir(to), fc.defaultPermission)
+		if err == nil {
+			err = os.Rename(from, to)
+		}
+		if err != nil {
+			moveErr = errors.Join(moveErr, fmt.Errorf("move retained %s to %s: %w", m.src, m.dst, err))
+			continue
+		}
+		fc.failedUploads.Delete(m.src)
+		fc.failedUploads.Store(m.dst, struct{}{})
+		fc.policy.CachePurge(from)
+		fc.policy.CacheValid(to)
+	}
+	return moveErr
 }

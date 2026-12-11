@@ -19,6 +19,10 @@ This release includes all changes of [2.5.7-preview.1](https://github.com/Azure/
 - At mount startup, log whether a file cache configured for reuse is empty or reusing existing files, and whether `cleanup-on-start` is enabled for file cache, disk-backed block cache, or xload. ([PR #2533](https://github.com/Azure/azure-storage-fuse/pull/2533))
 - With `file_cache`, `chmod` no longer reports success (updating only the local cached file, or doing nothing when uncached) when changing permissions in storage fails with `EIO`. ([PR #2542](https://github.com/Azure/azure-storage-fuse/pull/2542))
 - Fix `file_cache` unmounts hanging when the cache validation queue fills up during shutdown, wait for in-flight directory cache invalidations before stopping the eviction policy, and avoid a panic on config reload when `file_cache` is not configured. ([PR #2542](https://github.com/Azure/azure-storage-fuse/pull/2542))
+- `block_cache` preserves existing bytes when growing or shrinking blobs with no committed blocks that are at most 256 MiB before truncation. Growth zero-fills the added space. ([PR #2550](https://github.com/Azure/azure-storage-fuse/pull/2550))
+- On flat-namespace accounts, a file rename keeps the source and returns an error if the copy fails, is aborted, or its status cannot be read. ([PR #2550](https://github.com/Azure/azure-storage-fuse/pull/2550))
+- On flat-namespace accounts, partial directory renames return an error without rolling back. Concurrently deleted files are skipped, and cache invalidation covers both paths on failure. ([PR #2550](https://github.com/Azure/azure-storage-fuse/pull/2550))
+- `file_cache` retains files whose upload failed during the current mount and retries the upload when a reopened file is closed. A directory rename rejected with `EBUSY` never reaches storage; `EIO` can mean storage moved the directory but the cache could not finish. Retry the upload or save a copy before unmounting, which clears the cache. ([PR #2550](https://github.com/Azure/azure-storage-fuse/pull/2550))
 
 **Other Changes**
 

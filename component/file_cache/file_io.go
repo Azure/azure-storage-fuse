@@ -60,6 +60,7 @@ func (fc *FileCache) CreateFile(options internal.CreateFileOptions) (*handlemap.
 		log.Err("FileCache::CreateFile : error opening local file %s [%s]", options.Name, err.Error())
 		return nil, err
 	}
+	fc.failedUploads.Delete(options.Name)
 	// The user might change permissions WHILE creating the file therefore we need to account for that
 	if options.Mode != common.DefaultFilePermissionBits {
 		fc.missedChmodList.LoadOrStore(options.Name, true)
@@ -129,7 +130,10 @@ func (fc *FileCache) isDownloadRequired(localPath string, blobPath string, flock
 		downloadRequired = true
 	}
 
-	if fileExists && flock.Count() > 0 {
+	retainLocal := fileExists && fc.hasFailedUpload(blobPath)
+	if retainLocal {
+		downloadRequired = false
+	} else if fileExists && flock.Count() > 0 {
 		// file exists in local cache and there is already a handle open for it
 		// In this case we cannot redownload the file from container
 		log.Info("FileCache::isDownloadRequired : Need to re-download %s, but skipping as handle is already open", blobPath)
@@ -146,7 +150,7 @@ func (fc *FileCache) isDownloadRequired(localPath string, blobPath string, flock
 		}
 	}
 
-	if fc.refreshSec != 0 && !downloadRequired && attr != nil && stat != nil {
+	if fc.refreshSec != 0 && !downloadRequired && !retainLocal && attr != nil && stat != nil {
 		// We decided that based on lmt of file file-cache-timeout has not expired
 		// However, user has configured refresh time then check time has elapsed since last download time of file or not
 		// If so, compare the lmt of file in local cache and once in container and redownload only if lmt of container is latest.
@@ -222,7 +226,7 @@ func (fc *FileCache) OpenFile(options internal.OpenFileOptions) (*handlemap.Hand
 			return nil, err
 		}
 
-		if options.Flags&os.O_TRUNC != 0 {
+		if options.Flags&os.O_TRUNC != 0 || (!downloadRequired && fc.hasFailedUpload(options.Name)) {
 			fileSize = 0
 		}
 
@@ -303,7 +307,8 @@ func (fc *FileCache) OpenFile(options internal.OpenFileOptions) (*handlemap.Hand
 	flock.Inc()
 
 	handle := handlemap.NewHandle(options.Name)
-	if options.Flags&os.O_TRUNC != 0 {
+	// A retained file holds data that never reached storage, so the next close retries its upload.
+	if options.Flags&os.O_TRUNC != 0 || (!downloadRequired && fc.hasFailedUpload(options.Name)) {
 		handle.Flags.Set(handlemap.HandleFlagDirty)
 	}
 	inf, err := f.Stat()
@@ -369,7 +374,7 @@ func (fc *FileCache) ReleaseFile(options internal.ReleaseFileOptions) error {
 
 		// Another handle may still use this path, possibly for a new file created after a rename.
 		// In that case, leave deletion to the cache policy, which skips files with open handles.
-		if flock.Count() == 0 {
+		if flock.Count() == 0 && !fc.hasFailedUpload(options.Handle.Path) {
 			err = deleteFile(localPath)
 			if err != nil && !errors.Is(err, fs.ErrNotExist) {
 				log.Err("FileCache::releaseFileInternal : failed to delete local file %s [%s]", localPath, err.Error())
@@ -549,6 +554,15 @@ func (fc *FileCache) FlushFile(options internal.FlushFileOptions) error {
 		return nil
 	}
 
+	uploaded := false
+	defer func() {
+		if uploaded {
+			fc.failedUploads.Delete(options.Handle.Path)
+		} else {
+			fc.failedUploads.Store(options.Handle.Path, struct{}{})
+		}
+	}()
+
 	f := options.Handle.GetFileObject()
 	if f == nil {
 		log.Err("FileCache::FlushFile : error [couldn't find fd in handle] %s", options.Handle.Path)
@@ -579,7 +593,6 @@ func (fc *FileCache) FlushFile(options internal.FlushFileOptions) error {
 	// upload rather than returning before the data is in storage.
 	options.Handle.Flags.Set(handlemap.HandleFlagFlushing)
 	options.Handle.Flags.Clear(handlemap.HandleFlagDirty)
-	uploaded := false
 	defer func() {
 		if !uploaded {
 			options.Handle.Flags.Set(handlemap.HandleFlagDirty) // the next flush or close retries the upload
