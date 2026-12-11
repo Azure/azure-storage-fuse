@@ -263,8 +263,7 @@ func (p *lruPolicy) refresh(name string) {
 func (p *lruPolicy) cacheValidate(name string) {
 	val, found := p.nodeMap.Load(name)
 	if !found {
-		val = &lruNode{name: name}
-		p.nodeMap.Store(name, val)
+		val, _ = p.nodeMap.LoadOrStore(name, &lruNode{name: name})
 	}
 
 	p.moveToFront(val.(*lruNode))

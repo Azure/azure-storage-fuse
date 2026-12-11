@@ -708,6 +708,34 @@ func (suite *fileCacheTestSuite) TestStreamDirCase2() {
 	suite.assert.Equal(file3, dir[3].Path)
 }
 
+func (suite *fileCacheTestSuite) TestDirectoryListingsAllowTrailingSlash() {
+	const dir = "dir/nested"
+	suite.Require().NoError(os.MkdirAll(filepath.Join(suite.fake_storage_path, dir), 0755))
+	suite.Require().NoError(os.WriteFile(filepath.Join(suite.fake_storage_path, dir, "remote"), []byte("remote"), 0600))
+	suite.Require().NoError(os.MkdirAll(filepath.Join(suite.cache_path, dir), 0755))
+	suite.Require().NoError(os.WriteFile(filepath.Join(suite.cache_path, dir, "local"), []byte("local"), 0600))
+
+	for _, method := range []string{"ReadDir", "StreamDir"} {
+		suite.Run(method, func() {
+			var attrs []*internal.ObjAttr
+			var err error
+			if method == "ReadDir" {
+				attrs, err = suite.fileCache.ReadDir(internal.ReadDirOptions{Name: dir + "/"})
+			} else {
+				var token string
+				attrs, token, err = suite.fileCache.StreamDir(internal.StreamDirOptions{Name: dir + "/"})
+				suite.Empty(token)
+			}
+			suite.Require().NoError(err)
+			var names []string
+			for _, attr := range attrs {
+				names = append(names, attr.Path)
+			}
+			suite.ElementsMatch([]string{dir + "/remote", dir + "/local"}, names)
+		})
+	}
+}
+
 func (suite *fileCacheTestSuite) TestFileUsed() {
 	defer suite.cleanupTest()
 	err := suite.fileCache.FileUsed("temp")
@@ -2158,12 +2186,15 @@ func (suite *fileCacheTestSuite) TestFileCachePathTraversalRejected() {
 		"../../etc/crontab",
 		"a/../../escape",
 		"../" + filepath.Base(suite.cache_path) + "/file",
+		"/",
 		"/absolute",
 		`../dir\file`,
 		"./file",
 		"dir/./file",
 		"dir//file",
-		"dir/file/",
+		"dir/file//",
+		"dir/./file/",
+		"dir//file/",
 		"dir/../file",
 	}
 

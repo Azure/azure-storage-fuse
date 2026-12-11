@@ -112,7 +112,7 @@ func newObjAttr(path string, info fs.FileInfo) *internal.ObjAttr {
 func (fc *FileCache) ReadDir(options internal.ReadDirOptions) ([]*internal.ObjAttr, error) {
 	log.Trace("FileCache::ReadDir : %s", options.Name)
 
-	if err := fc.validateObjectName(options.Name); err != nil {
+	if err := fc.validateDirListName(options.Name); err != nil {
 		log.Err("FileCache::ReadDir : invalid path %s", options.Name)
 		return nil, err
 	}
@@ -178,7 +178,7 @@ func (fc *FileCache) ReadDir(options internal.ReadDirOptions) ([]*internal.ObjAt
 
 // StreamDir : Add local files to the list retrieved from storage container
 func (fc *FileCache) StreamDir(options internal.StreamDirOptions) ([]*internal.ObjAttr, string, error) {
-	if err := fc.validateObjectName(options.Name); err != nil {
+	if err := fc.validateDirListName(options.Name); err != nil {
 		log.Err("FileCache::StreamDir : invalid path %s", options.Name)
 		return nil, "", err
 	}

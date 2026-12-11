@@ -111,6 +111,36 @@ func (suite *lruPolicyTestSuite) TestCacheValid() {
 	suite.assert.Equal(1, node.usage)
 }
 
+func (suite *lruPolicyTestSuite) TestConcurrentCacheMissesShareNode() {
+	defer suite.cleanupTest()
+	p := suite.policy
+	suite.Require().NoError(p.ShutdownPolicy())
+	p.validateChan = nil
+
+	for range 128 {
+		start := make(chan struct{})
+		var ready, done sync.WaitGroup
+		for range 32 {
+			ready.Add(1)
+			done.Add(1)
+			go func() {
+				defer done.Done()
+				ready.Done()
+				<-start
+				p.CacheValid("temp")
+			}()
+		}
+		ready.Wait()
+		close(start)
+		done.Wait()
+
+		suite.Require().Equal([]string{"temp", "__", "##"}, suite.listNodes())
+		p.CachePurge("temp")
+		suite.Require().False(p.IsCached("temp"))
+		suite.Require().Equal([]string{"__", "##"}, suite.listNodes())
+	}
+}
+
 func (suite *lruPolicyTestSuite) TestCacheInvalidate() {
 	defer suite.cleanupTest()
 	f, _ := os.Create(filepath.Join(suite.cachePath, "temp"))

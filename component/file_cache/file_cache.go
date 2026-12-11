@@ -9,6 +9,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 
@@ -179,6 +180,14 @@ func (fc *FileCache) validateObjectName(name string) error {
 		return syscall.EINVAL
 	}
 	return nil
+}
+
+// Directory listings may include the trailing slash that libfuse adds to non-root names.
+func (fc *FileCache) validateDirListName(name string) error {
+	if !common.IsValidObjectName(name) {
+		return syscall.EINVAL
+	}
+	return fc.validateObjectName(strings.TrimSuffix(name, "/"))
 }
 
 func (fc *FileCache) FileUsed(name string) error {
