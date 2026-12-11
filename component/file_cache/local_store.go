@@ -128,25 +128,13 @@ func (s *localStore) remove(name string) error {
 	return os.Remove(s.path(name))
 }
 
-// deleteFile deletes the named file. A missing file counts as deleted. If deleting fails with a
-// permission error, deleteFile sets the file's mode to 0666 and tries again.
+// deleteFile deletes the named file without changing permissions. A missing file counts as deleted.
 func (s *localStore) deleteFile(name string) error {
 	path := s.path(name)
 	log.Debug("localStore::deleteFile : attempting to delete %s", path)
 
 	err := os.Remove(path)
-	if err != nil && errors.Is(err, fs.ErrPermission) {
-		// File is not having delete permissions so change the mode and retry deletion
-		log.Warn("localStore::deleteFile : failed to delete %s due to permission", path)
-
-		err = os.Chmod(path, os.FileMode(0666))
-		if err != nil {
-			log.Err("localStore::deleteFile : %s failed to reset permissions", path)
-			return err
-		}
-
-		err = os.Remove(path)
-	} else if err != nil && errors.Is(err, fs.ErrNotExist) {
+	if errors.Is(err, fs.ErrNotExist) {
 		log.Debug("localStore::deleteFile : %s does not exist in local cache", path)
 		return nil
 	}

@@ -32,6 +32,36 @@ func (suite *localStoreTestSuite) TestDeleteMissingFile() {
 	suite.NoError(suite.store.deleteFile("missing"))
 }
 
+func (suite *localStoreTestSuite) TestDeletePermissionErrorPreservesMode() {
+	dir := filepath.Join(suite.store.dir, "locked")
+	suite.Require().NoError(os.Mkdir(dir, 0700))
+	path := filepath.Join(dir, "file")
+	suite.Require().NoError(os.WriteFile(path, []byte("data"), 0600))
+	suite.Require().NoError(os.Symlink("missing", filepath.Join(dir, "link")))
+	probe := filepath.Join(dir, "probe")
+	suite.Require().NoError(os.WriteFile(probe, nil, 0600))
+
+	suite.Require().NoError(os.Chmod(dir, 0500))
+	suite.T().Cleanup(func() {
+		suite.NoError(os.Chmod(dir, 0700))
+	})
+	err := os.Remove(probe)
+	if err == nil {
+		suite.T().Skip("ordinary removal succeeded; directory permission denial cannot be exercised")
+	}
+	suite.Require().ErrorIs(err, fs.ErrPermission)
+
+	for _, name := range []string{"locked/file", "locked/link"} {
+		suite.ErrorIs(suite.store.deleteFile(name), fs.ErrPermission)
+	}
+
+	info, err := os.Stat(path)
+	suite.Require().NoError(err)
+	suite.Equal(fs.FileMode(0600), info.Mode().Perm(), "failed deletion must not widen file permissions")
+	_, err = os.Lstat(filepath.Join(dir, "link"))
+	suite.NoError(err)
+}
+
 func (suite *localStoreTestSuite) TestOpenForUploadRestoresMode() {
 	path := filepath.Join(suite.store.dir, "file")
 	suite.Require().NoError(os.WriteFile(path, []byte("data"), 0200))

@@ -22,6 +22,7 @@ This release includes all changes of [2.5.7-preview.1](https://github.com/Azure/
 - With `file_cache` and `timeout-sec: 0`, closing a file left an entry for it in the eviction list after the cached file was deleted, so blobfuse2's memory use grew with the number of distinct files opened during the mount. Concurrent cache misses now also share one eviction entry per file instead of leaving duplicate entries behind. ([PR #2547](https://github.com/Azure/azure-storage-fuse/pull/2547))
 - Reject noncanonical object names in `file_cache` so path aliases cannot bypass the lock protecting an open cached file during eviction. Reject `.` and `./` root aliases so they cannot list a different storage prefix from the local cache root; the root name remains empty. Directory listings still accept the single trailing slash supplied by libfuse, so listing subdirectories continues to work. ([PR #2547](https://github.com/Azure/azure-storage-fuse/pull/2547))
 - With `file_cache`, restore the original permissions when opening a write-only cached file for upload fails after temporarily adding read access, and serialize `chmod` with upload permission changes so cleanup cannot undo a concurrent permission update. ([PR #2548](https://github.com/Azure/azure-storage-fuse/pull/2548))
+- With `file_cache`, a failed local cache deletion no longer changes the file's permissions to `0666` or replaces the original removal error with a chmod error. ([PR #2548](https://github.com/Azure/azure-storage-fuse/pull/2548))
 
 **Other Changes**
 
