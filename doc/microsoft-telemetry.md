@@ -17,6 +17,9 @@ Any explicit disable wins. Settings apply at mount startup; remount to change
 them. A background child also honors its parent's startup opt-out decision.
 Disabling telemetry cannot withdraw events already received.
 
+`--disable-telemetry` does not affect `--telemetry` (`azstorage.telemetry`),
+which adds a custom string to the User-Agent of Azure Storage requests.
+
 `BLOBFUSE_TELEMETRY_CONNECTION_STRING` is the only destination override. Its
 ingestion URL must use HTTPS, a regional
 `<region>.in.applicationinsights.azure.com` hostname, and port 443 (explicit or
@@ -47,10 +50,18 @@ Startup results also include approved settings the customer supplied
 (`<component>.customer_provided_parameters.<setting>`) and values sized
 automatically by BlobFuse (`dynamic_parameters.<component>.<setting>`). Fixed
 defaults are omitted, though an automatic value can still land on a fixed floor
-or cap. Values over 1,024 bytes are omitted. `config_source` (`yaml`, `cli`,
-`env`, a combination, or `defaults`) describes only the reported customer
-settings. Legacy `stream`, `lfuse` and `-o` inputs are reported under their
-`stream` and `libfuse` names.
+or cap. Values over 1,024 bytes are omitted. Legacy `stream`, `lfuse` and `-o`
+inputs are reported under their `stream` and `libfuse` names.
+
+On FUSE readiness, `fuse_max_threads_configured` reports the resolved
+`max-fuse-threads` setting, including the default of 128. It is not a measured
+thread count or a guarantee that the loaded libfuse applies the worker cap.
+
+`config_source` describes only the reported customer settings. `both` means
+at least one reported setting came from YAML and another came from the CLI.
+If the CLI overrides a YAML setting, that setting counts only as CLI input.
+Single sources are `yaml`, `cli`, or `env`; other combinations use `+` (for
+example, `yaml+env`). `defaults` means no explicit settings were reported.
 
 The configured account name is sent if it has a valid Storage account name
 format, regardless of the endpoint hostname.
