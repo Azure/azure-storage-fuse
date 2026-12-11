@@ -38,7 +38,7 @@ func (suite *lruPolicyTestSuite) SetupTest() {
 	suite.assert.NoError(err)
 
 	cfg := cachePolicyConfig{
-		tmpPath:       suite.cachePath,
+		local:         &localStore{dir: suite.cachePath},
 		cacheTimeout:  0,
 		maxEviction:   defaultMaxEviction,
 		maxSizeMB:     0,
@@ -80,7 +80,7 @@ func (suite *lruPolicyTestSuite) TestDefault() {
 func (suite *lruPolicyTestSuite) TestUpdateConfig() {
 	defer suite.cleanupTest()
 	config := cachePolicyConfig{
-		tmpPath:       suite.cachePath,
+		local:         &localStore{dir: suite.cachePath},
 		cacheTimeout:  120,
 		maxEviction:   100,
 		maxSizeMB:     10,
@@ -158,7 +158,7 @@ func (suite *lruPolicyTestSuite) TestCacheInvalidateTimeout() {
 	suite.cleanupTest()
 
 	config := cachePolicyConfig{
-		tmpPath:       suite.cachePath,
+		local:         &localStore{dir: suite.cachePath},
 		cacheTimeout:  1,
 		maxEviction:   defaultMaxEviction,
 		maxSizeMB:     0,
@@ -281,7 +281,7 @@ func (suite *lruPolicyTestSuite) TestNewPurgesDoNotRetryBusyFile() {
 
 	purgeRetryInterval = time.Hour
 	suite.setupTestHelper(cachePolicyConfig{
-		tmpPath:       suite.cachePath,
+		local:         &localStore{dir: suite.cachePath},
 		maxEviction:   defaultMaxEviction,
 		highThreshold: defaultMaxThreshold,
 		lowThreshold:  defaultMinThreshold,
@@ -331,7 +331,7 @@ func (suite *lruPolicyTestSuite) TestTimeout() {
 	suite.cleanupTest()
 
 	config := cachePolicyConfig{
-		tmpPath:       suite.cachePath,
+		local:         &localStore{dir: suite.cachePath},
 		cacheTimeout:  1,
 		maxEviction:   defaultMaxEviction,
 		maxSizeMB:     0,
@@ -354,7 +354,7 @@ func (suite *lruPolicyTestSuite) TestMaxEvictionDefault() {
 	suite.cleanupTest()
 
 	config := cachePolicyConfig{
-		tmpPath:       suite.cachePath,
+		local:         &localStore{dir: suite.cachePath},
 		cacheTimeout:  1,
 		maxEviction:   defaultMaxEviction,
 		maxSizeMB:     0,
@@ -381,7 +381,7 @@ func (suite *lruPolicyTestSuite) TestMaxEviction() {
 	suite.cleanupTest()
 
 	config := cachePolicyConfig{
-		tmpPath:       suite.cachePath,
+		local:         &localStore{dir: suite.cachePath},
 		cacheTimeout:  1,
 		maxEviction:   5,
 		maxSizeMB:     0,
@@ -410,7 +410,7 @@ func (suite *lruPolicyTestSuite) TestPartialEvictionKeepsListLinked() {
 	suite.cleanupTest()
 
 	suite.setupTestHelper(cachePolicyConfig{
-		tmpPath:       suite.cachePath,
+		local:         &localStore{dir: suite.cachePath},
 		maxEviction:   2,
 		highThreshold: defaultMaxThreshold,
 		lowThreshold:  defaultMinThreshold,
@@ -438,7 +438,7 @@ func (suite *lruPolicyTestSuite) TestShutdownPolicyIdempotent() {
 	defer suite.cleanupTest()
 
 	unstarted := NewLRUPolicy(cachePolicyConfig{
-		tmpPath:       suite.cachePath,
+		local:         &localStore{dir: suite.cachePath},
 		maxEviction:   defaultMaxEviction,
 		highThreshold: defaultMaxThreshold,
 		lowThreshold:  defaultMinThreshold,

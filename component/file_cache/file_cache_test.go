@@ -778,6 +778,15 @@ func (suite *fileCacheTestSuite) TestIsDirEmpty() {
 	suite.assert.True(empty)
 }
 
+func (suite *fileCacheTestSuite) TestIsDirEmptyRootKeepsCacheDirectory() {
+	child := filepath.Join(suite.cache_path, "empty", "nested")
+	suite.Require().NoError(os.MkdirAll(child, 0755))
+
+	suite.True(suite.fileCache.IsDirEmpty(internal.IsDirEmptyOptions{Name: ""}))
+	suite.DirExists(suite.cache_path)
+	suite.NoDirExists(filepath.Join(suite.cache_path, "empty"))
+}
+
 func (suite *fileCacheTestSuite) TestIsDirEmptyWithCachePathInName() {
 	defer suite.cleanupTest()
 
@@ -1396,6 +1405,59 @@ func (suite *fileCacheTestSuite) TestFlushFile() {
 	// Check that fake_storage updated with data
 	d, _ := os.ReadFile(suite.fake_storage_path + "/" + file)
 	suite.assert.Equal(data, d)
+}
+
+func (suite *fileCacheTestSuite) TestFlushFileRestoresUploadMode() {
+	for _, tc := range []struct {
+		name      string
+		uploadErr error
+	}{
+		{name: "success"},
+		{name: "failure", uploadErr: syscall.EIO},
+	} {
+		suite.Run(tc.name, func() {
+			mockCtrl := gomock.NewController(suite.T())
+			defer mockCtrl.Finish()
+			fc, mockComponent, cachePath, cleanup := suite.setupMockFileCacheForFlush(mockCtrl)
+			defer cleanup()
+
+			const name = "upload"
+			handle := suite.createFileForFlush(fc, name)
+			defer handle.GetFileObject().Close()
+			_, err := fc.WriteFile(&internal.WriteFileOptions{Handle: handle, Data: []byte("data")})
+			suite.Require().NoError(err)
+			path := filepath.Join(cachePath, name)
+			suite.Require().NoError(os.Chmod(path, 0200))
+
+			ordinary, err := os.Open(path)
+			if err == nil {
+				suite.Require().NoError(ordinary.Close())
+				suite.T().Skip("ordinary open succeeded; permission fallback cannot be exercised")
+			}
+			suite.Require().ErrorIs(err, fs.ErrPermission)
+
+			mockComponent.EXPECT().CopyFromFile(gomock.Any()).DoAndReturn(func(opts internal.CopyFromFileOptions) error {
+				info, err := opts.File.Stat()
+				suite.Require().NoError(err)
+				suite.Equal(fs.FileMode(0644), info.Mode().Perm(), "read permission must remain during upload")
+				data, err := io.ReadAll(opts.File)
+				suite.NoError(err)
+				suite.Equal("data", string(data))
+				return tc.uploadErr
+			})
+
+			err = fc.FlushFile(internal.FlushFileOptions{Handle: handle})
+			if tc.uploadErr != nil {
+				suite.ErrorIs(err, tc.uploadErr)
+			} else {
+				suite.NoError(err)
+			}
+			info, err := os.Stat(path)
+			suite.Require().NoError(err)
+			suite.Equal(fs.FileMode(0200), info.Mode().Perm())
+			suite.Equal(tc.uploadErr != nil, handle.Dirty())
+		})
+	}
 }
 
 func (suite *fileCacheTestSuite) TestFlushFileErrorBadFd() {
@@ -2635,6 +2697,81 @@ func (suite *fileCacheTestSuite) TestTruncateFileCase2() {
 	// With new changes we always download and then truncate so file will exists in local path
 	// _, err = os.Stat(suite.fake_storage_path + "/" + path)
 	// suite.assert.True(os.IsNotExist(err))
+}
+
+func (suite *fileCacheTestSuite) TestChmodWaitsForUploadModeRestore() {
+	for _, tc := range []struct {
+		name    string
+		openErr error
+	}{
+		{name: "success"},
+		{name: "reopen-failure", openErr: syscall.EACCES},
+	} {
+		suite.Run(tc.name, func() {
+			mockCtrl := gomock.NewController(suite.T())
+			defer mockCtrl.Finish()
+			fc, mockComponent, cachePath, cleanup := suite.setupMockFileCacheForFlush(mockCtrl)
+			defer cleanup()
+
+			const name = "upload"
+			path := filepath.Join(cachePath, name)
+			suite.Require().NoError(os.WriteFile(path, []byte("data"), 0202))
+			suite.Require().NoError(os.Chmod(path, 0202))
+			opts := internal.ChmodOptions{Name: name, Mode: 0000}
+			mockComponent.EXPECT().Chmod(opts).Return(nil)
+
+			// FlushFile holds this lock through both the fallback and upload cleanup.
+			flock := fc.fileLocks.Get(name)
+			flock.Lock()
+			var unlockOnce sync.Once
+			unlock := func() { unlockOnce.Do(flock.Unlock) }
+			defer unlock()
+
+			chmodStarted := make(chan struct{})
+			chmodDone := make(chan error, 1)
+			attempts := 0
+			f, finishUpload, err := fc.local.openForUploadWith(name, func(path string) (*os.File, error) {
+				attempts++
+				if attempts == 1 {
+					return nil, &os.PathError{Op: "open", Path: path, Err: syscall.EACCES}
+				}
+				info, err := os.Stat(path)
+				suite.Require().NoError(err)
+				suite.Equal(fs.FileMode(0646), info.Mode().Perm())
+
+				go func() {
+					close(chmodStarted)
+					chmodDone <- fc.Chmod(opts)
+				}()
+				<-chmodStarted
+				suite.Never(func() bool {
+					return len(chmodDone) > 0
+				}, 100*time.Millisecond, time.Millisecond, "chmod must wait for upload mode restoration")
+
+				if tc.openErr != nil {
+					return nil, &os.PathError{Op: "open", Path: path, Err: tc.openErr}
+				}
+				return os.Open(path)
+			})
+			if tc.openErr != nil {
+				suite.ErrorIs(err, tc.openErr)
+				suite.Nil(f)
+				suite.Nil(finishUpload)
+			} else {
+				suite.Require().NoError(err)
+				finishUpload()
+			}
+			unlock()
+
+			suite.Require().Eventually(func() bool {
+				return len(chmodDone) > 0
+			}, 5*time.Second, time.Millisecond)
+			suite.NoError(<-chmodDone)
+			info, err := os.Stat(path)
+			suite.Require().NoError(err)
+			suite.Zero(info.Mode().Perm(), "upload cleanup must not undo the requested chmod")
+		})
+	}
 }
 
 func (suite *fileCacheTestSuite) TestChmodNotInCache() {

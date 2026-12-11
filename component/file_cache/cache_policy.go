@@ -4,10 +4,7 @@
 package file_cache
 
 import (
-	"errors"
 	"fmt"
-	"io/fs"
-	"os"
 
 	"github.com/Azure/azure-storage-fuse/v2/common"
 	"github.com/Azure/azure-storage-fuse/v2/common/log"
@@ -17,7 +14,7 @@ import (
 const DefaultEvictTime = 10
 
 type cachePolicyConfig struct {
-	tmpPath      string
+	local        *localStore
 	cacheTimeout uint32
 	maxEviction  uint32
 
@@ -73,33 +70,4 @@ func getUsagePercentage(path string, maxSizeMB float64, statsFn func(op, key str
 	}
 
 	return usagePercent
-}
-
-// deleteFile deletes a local cache file, adjusting permissions if needed.
-func deleteFile(name string) error {
-	log.Debug("cachePolicy::deleteFile : attempting to delete %s", name)
-
-	err := os.Remove(name)
-	if err != nil && errors.Is(err, fs.ErrPermission) {
-		// File is not having delete permissions so change the mode and retry deletion
-		log.Warn("cachePolicy::deleteFile : failed to delete %s due to permission", name)
-
-		err = os.Chmod(name, os.FileMode(0666))
-		if err != nil {
-			log.Err("cachePolicy::deleteFile : %s failed to reset permissions", name)
-			return err
-		}
-
-		err = os.Remove(name)
-	} else if err != nil && errors.Is(err, fs.ErrNotExist) {
-		log.Debug("cachePolicy::deleteFile : %s does not exist in local cache", name)
-		return nil
-	}
-
-	if err != nil {
-		log.Err("cachePolicy::DeleteItem : Failed to delete local file %s [%v]", name, err.Error())
-		return err
-	}
-
-	return nil
 }
