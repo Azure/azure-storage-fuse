@@ -117,7 +117,10 @@ func (fc *FileCache) GetAttr(options internal.GetAttrOptions) (*internal.ObjAttr
 	// To cover cases 2 and 3, grab the attributes from the local cache
 	localPath := filepath.Join(fc.tmpPath, options.Name)
 	info, err := os.Lstat(localPath)
-	// All directory operations are guaranteed to be synced with storage so they cannot be in a case 2 or 3 state.
+	// A moved directory may still have local descendants with unuploaded data.
+	if !exists && err == nil && info.IsDir() && fc.hasRetainedDescendant(options.Name) {
+		return newObjAttr(options.Name, info), nil
+	}
 	if err == nil && !info.IsDir() {
 		if exists { // Case 3 (file in storage and in local cache) so update the relevant attributes
 			// Return from local cache only if file is not under download or deletion
@@ -185,6 +188,10 @@ func (fc *FileCache) RenameFile(options internal.RenameFileOptions) error {
 	_, err = fc.validateStorageError(options.Src, err, "RenameFile", false)
 	if err != nil {
 		log.Err("FileCache::RenameFile : %s failed to rename file [%s]", options.Src, err.Error())
+		if errors.Is(err, syscall.EBUSY) {
+			// Only the local precheck can guarantee that storage was not called.
+			return fmt.Errorf("storage rename %s to %s returned %v: %w", options.Src, options.Dst, err, syscall.EIO)
+		}
 		return err
 	}
 

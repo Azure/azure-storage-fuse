@@ -909,6 +909,11 @@ func (suite *fileCacheTestSuite) TestRenameFileRejectsOpenRetainedUpload() {
 		return err
 	})
 	suite.NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: handle}))
+
+	mockComponent.EXPECT().RenameFile(options).Return(syscall.EBUSY)
+	err = fc.RenameFile(options)
+	suite.ErrorIs(err, syscall.EIO)
+	suite.NotErrorIs(err, syscall.EBUSY)
 }
 
 func (suite *fileCacheTestSuite) TestRenameDirFailureKeepsRetainedFileAtSource() {
@@ -969,7 +974,8 @@ func (suite *fileCacheTestSuite) TestRenameDirKeepsLateFailedUploadAtSource() {
 	defer cleanup()
 
 	options := internal.RenameDirOptions{Src: "drafts", Dst: "published"}
-	src := filepath.Join(options.Src, "late.pdf")
+	nested := filepath.Join(options.Src, "nested")
+	src := filepath.Join(nested, "late.pdf")
 	data := []byte("late edits")
 	mockComponent.EXPECT().RenameDir(options).DoAndReturn(func(internal.RenameDirOptions) error {
 		suite.failUpload(fc, mockComponent, src, data)
@@ -980,8 +986,55 @@ func (suite *fileCacheTestSuite) TestRenameDirKeepsLateFailedUploadAtSource() {
 	suite.Require().NotErrorIs(err, syscall.EBUSY)
 	fc.bgWG.Wait()
 
-	suite.NoFileExists(filepath.Join(cachePath, options.Dst, "late.pdf"))
+	suite.NoFileExists(filepath.Join(cachePath, options.Dst, "nested", "late.pdf"))
+	suite.Require().NoError(os.Mkdir(filepath.Join(cachePath, "draft"), 0700))
+	mockComponent.EXPECT().GetAttr(internal.GetAttrOptions{Name: "draft"}).Return(nil, syscall.ENOENT)
+	_, err = fc.GetAttr(internal.GetAttrOptions{Name: "draft"})
+	suite.ErrorIs(err, syscall.ENOENT)
+
+	for _, path := range []string{options.Src, nested} {
+		getOptions := internal.GetAttrOptions{Name: path}
+		mockComponent.EXPECT().GetAttr(getOptions).Return(nil, syscall.ENOENT).Times(2)
+		attr, err := fc.GetAttr(getOptions)
+		suite.Require().NoError(err)
+		suite.True(attr.IsDir())
+
+		parent := filepath.Dir(path)
+		if parent == "." {
+			parent = ""
+		}
+		readOptions := internal.ReadDirOptions{Name: parent}
+		streamOptions := internal.StreamDirOptions{Name: parent}
+		var storageErr error
+		if parent != "" {
+			storageErr = syscall.ENOENT
+		}
+		mockComponent.EXPECT().ReadDir(readOptions).Return(nil, storageErr)
+		attrs, err := fc.ReadDir(readOptions)
+		suite.Require().NoError(err)
+		suite.Require().Len(attrs, 1)
+		suite.Equal(path, attrs[0].Path)
+
+		mockComponent.EXPECT().StreamDir(streamOptions).Return(nil, "", storageErr)
+		attrs, token, err := fc.StreamDir(streamOptions)
+		suite.Require().NoError(err)
+		suite.Empty(token)
+		suite.Require().Len(attrs, 1)
+		suite.Equal(path, attrs[0].Path)
+	}
+
+	streamOptions := internal.StreamDirOptions{Name: nested}
+	mockComponent.EXPECT().StreamDir(streamOptions).Return(nil, "", syscall.ENOENT)
+	mockComponent.EXPECT().GetAttr(internal.GetAttrOptions{Name: src}).Return(nil, syscall.ENOENT)
+	attrs, _, err := fc.StreamDir(streamOptions)
+	suite.Require().NoError(err)
+	suite.Require().Len(attrs, 1)
+	suite.Equal(src, attrs[0].Path)
 	suite.expectUpload(fc, mockComponent, src, data)
+
+	mockComponent.EXPECT().GetAttr(internal.GetAttrOptions{Name: nested}).Return(nil, syscall.ENOENT)
+	_, err = fc.GetAttr(internal.GetAttrOptions{Name: nested})
+	suite.ErrorIs(err, syscall.ENOENT)
 }
 
 func (suite *fileCacheTestSuite) TestRenameDirFailureDuringFailedUpload() {

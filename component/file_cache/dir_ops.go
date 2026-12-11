@@ -107,6 +107,20 @@ func newObjAttr(path string, info fs.FileInfo) *internal.ObjAttr {
 	return attrs
 }
 
+// hasRetainedDescendant keeps a local-only ancestor reachable while it holds unuploaded data.
+func (fc *FileCache) hasRetainedDescendant(name string) bool {
+	prefix := strings.TrimSuffix(name, "/")
+	if prefix != "" {
+		prefix += "/"
+	}
+	found := false
+	fc.failedUploads.Range(func(key, _ any) bool {
+		found = strings.HasPrefix(key.(string), prefix)
+		return !found
+	})
+	return found
+}
+
 // ReadDir: Consolidate entries in storage and local cache to return the children under this path.
 func (fc *FileCache) ReadDir(options internal.ReadDirOptions) ([]*internal.ObjAttr, error) {
 	log.Trace("FileCache::ReadDir : %s", options.Name)
@@ -148,10 +162,11 @@ func (fc *FileCache) ReadDir(options internal.ReadDirOptions) ([]*internal.ObjAt
 			entryCachePath := filepath.Join(fc.tmpPath, entryPath)
 
 			info, err := os.Stat(entryCachePath) // Grab local cache attributes
-			// All directory operations are guaranteed to be synced with storage so they cannot be in a case 2 or 3 state.
+			idx, ok := pathToIndex[entryPath]
+			if err == nil && info.IsDir() && !ok && fc.hasRetainedDescendant(entryPath) {
+				attrs = append(attrs, newObjAttr(entryPath, info))
+			}
 			if err == nil && !info.IsDir() {
-				idx, ok := pathToIndex[entryPath] // Grab the index of the corresponding storage attributes
-
 				if ok { // Case 3 (file in storage and in local cache) so update the relevant attributes
 					// Return from local cache only if file is not under download or deletion
 					// If file is under download then taking size or mod time from it will be incorrect.
@@ -160,7 +175,7 @@ func (fc *FileCache) ReadDir(options internal.ReadDirOptions) ([]*internal.ObjAt
 						attrs[idx].Size = info.Size()
 						attrs[idx].Mtime = info.ModTime()
 					}
-				} else if !fc.createEmptyFile { // Case 2 (file only in local cache) so create a new attributes and add them to the storage attributes
+				} else if !fc.createEmptyFile || fc.hasFailedUpload(entryPath) { // Case 2 (file only in local cache)
 					log.Debug("FileCache::ReadDir : serving %s from local cache", entryPath)
 					attr := newObjAttr(entryPath, info)
 					attrs = append(attrs, attr)
@@ -183,9 +198,13 @@ func (fc *FileCache) StreamDir(options internal.StreamDirOptions) ([]*internal.O
 	}
 
 	attrs, token, err := fc.NextComponent().StreamDir(options)
+	if err != nil && (!errors.Is(err, fs.ErrNotExist) || !fc.hasRetainedDescendant(options.Name)) {
+		return attrs, token, err
+	}
 
 	if token == "" {
 		// This is the last set of objects retrieved from container so we need to add local files here
+		storageEntries := len(attrs)
 		localPath := filepath.Join(fc.tmpPath, options.Name)
 		dirents, readErr := os.ReadDir(localPath)
 
@@ -197,7 +216,8 @@ func (fc *FileCache) StreamDir(options internal.StreamDirOptions) ([]*internal.O
 
 				info, statErr := os.Stat(entryCachePath) // Grab local cache attributes
 				// If local file is not locked then only use its attributes otherwise rely on container attributes
-				if statErr == nil && !info.IsDir() && !fc.fileLocks.Locked(entryPath) {
+				if statErr == nil && !fc.fileLocks.Locked(entryPath) &&
+					(!info.IsDir() || fc.hasRetainedDescendant(entryPath)) {
 					// This is an overhead for streamdir for now
 					// As list is paginated we have no way to know whether this particular item exists both in local cache
 					// and container or not. So we rely on getAttr to tell if entry was cached then it exists in storage too
@@ -208,6 +228,9 @@ func (fc *FileCache) StreamDir(options internal.StreamDirOptions) ([]*internal.O
 						attr := newObjAttr(entryPath, info)
 						attrs = append(attrs, attr)
 					}
+				}
+				if len(attrs) > storageEntries {
+					err = nil // A local listing is available even if the directory no longer exists in storage.
 				}
 			}
 		}
