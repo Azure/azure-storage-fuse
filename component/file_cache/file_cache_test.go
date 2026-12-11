@@ -24,6 +24,7 @@ import (
 	"github.com/Azure/azure-storage-fuse/v2/common"
 	"github.com/Azure/azure-storage-fuse/v2/common/config"
 	"github.com/Azure/azure-storage-fuse/v2/common/log"
+	"github.com/Azure/azure-storage-fuse/v2/component/attr_cache"
 	"github.com/Azure/azure-storage-fuse/v2/component/loopback"
 	"github.com/Azure/azure-storage-fuse/v2/internal"
 	"github.com/Azure/azure-storage-fuse/v2/internal/handlemap"
@@ -970,7 +971,11 @@ func (suite *fileCacheTestSuite) TestRenameDirRejectedBeforeStorageForRetainedFi
 
 func (suite *fileCacheTestSuite) TestRenameDirKeepsLateFailedUploadAtSource() {
 	defer suite.cleanupTest()
-	fc, mockComponent, cachePath, cleanup := suite.setupMockFileCacheForFlush(gomock.NewController(suite.T()))
+	mockComponent := internal.NewMockComponent(gomock.NewController(suite.T()))
+	ac := attr_cache.NewAttrCacheComponent()
+	ac.SetNextComponent(mockComponent)
+	suite.Require().NoError(ac.Configure(true))
+	fc, cachePath, cleanup := suite.setupFileCacheForFlush(ac)
 	defer cleanup()
 
 	options := internal.RenameDirOptions{Src: "drafts", Dst: "published"}
@@ -978,6 +983,7 @@ func (suite *fileCacheTestSuite) TestRenameDirKeepsLateFailedUploadAtSource() {
 	src := filepath.Join(nested, "late.pdf")
 	data := []byte("late edits")
 	mockComponent.EXPECT().RenameDir(options).DoAndReturn(func(internal.RenameDirOptions) error {
+		mockComponent.EXPECT().GetAttr(internal.GetAttrOptions{Name: src, RetrieveMetadata: true}).Return(nil, syscall.ENOENT)
 		suite.failUpload(fc, mockComponent, src, data)
 		return nil
 	})
@@ -994,10 +1000,14 @@ func (suite *fileCacheTestSuite) TestRenameDirKeepsLateFailedUploadAtSource() {
 
 	for _, path := range []string{options.Src, nested} {
 		getOptions := internal.GetAttrOptions{Name: path}
-		mockComponent.EXPECT().GetAttr(getOptions).Return(nil, syscall.ENOENT).Times(2)
+		if path != options.Src {
+			mockComponent.EXPECT().GetAttr(getOptions).Return(nil, syscall.ENOENT)
+		}
 		attr, err := fc.GetAttr(getOptions)
 		suite.Require().NoError(err)
 		suite.True(attr.IsDir())
+		_, err = ac.GetAttr(getOptions)
+		suite.ErrorIs(err, syscall.ENOENT)
 
 		parent := filepath.Dir(path)
 		if parent == "." {
@@ -1025,16 +1035,21 @@ func (suite *fileCacheTestSuite) TestRenameDirKeepsLateFailedUploadAtSource() {
 
 	streamOptions := internal.StreamDirOptions{Name: nested}
 	mockComponent.EXPECT().StreamDir(streamOptions).Return(nil, "", syscall.ENOENT)
-	mockComponent.EXPECT().GetAttr(internal.GetAttrOptions{Name: src}).Return(nil, syscall.ENOENT)
 	attrs, _, err := fc.StreamDir(streamOptions)
 	suite.Require().NoError(err)
 	suite.Require().Len(attrs, 1)
 	suite.Equal(src, attrs[0].Path)
 	suite.expectUpload(fc, mockComponent, src, data)
 
-	mockComponent.EXPECT().GetAttr(internal.GetAttrOptions{Name: nested}).Return(nil, syscall.ENOENT)
-	_, err = fc.GetAttr(internal.GetAttrOptions{Name: nested})
-	suite.ErrorIs(err, syscall.ENOENT)
+	// A successful retry recreates the ancestors in storage. They must be
+	// reachable immediately after the retained upload marker is cleared.
+	for _, path := range []string{options.Src, nested} {
+		dir := &internal.ObjAttr{Path: path, Flags: internal.NewDirBitMap()}
+		mockComponent.EXPECT().GetAttr(internal.GetAttrOptions{Name: path}).Return(dir, nil)
+		attr, err := fc.GetAttr(internal.GetAttrOptions{Name: path})
+		suite.Require().NoError(err)
+		suite.True(attr.IsDir())
+	}
 }
 
 func (suite *fileCacheTestSuite) TestRenameDirFailureDuringFailedUpload() {
@@ -1651,7 +1666,13 @@ func (suite *fileCacheTestSuite) TestFlushFileErrorBadFd() {
 // The suite-level loopback and fileCache are left running throughout and are not affected.
 func (suite *fileCacheTestSuite) setupMockFileCacheForFlush(mockCtrl *gomock.Controller) (*FileCache, *internal.MockComponent, string, func()) {
 	mockComponent := internal.NewMockComponent(mockCtrl)
+	mockComponent.EXPECT().Start(gomock.Any()).Return(nil).Times(1)
+	mockComponent.EXPECT().Stop().Return(nil).Times(1)
+	fc, cachePath, cleanup := suite.setupFileCacheForFlush(mockComponent)
+	return fc, mockComponent, cachePath, cleanup
+}
 
+func (suite *fileCacheTestSuite) setupFileCacheForFlush(next internal.Component) (*FileCache, string, func()) {
 	cachePath := filepath.Join(suite.T().TempDir(), "file_cache")
 	cfg := fmt.Sprintf("file_cache:\n  path: %s\n  offload-io: true\n  timeout-sec: 0", cachePath)
 
@@ -1661,7 +1682,7 @@ func (suite *fileCacheTestSuite) setupMockFileCacheForFlush(mockCtrl *gomock.Con
 	suite.assert.NoError(err)
 
 	fcComp := NewFileCacheComponent()
-	fcComp.SetNextComponent(mockComponent)
+	fcComp.SetNextComponent(next)
 	err = fcComp.Configure(true)
 	suite.assert.NoError(err)
 
@@ -1669,10 +1690,7 @@ func (suite *fileCacheTestSuite) setupMockFileCacheForFlush(mockCtrl *gomock.Con
 	err = config.ReadConfigFromReader(strings.NewReader(suite.configString))
 	suite.assert.NoError(err)
 
-	mockComponent.EXPECT().Start(gomock.Any()).Return(nil).Times(1)
-	mockComponent.EXPECT().Stop().Return(nil).Times(1)
-
-	err = mockComponent.Start(context.Background())
+	err = next.Start(context.Background())
 	suite.assert.NoError(err)
 	err = fcComp.Start(context.Background())
 	suite.assert.NoError(err)
@@ -1681,11 +1699,11 @@ func (suite *fileCacheTestSuite) setupMockFileCacheForFlush(mockCtrl *gomock.Con
 
 	cleanup := func() {
 		_ = fc.Stop()
-		_ = mockComponent.Stop()
+		_ = next.Stop()
 		os.RemoveAll(cachePath)
 	}
 
-	return fc, mockComponent, cachePath, cleanup
+	return fc, cachePath, cleanup
 }
 
 // TestFlushFileConcurrent verifies that concurrent FlushFile calls for the same file
