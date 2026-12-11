@@ -37,7 +37,6 @@ func TestOrdinaryLoopbackMountDisablesTelemetry(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(mount.dir, "probe"), []byte("local data"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(200 * time.Millisecond)
 	mount.unmount()
 	select {
 	case <-mount.exited:

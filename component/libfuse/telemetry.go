@@ -9,10 +9,11 @@ import (
 	"github.com/Azure/azure-storage-fuse/v2/internal/telemetry"
 )
 
-func fuseTelemetryReady(major int, runtimeVersion string) {
+func (lf *Libfuse) telemetryReady(major int, runtimeVersion string) {
 	props := map[string]string{
-		"fuse_api_major":          strconv.Itoa(major),
-		"libfuse_runtime_version": runtimeVersion,
+		"fuse_api_major":              strconv.Itoa(major),
+		"libfuse_runtime_version":     runtimeVersion,
+		"fuse_max_threads_configured": strconv.FormatUint(uint64(lf.maxFuseThreads), 10),
 	}
 	telemetry.Ready(props)
 }
