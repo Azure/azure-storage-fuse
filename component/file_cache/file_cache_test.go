@@ -816,19 +816,14 @@ func (suite *fileCacheTestSuite) failUpload(fc *FileCache, mock *internal.MockCo
 	suite.Require().ErrorIs(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: handle}), syscall.EIO)
 }
 
-// expectUpload reopens name without writing and checks that closing it uploads data.
-func (suite *fileCacheTestSuite) expectUpload(fc *FileCache, mock *internal.MockComponent, name string, data []byte) {
+func (suite *fileCacheTestSuite) expectRetainedData(fc *FileCache, name string, data []byte) {
 	handle, err := fc.OpenFile(internal.OpenFileOptions{Name: name, Flags: os.O_RDONLY, Mode: 0600})
 	suite.Require().NoError(err)
-	suite.True(handle.Dirty())
-	mock.EXPECT().CopyFromFile(gomock.Any()).DoAndReturn(func(opts internal.CopyFromFileOptions) error {
-		suite.Equal(name, opts.Name)
-		got, err := io.ReadAll(opts.File)
-		suite.Equal(data, got)
-		return err
-	})
+	got, err := io.ReadAll(handle.GetFileObject())
+	suite.NoError(err)
+	suite.Equal(data, got)
 	suite.Require().NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: handle}))
-	suite.False(fc.hasFailedUpload(name))
+	suite.True(fc.hasFailedUpload(name))
 }
 
 func (suite *fileCacheTestSuite) TestRenameDirMovesUnuploadedFile() {
@@ -854,9 +849,9 @@ func (suite *fileCacheTestSuite) TestRenameDirMovesUnuploadedFile() {
 	suite.NoFileExists(filepath.Join(cachePath, src))
 	_, pending := fc.missedChmodList.Load(src)
 	suite.False(pending)
-	chmod.Name = dst
-	mockComponent.EXPECT().Chmod(chmod).Return(nil)
-	suite.expectUpload(fc, mockComponent, dst, data)
+	_, pending = fc.missedChmodList.Load(dst)
+	suite.True(pending)
+	suite.expectRetainedData(fc, dst, data)
 }
 
 func (suite *fileCacheTestSuite) TestRenameFileRetainedUpload() {
@@ -879,11 +874,11 @@ func (suite *fileCacheTestSuite) TestRenameFileRetainedUpload() {
 				suite.Require().ErrorIs(err, syscall.EIO)
 				_, err := os.Stat(localDst)
 				suite.ErrorIs(err, os.ErrNotExist)
-				suite.expectUpload(fc, mockComponent, options.Src, data)
+				suite.expectRetainedData(fc, options.Src, data)
 			} else {
 				suite.Require().NoError(err)
 				suite.NoFileExists(filepath.Join(cachePath, options.Src))
-				suite.expectUpload(fc, mockComponent, options.Dst, data)
+				suite.expectRetainedData(fc, options.Dst, data)
 			}
 		})
 	}
@@ -903,13 +898,8 @@ func (suite *fileCacheTestSuite) TestRenameFileRejectsOpenRetainedUpload() {
 	suite.ErrorIs(fc.RenameFile(options), syscall.EBUSY)
 	suite.NoFileExists(filepath.Join(cachePath, options.Dst))
 
-	mockComponent.EXPECT().CopyFromFile(gomock.Any()).DoAndReturn(func(opts internal.CopyFromFileOptions) error {
-		suite.Equal(options.Src, opts.Name)
-		got, err := io.ReadAll(opts.File)
-		suite.Equal(data, got)
-		return err
-	})
 	suite.NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: handle}))
+	suite.expectRetainedData(fc, options.Src, data)
 
 	mockComponent.EXPECT().RenameFile(options).Return(syscall.EBUSY)
 	err = fc.RenameFile(options)
@@ -934,7 +924,7 @@ func (suite *fileCacheTestSuite) TestRenameDirFailureKeepsRetainedFileAtSource()
 	fc.bgWG.Wait()
 
 	suite.NoFileExists(filepath.Join(cachePath, dst))
-	suite.expectUpload(fc, mockComponent, src, data)
+	suite.expectRetainedData(fc, src, data)
 }
 
 // A rename that would separate unuploaded data from its name fails before storage changes, since no mock call is set.
@@ -1039,17 +1029,7 @@ func (suite *fileCacheTestSuite) TestRenameDirKeepsLateFailedUploadAtSource() {
 	suite.Require().NoError(err)
 	suite.Require().Len(attrs, 1)
 	suite.Equal(src, attrs[0].Path)
-	suite.expectUpload(fc, mockComponent, src, data)
-
-	// A successful retry recreates the ancestors in storage. They must be
-	// reachable immediately after the retained upload marker is cleared.
-	for _, path := range []string{options.Src, nested} {
-		dir := &internal.ObjAttr{Path: path, Flags: internal.NewDirBitMap()}
-		mockComponent.EXPECT().GetAttr(internal.GetAttrOptions{Name: path}).Return(dir, nil)
-		attr, err := fc.GetAttr(internal.GetAttrOptions{Name: path})
-		suite.Require().NoError(err)
-		suite.True(attr.IsDir())
-	}
+	suite.expectRetainedData(fc, src, data)
 }
 
 func (suite *fileCacheTestSuite) TestRenameDirFailureDuringFailedUpload() {

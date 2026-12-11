@@ -226,7 +226,7 @@ func (fc *FileCache) OpenFile(options internal.OpenFileOptions) (*handlemap.Hand
 			return nil, err
 		}
 
-		if options.Flags&os.O_TRUNC != 0 || (!downloadRequired && fc.hasFailedUpload(options.Name)) {
+		if options.Flags&os.O_TRUNC != 0 {
 			fileSize = 0
 		}
 
@@ -307,8 +307,7 @@ func (fc *FileCache) OpenFile(options internal.OpenFileOptions) (*handlemap.Hand
 	flock.Inc()
 
 	handle := handlemap.NewHandle(options.Name)
-	// A retained file holds data that never reached storage, so the next close retries its upload.
-	if options.Flags&os.O_TRUNC != 0 || (!downloadRequired && fc.hasFailedUpload(options.Name)) {
+	if options.Flags&os.O_TRUNC != 0 {
 		handle.Flags.Set(handlemap.HandleFlagDirty)
 	}
 	inf, err := f.Stat()
