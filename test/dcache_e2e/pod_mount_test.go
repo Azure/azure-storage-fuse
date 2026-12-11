@@ -219,11 +219,16 @@ func cloneReferenceDeployment(t *testing.T, refName, newName string) {
 			if !ok || container["name"] != "blobfuse2" {
 				continue
 			}
-			args, ok := container["args"].([]any)
-			if !ok {
-				t.Fatal("clone: blobfuse2 container has no arguments")
+			const optOut = "BLOBFUSE_DISABLE_TELEMETRY"
+			env, _ := container["env"].([]any)
+			kept := env[:0]
+			for _, entry := range env {
+				variable, _ := entry.(map[string]any)
+				if variable["name"] != optOut {
+					kept = append(kept, entry)
+				}
 			}
-			container["args"] = append(args, "--disable-telemetry")
+			container["env"] = append(kept, map[string]any{"name": optOut, "value": "true"})
 			found = true
 		}
 		if !found {

@@ -6,9 +6,11 @@
 package libfuse
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,10 +18,59 @@ import (
 
 	"github.com/Azure/azure-storage-fuse/v2/common"
 	"github.com/Azure/azure-storage-fuse/v2/common/config"
+	"github.com/Azure/azure-storage-fuse/v2/internal/telemetry"
 
 	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/suite"
 )
+
+type fuseTelemetryTransport func(*http.Request) (*http.Response, error)
+
+func (f fuseTelemetryTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func (suite *libfuseTestSuite) TestConfiguredThreadsInMountResult() {
+	defer suite.cleanupTest()
+	for _, tc := range []struct{ name, config, want string }{
+		{"default", emptyConfig, "128"},
+		{"explicit", "libfuse:\n  max-fuse-threads: 16\n", "16"},
+	} {
+		suite.Run(tc.name, func() {
+			suite.cleanupTest()
+			suite.setupTestHelper(tc.config)
+			values := make(chan string, 1)
+			session, err := telemetry.Start(telemetry.Options{
+				ConnectionString: "InstrumentationKey=test;IngestionEndpoint=https://test.in.applicationinsights.azure.com",
+				HTTPClient: &http.Client{Transport: fuseTelemetryTransport(func(req *http.Request) (*http.Response, error) {
+					defer req.Body.Close()
+					var events []struct {
+						Data struct {
+							BaseData struct {
+								Properties map[string]string
+							}
+						}
+					}
+					if err := json.NewDecoder(req.Body).Decode(&events); err != nil {
+						return nil, err
+					}
+					if len(events) == 1 {
+						values <- events[0].Data.BaseData.Properties["fuse_max_threads_configured"]
+					}
+					return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+				})},
+			})
+			suite.Require().NoError(err)
+			suite.Require().NotNil(session)
+			defer session.Close()
+
+			suite.libfuse.telemetryReady(3, "test-version")
+			session.Close()
+			suite.Require().Len(values, 1)
+			suite.Equal(tc.want, <-values)
+		})
+	}
+}
 
 func (suite *libfuseTestSuite) TestRootOwnership() {
 	defer suite.cleanupTest()
