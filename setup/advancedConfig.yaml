@@ -56,6 +56,12 @@ logging:
   goroutine-id: <true|false enable goroutine id in logs for better debugging. Default - true if log level is log_debug, else false>
   compress: <true|false enable gzip compression of rolled-over log files. Only applies when type is 'base'. Default - false>
 
+# Microsoft mount startup telemetry, enabled when a valid destination is configured.
+# Any explicit opt-out (YAML, --disable-telemetry, or BLOBFUSE_DISABLE_TELEMETRY=true) wins.
+# Changes apply at mount startup only; remount to change the policy. See doc/microsoft-telemetry.md.
+microsoft-telemetry:
+  disabled: false # Set to true to opt out. Default - false.
+
 # Pipeline configuration. Choose components to be engaged. The order below is the priority order that needs to be followed.
 components:
   - libfuse
@@ -83,6 +89,8 @@ libfuse:
   # 128 threads). With libfuse 3.12 and later, at most 3/4 of the threads serve background requests (readahead and
   # writeback), so that the others stay free. Older libfuse and fuse2 start threads without a limit, and use the value
   # only as the limit of background requests.
+  # On FUSE readiness, startup telemetry reports the configured value (including the default),
+  # not the number of threads started or a guarantee that libfuse applies the cap.
   max-fuse-threads: <maximum number of libfuse threads serving requests. Default - 128>
   # Requires libfuse 3.16.1+ and FUSE protocol 7.28 / Linux 5.1+.
   # Stock Ubuntu 20.04, 22.04, and 24.04 ship older libfuse versions.
@@ -182,6 +190,8 @@ azstorage:
   max-retry-timeout-sec: <maximum timeout allowed for a given retry (in sec). Default - 900 sec>
   retry-backoff-sec: <retry backoff between two tries (in sec). Default - 4 sec>
   max-retry-delay-sec: <maximum delay between two tries (in sec). Default - 60 sec>
+  # Startup telemetry prefers https-proxy, then http-proxy. When neither is
+  # set, it uses the standard proxy environment variables.
   http-proxy: ip-address:port <http proxy to be used for connection>
   https-proxy: ip-address:port <https proxy to be used for connection>
   fail-unsupported-op: true|false <for block blob account return failure for unsupported operations like chmod and chown>
