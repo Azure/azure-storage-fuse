@@ -5,6 +5,7 @@ package file_cache
 
 import (
 	"errors"
+	"fmt"
 	"io/fs"
 	"syscall"
 
@@ -155,13 +156,28 @@ func (fc *FileCache) RenameFile(options internal.RenameFileOptions) error {
 
 	dflock := fc.fileLocks.Get(options.Dst)
 	dflock.Lock()
-	defer dflock.Unlock()
+	invalidateDst := false
+	defer func() {
+		dflock.Unlock()
+		if invalidateDst {
+			fc.policy.CachePurgeNow(options.Dst)
+		}
+	}()
 
 	err := fc.NextComponent().RenameFile(options)
 	_, err = fc.validateStorageError(options.Src, err, "RenameFile", false)
 	if err != nil {
 		log.Err("FileCache::RenameFile : %s failed to rename file [%s]", options.Src, err.Error())
 		return err
+	}
+
+	if fc.hasFailedUpload(options.Src) {
+		if err := fc.relocateRetainedFile(options.Src, options.Dst); err != nil {
+			invalidateDst = true
+			log.Err("FileCache::RenameFile : failed to move unuploaded file %s to %s [%s]", options.Src, options.Dst, err.Error())
+			return fmt.Errorf("cannot move unuploaded cache file %s to %s: %v: %w", options.Src, options.Dst, err, syscall.EIO)
+		}
+		return nil
 	}
 
 	// in case of git clone multiple rename requests come for which destination files already exist in system
@@ -171,9 +187,6 @@ func (fc *FileCache) RenameFile(options internal.RenameFileOptions) error {
 	err = fc.local.rename(options.Src, options.Dst)
 	if err == nil {
 		fc.failedUploads.Delete(options.Dst)
-		if _, failed := fc.failedUploads.LoadAndDelete(options.Src); failed {
-			fc.failedUploads.Store(options.Dst, struct{}{})
-		}
 	}
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		log.Err("FileCache::RenameFile : %s failed to rename local file %s [%s]", options.Src, options.Dst, err.Error())
@@ -206,6 +219,24 @@ func (fc *FileCache) RenameFile(options internal.RenameFileOptions) error {
 		fc.policy.CacheValid(options.Dst)
 	}
 
+	return nil
+}
+
+// relocateRetainedFile moves the only copy of unuploaded edits with both path locks held.
+func (fc *FileCache) relocateRetainedFile(src, dst string) error {
+	if err := fc.local.renameWithParents(src, dst); err != nil {
+		return err
+	}
+
+	fc.failedUploads.Delete(src)
+	fc.failedUploads.Store(dst, struct{}{})
+	if _, pending := fc.missedChmodList.LoadAndDelete(src); pending {
+		fc.missedChmodList.Store(dst, true)
+	} else {
+		fc.missedChmodList.Delete(dst)
+	}
+	fc.policy.CachePurge(src)
+	fc.policy.CacheValid(dst)
 	return nil
 }
 
