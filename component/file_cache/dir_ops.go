@@ -332,11 +332,13 @@ func (fc *FileCache) RenameDir(options internal.RenameDirOptions) error {
 		m.dstLock.Unlock()
 		m.srcLock.Unlock()
 	}
-	fc.scheduleInvalidateDir(options.Src)
 	if err != nil {
 		log.Err("FileCache::RenameDir : error %s [%s]", options.Src, err.Error())
-		// A caller may open a moved child as soon as the rename returns.
+		// A partial move can leave stale cache entries under either name.
+		fc.invalidateDirectory(options.Src, fc.policy.CachePurgeNow)
 		fc.invalidateDirectory(options.Dst, fc.policy.CachePurgeNow)
+	} else {
+		fc.scheduleInvalidateDir(options.Src)
 	}
 	return err
 }
@@ -404,19 +406,9 @@ func (fc *FileCache) relocateRetained(moves []retainedMove) error {
 		if !fc.hasFailedUpload(m.src) {
 			continue
 		}
-		from, to := filepath.Join(fc.tmpPath, m.src), filepath.Join(fc.tmpPath, m.dst)
-		err := os.MkdirAll(filepath.Dir(to), fc.defaultPermission)
-		if err == nil {
-			err = os.Rename(from, to)
-		}
-		if err != nil {
+		if err := fc.relocateRetainedFile(m.src, m.dst); err != nil {
 			moveErr = errors.Join(moveErr, fmt.Errorf("move retained %s to %s: %w", m.src, m.dst, err))
-			continue
 		}
-		fc.failedUploads.Delete(m.src)
-		fc.failedUploads.Store(m.dst, struct{}{})
-		fc.policy.CachePurge(from)
-		fc.policy.CacheValid(to)
 	}
 	return moveErr
 }

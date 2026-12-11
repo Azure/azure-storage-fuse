@@ -784,12 +784,14 @@ func (suite *fileCacheTestSuite) TestRenameDirFailurePreservesUnuploadedFile() {
 
 	options := internal.RenameDirOptions{Src: "src", Dst: "dst"}
 	mockComponent.EXPECT().RenameDir(options).Return(errors.New("some files moved"))
-	suite.assert.Error(fc.RenameDir(options))
-	fc.bgWG.Wait()
-	suite.Require().Eventually(func() bool {
-		_, err := os.Stat(clean)
-		return errors.Is(err, os.ErrNotExist) && fc.policy.IsCached(filepath.Join(cachePath, name))
-	}, time.Second, 5*time.Millisecond)
+	func() {
+		// Block queued purges so a background deletion cannot satisfy the assertion.
+		policy := fc.policy.(*lruPolicy)
+		policy.purgeLock.Lock()
+		defer policy.purgeLock.Unlock()
+		suite.Error(fc.RenameDir(options))
+		suite.NoFileExists(clean)
+	}()
 	got, err := os.ReadFile(filepath.Join(cachePath, name))
 	suite.Require().NoError(err)
 	suite.assert.Equal(data, got)
@@ -865,8 +867,12 @@ func (suite *fileCacheTestSuite) TestRenameDirMovesUnuploadedFile() {
 	defer cleanup()
 
 	data := []byte("only copy")
-	suite.failUpload(fc, mockComponent, filepath.Join("drafts", "report.pdf"), data)
-	stale := filepath.Join(cachePath, "published", "report.pdf")
+	src, dst := filepath.Join("drafts", "report.pdf"), filepath.Join("published", "report.pdf")
+	suite.failUpload(fc, mockComponent, src, data)
+	chmod := internal.ChmodOptions{Name: src, Mode: 0600}
+	mockComponent.EXPECT().Chmod(chmod).Return(syscall.ENOENT)
+	suite.Require().NoError(fc.Chmod(chmod))
+	stale := filepath.Join(cachePath, dst)
 	suite.Require().NoError(os.MkdirAll(filepath.Dir(stale), 0700))
 	suite.Require().NoError(os.WriteFile(stale, []byte("old"), 0600))
 
@@ -875,8 +881,42 @@ func (suite *fileCacheTestSuite) TestRenameDirMovesUnuploadedFile() {
 	suite.Require().NoError(fc.RenameDir(options))
 	fc.bgWG.Wait()
 
-	suite.NoFileExists(filepath.Join(cachePath, "drafts", "report.pdf"))
-	suite.expectUpload(fc, mockComponent, filepath.Join("published", "report.pdf"), data)
+	suite.NoFileExists(filepath.Join(cachePath, src))
+	_, pending := fc.missedChmodList.Load(src)
+	suite.False(pending)
+	chmod.Name = dst
+	mockComponent.EXPECT().Chmod(chmod).Return(nil)
+	suite.expectUpload(fc, mockComponent, dst, data)
+}
+
+func (suite *fileCacheTestSuite) TestRenameFileRetainedUpload() {
+	for _, obstructed := range []bool{false, true} {
+		suite.Run(fmt.Sprintf("obstructed=%t", obstructed), func() {
+			fc, mockComponent, cachePath, cleanup := suite.setupMockFileCacheForFlush(gomock.NewController(suite.T()))
+			defer cleanup()
+
+			options := internal.RenameFileOptions{Src: "report.pdf", Dst: "published/report.pdf"}
+			data := []byte("only copy")
+			suite.failUpload(fc, mockComponent, options.Src, data)
+			localDst := filepath.Join(cachePath, options.Dst)
+			if obstructed {
+				suite.Require().NoError(os.MkdirAll(localDst, 0700))
+			}
+			mockComponent.EXPECT().RenameFile(options).Return(nil)
+
+			err := fc.RenameFile(options)
+			if obstructed {
+				suite.Require().ErrorIs(err, syscall.EIO)
+				_, err := os.Stat(localDst)
+				suite.ErrorIs(err, os.ErrNotExist)
+				suite.expectUpload(fc, mockComponent, options.Src, data)
+			} else {
+				suite.Require().NoError(err)
+				suite.NoFileExists(filepath.Join(cachePath, options.Src))
+				suite.expectUpload(fc, mockComponent, options.Dst, data)
+			}
+		})
+	}
 }
 
 func (suite *fileCacheTestSuite) TestRenameDirFailureKeepsRetainedFileAtSource() {
