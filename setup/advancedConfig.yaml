@@ -182,6 +182,8 @@ azstorage:
   max-retry-timeout-sec: <maximum timeout allowed for a given retry (in sec). Default - 900 sec>
   retry-backoff-sec: <retry backoff between two tries (in sec). Default - 4 sec>
   max-retry-delay-sec: <maximum delay between two tries (in sec). Default - 60 sec>
+  # Startup telemetry prefers https-proxy, then http-proxy. When neither is
+  # set, it uses the standard proxy environment variables.
   http-proxy: ip-address:port <http proxy to be used for connection>
   https-proxy: ip-address:port <https proxy to be used for connection>
   fail-unsupported-op: true|false <for block blob account return failure for unsupported operations like chmod and chown>
