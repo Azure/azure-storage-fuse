@@ -277,6 +277,15 @@ func (fc *FileCache) Chmod(options internal.ChmodOptions) error {
 		return err
 	}
 
+	flock := fc.fileLocks.Get(options.Name)
+	flock.Lock()
+	defer flock.Unlock()
+
+	return fc.chmod(options)
+}
+
+// chmod requires the per-file lock, including when FlushFile replays a deferred chmod.
+func (fc *FileCache) chmod(options internal.ChmodOptions) error {
 	// Update the file in storage
 	err := fc.NextComponent().Chmod(options)
 	deferred, err := fc.validateStorageError(options.Name, err, "Chmod", true)

@@ -594,7 +594,7 @@ func (fc *FileCache) FlushFile(options internal.FlushFileOptions) error {
 		// When chmod on container was missed, local file was updated with correct mode
 		// Here take the mode from local cache and update the container accordingly
 		if info, err := fc.local.lstat(options.Handle.Path); err == nil {
-			err = fc.Chmod(internal.ChmodOptions{Name: options.Handle.Path, Mode: info.Mode()})
+			err = fc.chmod(internal.ChmodOptions{Name: options.Handle.Path, Mode: info.Mode()})
 			if err != nil {
 				// chmod was missed earlier for this file and doing it now also
 				// resulted in error so ignore this one and proceed for flush handling
