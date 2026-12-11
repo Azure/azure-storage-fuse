@@ -736,6 +736,29 @@ func (suite *fileCacheTestSuite) TestDirectoryListingsAllowTrailingSlash() {
 	}
 }
 
+func (suite *fileCacheTestSuite) TestRootDirectoryListingsRejectDotAliases() {
+	fc, next, _, cleanup := suite.setupMockFileCacheForFlush(gomock.NewController(suite.T()))
+	defer cleanup()
+	want := []*internal.ObjAttr{{Path: "remote", Name: "remote"}}
+	next.EXPECT().ReadDir(internal.ReadDirOptions{Name: ""}).Return(want, nil)
+	next.EXPECT().StreamDir(internal.StreamDirOptions{Name: ""}).Return(want, "", nil)
+
+	attrs, err := fc.ReadDir(internal.ReadDirOptions{Name: ""})
+	suite.Require().NoError(err)
+	suite.Equal(want, attrs)
+	attrs, token, err := fc.StreamDir(internal.StreamDirOptions{Name: ""})
+	suite.Require().NoError(err)
+	suite.Equal(want, attrs)
+	suite.Empty(token)
+
+	for _, name := range []string{".", "./"} {
+		_, err := fc.ReadDir(internal.ReadDirOptions{Name: name})
+		suite.ErrorIs(err, syscall.EINVAL)
+		_, _, err = fc.StreamDir(internal.StreamDirOptions{Name: name})
+		suite.ErrorIs(err, syscall.EINVAL)
+	}
+}
+
 func (suite *fileCacheTestSuite) TestFileUsed() {
 	defer suite.cleanupTest()
 	err := suite.fileCache.FileUsed("temp")
@@ -2115,6 +2138,8 @@ func (suite *fileCacheTestSuite) TestValidateObjectName() {
 
 	// Reject aliases as well as escaping paths and backslashes, which Azure treats as '/'.
 	invalidNames := []string{
+		".",
+		"./",
 		"..",
 		"../file",
 		"../../etc/crontab",
@@ -2182,6 +2207,8 @@ func (suite *fileCacheTestSuite) TestFileCachePathTraversalRejected() {
 	defer suite.cleanupTest()
 
 	escapingNames := []string{
+		".",
+		"./",
 		"../escape",
 		"../../etc/crontab",
 		"a/../../escape",

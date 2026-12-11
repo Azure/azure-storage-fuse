@@ -176,7 +176,7 @@ func (fc *FileCache) logCacheReuse() {
 
 // validateObjectName requires canonical names so file locks and cache policy keys agree.
 func (fc *FileCache) validateObjectName(name string) error {
-	if !common.IsValidObjectName(name) || (name != "" && filepath.Clean(name) != name) {
+	if name == "." || !common.IsValidObjectName(name) || (name != "" && filepath.Clean(name) != name) {
 		return syscall.EINVAL
 	}
 	return nil
