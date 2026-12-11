@@ -272,7 +272,7 @@ func libfuse2_init(conn *C.fuse_conn_info_t) (res unsafe.Pointer) {
 		conn.want, conn.max_readahead, conn.max_background)
 
 	version := int(C.fuse_version())
-	fuseTelemetryReady(2, fmt.Sprintf("%d.%d", version/10, version%10))
+	fuseFS.telemetryReady(2, fmt.Sprintf("%d.%d", version/10, version%10))
 	return nil
 }
 
