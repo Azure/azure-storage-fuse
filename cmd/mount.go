@@ -119,6 +119,7 @@ func (opt *mountOptions) validateWithWorkDir(skipNonEmptyMount, generatesConfigs
 		return fmt.Errorf("mount directory is not empty")
 	}
 
+	telemetry.Stage("mount_setup")
 	if err := common.ELogLevel.Parse(opt.Logging.LogLevel); err != nil {
 		return fmt.Errorf("invalid log level [%s]", err.Error())
 	}
@@ -246,7 +247,7 @@ var mountCmd = &cobra.Command{
 	Long:       "Mounts the azure container as a filesystem",
 	SuggestFor: []string{"mnt", "mout"},
 	Args:       cobra.ExactArgs(1),
-	RunE: func(_ *cobra.Command, args []string) error {
+	RunE: func(_ *cobra.Command, args []string) (mountErr error) {
 		options.inputMountPath = args[0]
 		options.MountPath = common.ExpandPath(args[0])
 		common.MountPath = options.MountPath
@@ -275,7 +276,22 @@ var mountCmd = &cobra.Command{
 		}
 
 		mountTelemetry := beginMountTelemetry()
-		defer mountTelemetry.Close()
+		parentPID := os.Getppid()
+		loggerReady := false
+		defer func() {
+			// A failed child must notify the parent before telemetry can delay its exit.
+			if mountErr != nil && mountTelemetry != nil && daemon.WasReborn() &&
+				parentPID > 1 && os.Getppid() == parentPID {
+				fmt.Fprintln(os.Stderr, mountErr)
+				if err := syscall.Kill(parentPID, syscall.SIGUSR1); err != nil {
+					log.Debug("mount: could not notify parent of startup failure [%v]", err)
+				}
+			}
+			mountTelemetry.Close()
+			if loggerReady {
+				_ = log.Destroy()
+			}
+		}()
 		startupParameters := mountTelemetry.ReadCustomerParameters()
 
 		err := config.Unmarshal(&options)
@@ -466,12 +482,7 @@ var mountCmd = &cobra.Command{
 			return fmt.Errorf("failed to initialize logger [%s]", err.Error())
 		}
 
-		// It's best to destroy the logger before we return to the caller, as caller may abruptly exit on error and we
-		// might lose some logs in the channel which are not yet flushed to the file in case of not destroying the logger
-		defer func() {
-			mountTelemetry.Close()
-			_ = log.Destroy()
-		}()
+		loggerReady = true
 
 		if !disableVersionCheck {
 			err := VersionCheck()
@@ -569,11 +580,11 @@ var mountCmd = &cobra.Command{
 			defer cancel()
 
 			// Signal handlers for parent and child to communicate success or failures in mount
-			var sigusr2 chan os.Signal
+			var startupSignal chan os.Signal
 			if !daemon.WasReborn() { // execute in parent only
-				sigusr2 = make(chan os.Signal, 1)
-				signal.Notify(sigusr2, syscall.SIGUSR2)
-				defer signal.Stop(sigusr2)
+				startupSignal = make(chan os.Signal, 2)
+				signal.Notify(startupSignal, syscall.SIGUSR1, syscall.SIGUSR2)
+				defer signal.Stop(startupSignal)
 
 			} else { // execute in child only
 				daemon.SetSigHandler(sigusrHandler(pipeline, ctx), syscall.SIGUSR1, syscall.SIGUSR2)
@@ -627,13 +638,9 @@ var mountCmd = &cobra.Command{
 
 				go monitorChild(child.Pid, childDone)
 
-				select {
-				case <-sigusr2:
-					log.Info("mount: Child [%v] mounted successfully at %s", child.Pid, options.MountPath)
-
-				case <-childDone:
+				childFailure := func() error {
 					// Get error string from the child, stderr or child was redirected to a file
-					log.Info("mount: Child [%v] terminated from %s", child.Pid, options.MountPath)
+					log.Info("mount: Child [%v] failed to mount at %s", child.Pid, options.MountPath)
 
 					buff, err := os.ReadFile(dmnCtx.LogFileName)
 					if err != nil {
@@ -650,8 +657,26 @@ var mountCmd = &cobra.Command{
 					}
 
 					return errors.Join(err, rmErr)
+				}
 
+				select {
+				case sig := <-startupSignal:
+					if sig == syscall.SIGUSR1 {
+						return childFailure()
+					}
+					log.Info("mount: Child [%v] mounted successfully at %s", child.Pid, options.MountPath)
+				case <-childDone:
+					return childFailure()
 				case <-time.After(options.WaitForMount):
+					select {
+					case sig := <-startupSignal:
+						if sig == syscall.SIGUSR1 {
+							return childFailure()
+						}
+					case <-childDone:
+						return childFailure()
+					default:
+					}
 					log.Info("mount: Child [%v : %s] status check timeout", child.Pid, options.MountPath)
 				}
 
