@@ -220,7 +220,7 @@ func (fc *FileCache) OpenFile(options internal.OpenFileOptions) (*handlemap.Hand
 
 		if fileSize > 0 {
 			if fc.diskHighWaterMark != 0 {
-				currSize, err := common.GetUsage(fc.tmpPath)
+				currSize, err := common.CacheRootUsage(fc.local.root)
 				if err != nil {
 					log.Err("FileCache::OpenFile : error getting current usage of cache [%s]", err.Error())
 				} else if (currSize + float64(fileSize)) > fc.diskHighWaterMark {
@@ -317,9 +317,14 @@ func (fc *FileCache) OpenFile(options internal.OpenFileOptions) (*handlemap.Hand
 func (fc *FileCache) ReleaseFile(options internal.ReleaseFileOptions) error {
 	log.Trace("FileCache::ReleaseFile : name=%s, handle=%d", options.Handle.Path, options.Handle.ID)
 
-	// Async close is called so schedule the upload and return here
-	fc.fileCloseOpt.Add(1)
-	defer fc.fileCloseOpt.Done()
+	// Register before flushing so shutdown waits for any upload this release starts.
+	if !fc.admitWork() {
+		if f := options.Handle.GetFileObject(); f != nil {
+			return errors.Join(syscall.EIO, f.Close())
+		}
+		return syscall.EIO
+	}
+	defer fc.work.Done()
 
 	// FlushFile takes lock on the given file to ensure that while close is in progress no one can open the file again
 	err := fc.FlushFile(internal.FlushFileOptions{Handle: options.Handle, CloseInProgress: true})
@@ -435,7 +440,7 @@ func (fc *FileCache) WriteFile(options *internal.WriteFileOptions) (int, error) 
 	}
 
 	if fc.diskHighWaterMark != 0 {
-		currSize, err := common.GetUsage(fc.tmpPath)
+		currSize, err := common.CacheRootUsage(fc.local.root)
 		if err != nil {
 			log.Err("FileCache::WriteFile : error getting current usage of cache [%s]", err.Error())
 		} else if (currSize + float64(len(options.Data))) > fc.diskHighWaterMark {

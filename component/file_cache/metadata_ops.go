@@ -235,7 +235,7 @@ func (fc *FileCache) TruncateFile(options internal.TruncateFileOptions) error {
 	}
 
 	if fc.diskHighWaterMark != 0 {
-		currSize, err := common.GetUsage(fc.tmpPath)
+		currSize, err := common.CacheRootUsage(fc.local.root)
 		if err != nil {
 			log.Err("FileCache::TruncateFile : error getting current usage of cache [%s]", err.Error())
 		} else if (currSize + float64(options.NewSize)) > fc.diskHighWaterMark {
