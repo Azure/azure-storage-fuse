@@ -684,6 +684,7 @@ func (suite *mountTestSuite) TestCleanUpOnStartFlag() {
 				cacheDirs := make(map[string]string, len(comps))
 				for _, name := range comps {
 					path := t.TempDir()
+					require.NoError(t, os.Chmod(path, 0700))
 					require.NoError(t, os.WriteFile(filepath.Join(path, "cached"), nil, 0600))
 					config.Set(name+".path", path)
 					cacheDirs[name] = path
@@ -714,6 +715,51 @@ func (suite *mountTestSuite) TestCleanUpOnStartFlag() {
 			})
 		}
 	}
+}
+
+func (suite *mountTestSuite) TestCleanupOnStartRejectsUnsafeCachePath() {
+	t := suite.T()
+	dir := t.TempDir()
+	require.NoError(t, os.Chmod(dir, 0700))
+	protected := filepath.Join(dir, "retained")
+	require.NoError(t, os.WriteFile(protected, []byte("keep"), 0600))
+	link := filepath.Join(t.TempDir(), "cache")
+	require.NoError(t, os.Chmod(filepath.Dir(link), 0700))
+	require.NoError(t, os.Symlink(dir, link))
+	config.Set("file_cache.path", link)
+	t.Cleanup(func() { config.Set("file_cache.path", "") })
+
+	require.Error(t, cleanupCachePath("file_cache", true))
+	data, err := os.ReadFile(protected)
+	require.NoError(t, err)
+	assert.Equal(t, "keep", string(data))
+}
+
+func (suite *mountTestSuite) TestCleanupOnStartRejectsMissingPathVariable() {
+	t := suite.T()
+	const key = "BLOBFUSE_TEST_CACHE_SUBDIR"
+	dir := t.TempDir()
+	require.NoError(t, os.Chmod(dir, 0700))
+	protected := filepath.Join(dir, "retained")
+	require.NoError(t, os.WriteFile(protected, []byte("keep"), 0600))
+	config.Set("file_cache.path", dir+"/${"+key+"}/")
+	t.Cleanup(func() { config.Set("file_cache.path", "") })
+
+	t.Setenv(key, "")
+	require.ErrorContains(t, cleanupCachePath("file_cache", true), key)
+	require.NoError(t, os.Unsetenv(key))
+	require.ErrorContains(t, cleanupCachePath("file_cache", true), key)
+
+	t.Setenv(key, "cache")
+	cache := filepath.Join(dir, "cache")
+	require.NoError(t, os.Mkdir(cache, 0700))
+	cached := filepath.Join(cache, "cached")
+	require.NoError(t, os.WriteFile(cached, nil, 0600))
+	require.NoError(t, cleanupCachePath("file_cache", true))
+	assert.NoFileExists(t, cached)
+	data, err := os.ReadFile(protected)
+	require.NoError(t, err)
+	assert.Equal(t, "keep", string(data))
 }
 
 func TestSkipMountValidationCLIFlag(t *testing.T) {
