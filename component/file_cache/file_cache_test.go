@@ -424,7 +424,41 @@ func (suite *fileCacheTestSuite) TestDeleteDir() {
 	suite.assert.False(suite.fileCache.policy.IsCached(dir)) // Directory should not be cached
 }
 
-// TODO: Test Deleting a directory that has a file in the file cache
+func (suite *fileCacheTestSuite) TestDirectoryOperationsPurgeObjectNames() {
+	for _, operation := range []string{"delete", "rename"} {
+		suite.Run(operation, func() {
+			cfg := fmt.Sprintf("file_cache:\n  path: %s\n  offload-io: true\n  timeout-sec: 3600\n\nloopbackfs:\n  path: %s",
+				suite.cache_path, suite.fake_storage_path)
+			suite.setupTestHelper(cfg)
+			defer suite.cleanupTest()
+
+			for _, dir := range []string{"dir", "dir/sub"} {
+				suite.Require().NoError(suite.fileCache.CreateDir(internal.CreateDirOptions{Name: dir, Mode: 0755}))
+			}
+			const name = "dir/sub/file"
+			handle, err := suite.fileCache.CreateFile(internal.CreateFileOptions{Name: name, Mode: 0600})
+			suite.Require().NoError(err)
+			suite.Require().NoError(suite.fileCache.ReleaseFile(internal.ReleaseFileOptions{Handle: handle}))
+			suite.Require().True(suite.fileCache.policy.IsCached(name))
+			path := filepath.Join(suite.cache_path, name)
+			suite.Require().FileExists(path)
+
+			if operation == "delete" {
+				suite.Require().NoError(suite.loopback.DeleteFile(internal.DeleteFileOptions{Name: name}))
+				suite.Require().NoError(suite.loopback.DeleteDir(internal.DeleteDirOptions{Name: "dir/sub"}))
+				err = suite.fileCache.DeleteDir(internal.DeleteDirOptions{Name: "dir"})
+			} else {
+				err = suite.fileCache.RenameDir(internal.RenameDirOptions{Src: "dir", Dst: "renamed"})
+			}
+			suite.Require().NoError(err)
+
+			suite.Eventually(func() bool {
+				_, err := os.Stat(path)
+				return !suite.fileCache.policy.IsCached(name) && os.IsNotExist(err)
+			}, 5*time.Second, time.Millisecond)
+		})
+	}
+}
 
 func (suite *fileCacheTestSuite) TestReadDirCase1() {
 	defer suite.cleanupTest()
@@ -674,11 +708,62 @@ func (suite *fileCacheTestSuite) TestStreamDirCase2() {
 	suite.assert.Equal(file3, dir[3].Path)
 }
 
+func (suite *fileCacheTestSuite) TestDirectoryListingsAllowTrailingSlash() {
+	const dir = "dir/nested"
+	suite.Require().NoError(os.MkdirAll(filepath.Join(suite.fake_storage_path, dir), 0755))
+	suite.Require().NoError(os.WriteFile(filepath.Join(suite.fake_storage_path, dir, "remote"), []byte("remote"), 0600))
+	suite.Require().NoError(os.MkdirAll(filepath.Join(suite.cache_path, dir), 0755))
+	suite.Require().NoError(os.WriteFile(filepath.Join(suite.cache_path, dir, "local"), []byte("local"), 0600))
+
+	for _, method := range []string{"ReadDir", "StreamDir"} {
+		suite.Run(method, func() {
+			var attrs []*internal.ObjAttr
+			var err error
+			if method == "ReadDir" {
+				attrs, err = suite.fileCache.ReadDir(internal.ReadDirOptions{Name: dir + "/"})
+			} else {
+				var token string
+				attrs, token, err = suite.fileCache.StreamDir(internal.StreamDirOptions{Name: dir + "/"})
+				suite.Empty(token)
+			}
+			suite.Require().NoError(err)
+			var names []string
+			for _, attr := range attrs {
+				names = append(names, attr.Path)
+			}
+			suite.ElementsMatch([]string{dir + "/remote", dir + "/local"}, names)
+		})
+	}
+}
+
+func (suite *fileCacheTestSuite) TestRootDirectoryListingsRejectDotAliases() {
+	fc, next, _, cleanup := suite.setupMockFileCacheForFlush(gomock.NewController(suite.T()))
+	defer cleanup()
+	want := []*internal.ObjAttr{{Path: "remote", Name: "remote"}}
+	next.EXPECT().ReadDir(internal.ReadDirOptions{Name: ""}).Return(want, nil)
+	next.EXPECT().StreamDir(internal.StreamDirOptions{Name: ""}).Return(want, "", nil)
+
+	attrs, err := fc.ReadDir(internal.ReadDirOptions{Name: ""})
+	suite.Require().NoError(err)
+	suite.Equal(want, attrs)
+	attrs, token, err := fc.StreamDir(internal.StreamDirOptions{Name: ""})
+	suite.Require().NoError(err)
+	suite.Equal(want, attrs)
+	suite.Empty(token)
+
+	for _, name := range []string{".", "./"} {
+		_, err := fc.ReadDir(internal.ReadDirOptions{Name: name})
+		suite.ErrorIs(err, syscall.EINVAL)
+		_, _, err = fc.StreamDir(internal.StreamDirOptions{Name: name})
+		suite.ErrorIs(err, syscall.EINVAL)
+	}
+}
+
 func (suite *fileCacheTestSuite) TestFileUsed() {
 	defer suite.cleanupTest()
 	err := suite.fileCache.FileUsed("temp")
 	suite.assert.NoError(err)
-	suite.fileCache.policy.IsCached("temp")
+	suite.assert.True(suite.fileCache.policy.IsCached("temp"))
 }
 
 // File cache does not have CreateDir Method implemented hence results are undefined here
@@ -691,6 +776,15 @@ func (suite *fileCacheTestSuite) TestIsDirEmpty() {
 
 	empty := suite.fileCache.IsDirEmpty(internal.IsDirEmptyOptions{Name: path})
 	suite.assert.True(empty)
+}
+
+func (suite *fileCacheTestSuite) TestIsDirEmptyRootKeepsCacheDirectory() {
+	child := filepath.Join(suite.cache_path, "empty", "nested")
+	suite.Require().NoError(os.MkdirAll(child, 0755))
+
+	suite.True(suite.fileCache.IsDirEmpty(internal.IsDirEmptyOptions{Name: ""}))
+	suite.DirExists(suite.cache_path)
+	suite.NoDirExists(filepath.Join(suite.cache_path, "empty"))
 }
 
 func (suite *fileCacheTestSuite) TestIsDirEmptyWithCachePathInName() {
@@ -1089,7 +1183,7 @@ func (suite *fileCacheTestSuite) TestCloseFileTimeout() {
 	// CloseFile
 	err := suite.fileCache.ReleaseFile(internal.ReleaseFileOptions{Handle: handle})
 	suite.assert.NoError(err)
-	suite.assert.False(suite.fileCache.policy.IsCached(path)) // File should be invalidated
+	suite.assert.True(suite.fileCache.policy.IsCached(path)) // File stays cached until the timeout expires
 
 	// File should be in cache
 	_, err = os.Stat(suite.cache_path + "/" + path)
@@ -1311,6 +1405,100 @@ func (suite *fileCacheTestSuite) TestFlushFile() {
 	// Check that fake_storage updated with data
 	d, _ := os.ReadFile(suite.fake_storage_path + "/" + file)
 	suite.assert.Equal(data, d)
+}
+
+func (suite *fileCacheTestSuite) TestFlushFileRestoresUploadMode() {
+	for _, tc := range []struct {
+		name      string
+		uploadErr error
+	}{
+		{name: "success"},
+		{name: "failure", uploadErr: syscall.EIO},
+	} {
+		suite.Run(tc.name, func() {
+			mockCtrl := gomock.NewController(suite.T())
+			defer mockCtrl.Finish()
+			fc, mockComponent, cachePath, cleanup := suite.setupMockFileCacheForFlush(mockCtrl)
+			defer cleanup()
+
+			const name = "upload"
+			handle := suite.createFileForFlush(fc, name)
+			defer handle.GetFileObject().Close()
+			_, err := fc.WriteFile(&internal.WriteFileOptions{Handle: handle, Data: []byte("data")})
+			suite.Require().NoError(err)
+			path := filepath.Join(cachePath, name)
+			suite.Require().NoError(os.Chmod(path, 0200))
+
+			ordinary, err := os.Open(path)
+			if err == nil {
+				suite.Require().NoError(ordinary.Close())
+				suite.T().Skip("ordinary open succeeded; permission fallback cannot be exercised")
+			}
+			suite.Require().ErrorIs(err, fs.ErrPermission)
+
+			mockComponent.EXPECT().CopyFromFile(gomock.Any()).DoAndReturn(func(opts internal.CopyFromFileOptions) error {
+				info, err := opts.File.Stat()
+				suite.Require().NoError(err)
+				suite.Equal(fs.FileMode(0644), info.Mode().Perm(), "read permission must remain during upload")
+				data, err := io.ReadAll(opts.File)
+				suite.NoError(err)
+				suite.Equal("data", string(data))
+				return tc.uploadErr
+			})
+
+			err = fc.FlushFile(internal.FlushFileOptions{Handle: handle})
+			if tc.uploadErr != nil {
+				suite.ErrorIs(err, tc.uploadErr)
+			} else {
+				suite.NoError(err)
+			}
+			info, err := os.Stat(path)
+			suite.Require().NoError(err)
+			suite.Equal(fs.FileMode(0200), info.Mode().Perm())
+			suite.Equal(tc.uploadErr != nil, handle.Dirty())
+		})
+	}
+}
+
+func (suite *fileCacheTestSuite) TestFlushFileReportsModeRestoreFailure() {
+	for _, tc := range []struct {
+		name      string
+		uploadErr error
+	}{
+		{name: "uploaded"},
+		{name: "upload-failed", uploadErr: syscall.EIO},
+	} {
+		suite.Run(tc.name, func() {
+			fc, next, cachePath, cleanup := suite.setupMockFileCacheForFlush(gomock.NewController(suite.T()))
+			defer cleanup()
+			handle := suite.createFileForFlush(fc, "upload")
+			cached := handle.GetFileObject()
+			defer cached.Close()
+			suite.Require().NoError(cached.Chmod(0200))
+			ordinary, err := os.Open(filepath.Join(cachePath, "upload"))
+			if err == nil {
+				suite.Require().NoError(ordinary.Close())
+				suite.T().Skip("ordinary open succeeded; permission fallback cannot be exercised")
+			}
+			suite.Require().ErrorIs(err, fs.ErrPermission)
+
+			var upload *os.File
+			next.EXPECT().CopyFromFile(gomock.Any()).DoAndReturn(func(opts internal.CopyFromFileOptions) error {
+				upload = opts.File
+				suite.Require().NoError(cached.Close())
+				return tc.uploadErr
+			})
+			err = fc.FlushFile(internal.FlushFileOptions{Handle: handle})
+			suite.ErrorIs(err, os.ErrClosed, "restoration errors must reach the flush caller")
+			if tc.uploadErr != nil {
+				suite.ErrorIs(err, tc.uploadErr, "cleanup must not hide an upload failure")
+			}
+			suite.True(handle.Dirty())
+			suite.False(handle.Flags.IsSet(handlemap.HandleFlagFlushing))
+			_, err = upload.Stat()
+			suite.ErrorIs(err, os.ErrClosed, "cleanup must still close the upload descriptor")
+		})
+	}
 }
 
 func (suite *fileCacheTestSuite) TestFlushFileErrorBadFd() {
@@ -2034,19 +2222,16 @@ func (suite *fileCacheTestSuite) TestRenameFileInCache() {
 	}, 5*time.Second, 10*time.Millisecond)
 }
 
-// TestValidateObjectName exercises the containment guard directly, covering
-// names that stay within the cache root, names that escape it, and names
-// containing a backslash.
+// TestValidateObjectName checks containment and canonical names, so policy and lock keys agree.
 func (suite *fileCacheTestSuite) TestValidateObjectName() {
 	defer suite.cleanupTest()
 
-	// Names that stay within the cache root must be accepted.
+	// Canonical names within the cache root must be accepted.
 	validNames := []string{
 		"",
 		"file",
 		"dir/file",
 		"a/b/c/file.txt",
-		"a/./b",
 		"a..b",
 		"..file",
 	}
@@ -2054,9 +2239,10 @@ func (suite *fileCacheTestSuite) TestValidateObjectName() {
 		suite.assert.NoError(suite.fileCache.validateObjectName(name), "expected %q to be valid", name)
 	}
 
-	// Names that escape or leave and re-enter the cache root are invalid. So are names with a
-	// backslash, which Azure Storage treats as '/'.
+	// Reject aliases as well as escaping paths and backslashes, which Azure treats as '/'.
 	invalidNames := []string{
+		".",
+		"./",
 		"..",
 		"../file",
 		"../../etc/crontab",
@@ -2067,6 +2253,11 @@ func (suite *fileCacheTestSuite) TestValidateObjectName() {
 		`../dir\file`,
 		`..\..\etc\crontab`,
 		`dir\file`,
+		"./file",
+		"a/./b",
+		"dir//file",
+		"dir/file/",
+		"dir/../file",
 	}
 	for _, name := range invalidNames {
 		suite.assert.Equal(syscall.EINVAL, suite.fileCache.validateObjectName(name), "expected %q to be rejected", name)
@@ -2119,12 +2310,22 @@ func (suite *fileCacheTestSuite) TestFileCachePathTraversalRejected() {
 	defer suite.cleanupTest()
 
 	escapingNames := []string{
+		".",
+		"./",
 		"../escape",
 		"../../etc/crontab",
 		"a/../../escape",
 		"../" + filepath.Base(suite.cache_path) + "/file",
+		"/",
 		"/absolute",
 		`../dir\file`,
+		"./file",
+		"dir/./file",
+		"dir//file",
+		"dir/file//",
+		"dir/./file/",
+		"dir//file/",
+		"dir/../file",
 	}
 
 	for _, name := range escapingNames {
@@ -2344,7 +2545,7 @@ func (suite *fileCacheTestSuite) TestConcurrentCloseRenamePurge() {
 
 	// Queue a backlog first so cleanup is still busy when the burst of closes and renames starts.
 	for i := 0; i < 1000; i++ {
-		fc.policy.CachePurge(filepath.Join(suite.cache_path, fmt.Sprintf("unused-%d", i)))
+		fc.policy.CachePurge(fmt.Sprintf("unused-%d", i))
 	}
 
 	start := make(chan struct{})
@@ -2537,6 +2738,90 @@ func (suite *fileCacheTestSuite) TestTruncateFileCase2() {
 	// With new changes we always download and then truncate so file will exists in local path
 	// _, err = os.Stat(suite.fake_storage_path + "/" + path)
 	// suite.assert.True(os.IsNotExist(err))
+}
+
+// Chmod must not wait for an upload of the same file, which can take minutes for a large file.
+func (suite *fileCacheTestSuite) TestChmodDuringUpload() {
+	mockCtrl := gomock.NewController(suite.T())
+	defer mockCtrl.Finish()
+	fc, mockComponent, _, cleanup := suite.setupMockFileCacheForFlush(mockCtrl)
+	defer cleanup()
+
+	const name = "uploading"
+	handle := suite.createFileForFlush(fc, name)
+	uploading, finish := make(chan struct{}), make(chan struct{})
+	var finishOnce sync.Once
+	release := func() { finishOnce.Do(func() { close(finish) }) }
+	defer release()
+	mockComponent.EXPECT().CopyFromFile(gomock.Any()).DoAndReturn(func(internal.CopyFromFileOptions) error {
+		close(uploading)
+		<-finish
+		return nil
+	})
+	opts := internal.ChmodOptions{Name: name, Mode: 0600}
+	mockComponent.EXPECT().Chmod(opts).Return(nil)
+
+	flushed := flushAsync(fc, handle)
+	select {
+	case <-uploading:
+	case <-time.After(5 * time.Second):
+		suite.FailNow("FlushFile did not start uploading")
+	}
+	chmodDone := make(chan error, 1)
+	go func() { chmodDone <- fc.Chmod(opts) }()
+	var err error
+	select {
+	case err = <-chmodDone:
+	case <-time.After(5 * time.Second):
+		suite.Fail("chmod waited for the upload of the same file")
+		release()
+		err = <-chmodDone
+	}
+	suite.NoError(err)
+
+	release()
+	suite.NoError(<-flushed)
+	suite.NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: handle}))
+}
+
+// While chmod of a new file waits for storage, listing its directory must still show the file.
+func (suite *fileCacheTestSuite) TestStreamDirDuringChmod() {
+	mockCtrl := gomock.NewController(suite.T())
+	defer mockCtrl.Finish()
+	fc, mockComponent, cachePath, cleanup := suite.setupMockFileCacheForFlush(mockCtrl)
+	defer cleanup()
+
+	const name = "dir/new"
+	suite.Require().NoError(os.Mkdir(filepath.Join(cachePath, "dir"), 0755))
+	suite.Require().NoError(os.WriteFile(filepath.Join(cachePath, name), []byte("data"), 0644))
+	chmodStarted, finish := make(chan struct{}), make(chan struct{})
+	var finishOnce sync.Once
+	release := func() { finishOnce.Do(func() { close(finish) }) }
+	defer release()
+	opts := internal.ChmodOptions{Name: name, Mode: 0600}
+	mockComponent.EXPECT().Chmod(opts).DoAndReturn(func(internal.ChmodOptions) error {
+		close(chmodStarted)
+		<-finish
+		return syscall.ENOENT // the new file isn't in storage yet
+	})
+	mockComponent.EXPECT().StreamDir(internal.StreamDirOptions{Name: "dir"}).Return(nil, "", nil)
+	mockComponent.EXPECT().GetAttr(internal.GetAttrOptions{Name: name}).Return(nil, syscall.ENOENT)
+
+	chmodDone := make(chan error, 1)
+	go func() { chmodDone <- fc.Chmod(opts) }()
+	select {
+	case <-chmodStarted:
+	case <-time.After(5 * time.Second):
+		suite.FailNow("Chmod did not reach storage")
+	}
+
+	attrs, _, err := fc.StreamDir(internal.StreamDirOptions{Name: "dir"})
+	suite.NoError(err)
+	suite.Require().Len(attrs, 1, "the listing must include the new file")
+	suite.Equal(name, attrs[0].Path)
+
+	release()
+	suite.NoError(<-chmodDone)
 }
 
 func (suite *fileCacheTestSuite) TestChmodNotInCache() {
