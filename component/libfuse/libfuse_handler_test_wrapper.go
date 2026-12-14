@@ -830,6 +830,7 @@ func testCreateExistingFileErrors(suite *libfuseTestSuite) {
 				suite.mock.EXPECT().ReleaseFile(internal.ReleaseFileOptions{Handle: handle}).DoAndReturn(
 					func(options internal.ReleaseFileOptions) error {
 						suite.assert.False(options.Handle.Dirty(), "a failed fallback must not upload its truncation on release")
+						suite.assert.True(options.Handle.Flags.IsSet(handlemap.HandleFlagDiscard), "the aborted cache copy must not be reused")
 						return nil
 					}).After(call)
 			}

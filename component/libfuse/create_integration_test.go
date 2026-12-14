@@ -130,6 +130,7 @@ func testCreateExistingFileIntegration(t *testing.T, cache string) {
 		cacheConfig = fmt.Sprintf(`file_cache:
   path: %s
   create-empty-file: true
+  timeout-sec: 120
 `, t.TempDir())
 	} else {
 		dataCache = block_cache.NewBlockCacheComponent()
@@ -143,7 +144,7 @@ func testCreateExistingFileIntegration(t *testing.T, cache string) {
 	dataCache.SetNextComponent(attributes)
 
 	h := newIntegrationHarness(t, dataCache, fmt.Sprintf(`libfuse:
-  negative-entry-expiration-sec: 60
+  negative-entry-expiration-sec: 0
   disable-writeback-cache: true
 %s
 loopbackfs:
@@ -190,6 +191,11 @@ loopbackfs:
 				data, readErr := os.ReadFile(storageFile)
 				require.NoError(t, readErr)
 				assert.Equal(t, original, string(data))
+				if name == "truncate-fails" || name == "read-only" {
+					reopened, readErr := os.ReadFile(mountPath)
+					require.NoError(t, readErr)
+					assert.Equal(t, original, string(reopened), "a failed truncating open must not leave a reusable empty cache copy")
+				}
 				return
 			}
 

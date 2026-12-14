@@ -26,6 +26,7 @@ const (
 	HandleFlagFSynced         // User has called fsync on the file explicitly
 	HandleFlagCached          // File is cached in the local system by blobfuse2
 	HandleFlagFlushing        // A snapshot of the file is being uploaded to storage
+	HandleFlagDiscard         // Cached contents of an abandoned open must not be reused
 )
 
 // Structure to hold in memory cache for streaming layer

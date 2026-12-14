@@ -280,6 +280,14 @@ func (fc *FileCache) OpenFile(options internal.OpenFileOptions) (*handlemap.Hand
 	f, err = fc.local.openFile(options.Name, options.Flags, options.Mode)
 	if err != nil {
 		log.Err("FileCache::OpenFile : error opening cached file %s [%s]", options.Name, err.Error())
+		if downloadRequired && options.Flags&os.O_TRUNC != 0 {
+			removeErr := fc.local.remove(options.Name)
+			fc.policy.CachePurge(options.Name)
+			if removeErr != nil && !errors.Is(removeErr, fs.ErrNotExist) {
+				log.Err("FileCache::OpenFile : failed to remove aborted truncated copy %s [%s]", options.Name, removeErr.Error())
+				err = errors.Join(err, removeErr)
+			}
+		}
 		return nil, err
 	}
 
@@ -314,10 +322,14 @@ func (fc *FileCache) ReleaseFile(options internal.ReleaseFileOptions) error {
 	fc.fileCloseOpt.Add(1)
 	defer fc.fileCloseOpt.Done()
 
-	// FlushFile takes lock on the given file to ensure that while close is in progress no one can open the file again
-	err := fc.FlushFile(internal.FlushFileOptions{Handle: options.Handle, CloseInProgress: true})
-	if err != nil {
-		log.Err("FileCache::releaseFileInternal : failed to flush file %s", options.Handle.Path)
+	discard := options.Handle.Flags.IsSet(handlemap.HandleFlagDiscard)
+	var err error
+	if !discard {
+		// FlushFile serializes uploads with other operations on the path.
+		err = fc.FlushFile(internal.FlushFileOptions{Handle: options.Handle, CloseInProgress: true})
+		if err != nil {
+			log.Err("FileCache::releaseFileInternal : failed to flush file %s", options.Handle.Path)
+		}
 	}
 
 	// Take lock and decrement the handle count for this file.
@@ -345,9 +357,13 @@ func (fc *FileCache) ReleaseFile(options internal.ReleaseFileOptions) error {
 		return err
 	}
 
-	// If it is an fsync op then purge the file
-	if options.Handle.Fsynced() {
-		log.Trace("FileCache::releaseFileInternal : fsync/sync op, purging %s", options.Handle.Path)
+	// Abandoned opens must not leave a truncated copy available until the cache timeout expires.
+	if discard || options.Handle.Fsynced() {
+		if discard {
+			log.Trace("FileCache::releaseFileInternal : discarding aborted cached copy %s", options.Handle.Path)
+		} else {
+			log.Trace("FileCache::releaseFileInternal : fsync/sync op, purging %s", options.Handle.Path)
+		}
 
 		// Another handle may still use this path, possibly for a new file created after a rename.
 		// In that case, leave deletion to the cache policy, which skips files with open handles.
@@ -359,6 +375,9 @@ func (fc *FileCache) ReleaseFile(options internal.ReleaseFileOptions) error {
 		}
 
 		fc.policy.CachePurge(options.Handle.Path)
+		if discard && err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
 		return nil
 	}
 

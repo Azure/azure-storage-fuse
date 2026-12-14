@@ -574,11 +574,12 @@ func newFileHandle(handle *handlemap.Handle, fi *C.fuse_file_info_t) bool {
 
 // abandonFileHandle releases a file that was opened or created, but could not be handed to libfuse. libfuse does not
 // release a file whose open failed.
-// discardDirty prevents cleanup of a failed create fallback from uploading its unexposed truncation.
+// discardDirty prevents upload and requests cache invalidation for an unexposed truncation.
 func abandonFileHandle(handle *handlemap.Handle, discardDirty bool) {
 	if discardDirty {
 		handle.Lock()
 		handle.Flags.Clear(handlemap.HandleFlagDirty)
+		handle.Flags.Set(handlemap.HandleFlagDiscard)
 		handle.Unlock()
 	}
 	if err := fuseFS.NextComponent().ReleaseFile(internal.ReleaseFileOptions{Handle: handle}); err != nil {
