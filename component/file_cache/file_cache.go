@@ -5,6 +5,7 @@ package file_cache
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -49,9 +50,12 @@ type FileCache struct {
 
 	options fileCacheConfigSnapshot // mount-time settings for comparison on reload
 
-	lazyWrite    bool
-	fileCloseOpt sync.WaitGroup
-	bgWG         sync.WaitGroup
+	lazyWrite bool
+	workMu    sync.Mutex
+	stopping  bool
+	work      sync.WaitGroup
+	stopOnce  sync.Once
+	stopErr   error
 }
 
 const (
@@ -99,7 +103,7 @@ func (fc *FileCache) Start(ctx context.Context) error {
 	if err != nil {
 		fc.statsMgr.Destroy()
 		fc.statsMgr = nil
-		return fmt.Errorf("config error in %s error [fail to start policy]", fc.Name())
+		return errors.Join(fmt.Errorf("start %s cache policy: %w", fc.Name(), err), fc.local.root.Close())
 	}
 
 	return nil
@@ -107,27 +111,43 @@ func (fc *FileCache) Start(ctx context.Context) error {
 
 // Stop : Stop the component functionality and kill all threads started
 func (fc *FileCache) Stop() error {
+	fc.stopOnce.Do(func() { fc.stopErr = fc.stop() })
+	return fc.stopErr
+}
+
+func (fc *FileCache) stop() error {
 	log.Trace("Stopping component : %s", fc.Name())
 
-	// Wait for all async upload to complete if any
-	if fc.lazyWrite {
-		log.Info("FileCache::Stop : Waiting for async close to complete")
-		fc.fileCloseOpt.Wait()
-	}
+	fc.workMu.Lock()
+	fc.stopping = true
+	fc.workMu.Unlock()
+	// Drain admitted uploads and directory invalidations before stopping eviction.
+	fc.work.Wait()
 
-	fc.bgWG.Wait()
-
+	var err error
 	if fc.policy != nil {
-		_ = fc.policy.ShutdownPolicy()
+		err = fc.policy.ShutdownPolicy()
 	}
-	_ = common.TempCacheCleanup(fc.tmpPath)
+	if fc.local != nil {
+		err = errors.Join(err, common.CleanCacheRoot(fc.local.root), fc.local.root.Close())
+	}
 
 	if fc.statsMgr != nil {
 		fc.statsMgr.Destroy()
 		fc.statsMgr = nil
 	}
 
-	return nil
+	return err
+}
+
+func (fc *FileCache) admitWork() bool {
+	fc.workMu.Lock()
+	defer fc.workMu.Unlock()
+	if fc.stopping {
+		return false
+	}
+	fc.work.Add(1)
+	return true
 }
 
 func (fc *FileCache) updateStats(op string, key string, val any) {
@@ -146,7 +166,7 @@ func (fc *FileCache) StatFs() (*syscall.Statfs_t, bool, error) {
 		return nil, false, nil
 	}
 
-	usage, _ := common.GetUsage(fc.tmpPath)
+	usage, _ := common.CacheRootUsage(fc.local.root)
 	usage = usage * MB
 
 	available := maxCacheSize - usage
@@ -164,7 +184,7 @@ func (fc *FileCache) StatFs() (*syscall.Statfs_t, bool, error) {
 }
 
 func (fc *FileCache) logCacheReuse() {
-	empty, err := isLocalDirEmpty(fc.tmpPath)
+	empty, err := common.CacheDirEmpty(fc.local.root)
 	if err != nil {
 		log.Crit("FileCache::Start : unable to inspect cache directory [%s]: %v", fc.tmpPath, err)
 		return
