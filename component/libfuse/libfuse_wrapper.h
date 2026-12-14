@@ -172,11 +172,13 @@ static void set_fuse_ptr(struct fuse *f) {
  * such as du to measure the cache, inherits it. The kernel aborts the requests of a mount only when the last
  * descriptor of its device is closed: if blobfuse2 exits while such a program runs, applications using the mount
  * hang until the program exits, instead of failing with ENOTCONN. Called from the init callback, which libfuse runs
- * before it serves any other request. Returns 0 or a negative errno.
+ * before it serves any other request. Returns 0 or a negative errno: -ENODEV if the FUSE instance is unknown because
+ * the init callback was not called by libfuse's init, which a mount extension could do.
  */
 static int set_fuse_device_cloexec(void)
 {
-    struct fuse_chan *ch = fuse_session_next_chan(fuse_get_session(fuse_get_context()->fuse), NULL);
+    struct fuse *f = fuse_get_context()->fuse;
+    struct fuse_chan *ch = f == NULL ? NULL : fuse_session_next_chan(fuse_get_session(f), NULL);
     if (ch == NULL)
         return -ENODEV;
 
