@@ -113,6 +113,34 @@ func (suite *fileTableTestSuite) TestPendingChmodNeedsLocalCopy() {
 	suite.Zero(tableSize(t), "the entry must go away with the local copy")
 }
 
+// Chmod doesn't take the file's lock, so setChmodPending can run while an operation deletes the local copy. Whichever
+// comes first, the pending chmod mustn't outlive the copy and keep the file's entry.
+func (suite *fileTableTestSuite) TestPendingChmodRacingDeletion() {
+	local := &localStore{dir: suite.T().TempDir(), dirPerm: 0755}
+	t := newFileTable()
+	for round := 0; round < 2000; round++ {
+		suite.Require().NoError(os.WriteFile(filepath.Join(local.dir, "file"), nil, 0600))
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			t.setChmodPending("file", local)
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			e := t.lock("file")
+			suite.NoError(t.deleteLocalCopy(e, local))
+			t.unlock(e)
+		}()
+		close(start)
+		wg.Wait()
+		suite.Require().Zero(tableSize(t), "round %d left an entry", round)
+	}
+}
+
 func TestFileTableTestSuite(t *testing.T) {
 	suite.Run(t, new(fileTableTestSuite))
 }
