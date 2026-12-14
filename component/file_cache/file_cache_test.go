@@ -941,6 +941,55 @@ func (suite *fileCacheTestSuite) TestRenameDirAfterDirtyFileDeleted() {
 	suite.NoError(fc.RenameDir(renameOpts))
 }
 
+func (suite *fileCacheTestSuite) TestFailedFlushAfterRenameLeavesReusedPathMarkerAlone() {
+	for _, replacementFailed := range []bool{false, true} {
+		suite.Run(fmt.Sprintf("replacementFailed=%t", replacementFailed), func() {
+			fc, mock, _, cleanup := suite.setupMockFileCacheForFlush(gomock.NewController(suite.T()))
+			defer cleanup()
+
+			rename := internal.RenameFileOptions{Src: "report.txt", Dst: "renamed.txt"}
+			original := suite.createFileForFlush(fc, rename.Src)
+			defer original.GetFileObject().Close()
+			_, err := fc.WriteFile(&internal.WriteFileOptions{Handle: original, Data: []byte("original")})
+			suite.Require().NoError(err)
+			mock.EXPECT().RenameFile(rename).Return(nil)
+			suite.Require().NoError(fc.RenameFile(rename))
+
+			data := []byte("replacement")
+			if replacementFailed {
+				suite.failUpload(fc, mock, rename.Src, data)
+			} else {
+				replacement := suite.createFileForFlush(fc, rename.Src)
+				_, err := fc.WriteFile(&internal.WriteFileOptions{Handle: replacement, Data: data})
+				suite.Require().NoError(err)
+				mock.EXPECT().CopyFromFile(gomock.Any()).Return(nil)
+				suite.Require().NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: replacement}))
+			}
+
+			mock.EXPECT().CopyFromFile(gomock.Any()).Return(syscall.EIO)
+			suite.Require().ErrorIs(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: original}), syscall.EIO)
+			if replacementFailed {
+				suite.expectRetainedData(fc, rename.Src, data)
+				return
+			}
+
+			const updated = "updated in storage"
+			mock.EXPECT().GetAttr(internal.GetAttrOptions{Name: rename.Src}).
+				Return(&internal.ObjAttr{Path: rename.Src, Size: int64(len(updated)), Mode: 0600, Flags: internal.NewFileBitMap()}, nil)
+			mock.EXPECT().CopyToFile(gomock.Any()).DoAndReturn(func(opts internal.CopyToFileOptions) error {
+				_, err := opts.File.WriteString(updated)
+				return err
+			})
+			reader, err := fc.OpenFile(internal.OpenFileOptions{Name: rename.Src, Flags: os.O_RDONLY, Mode: 0600})
+			suite.Require().NoError(err)
+			got, err := io.ReadAll(reader.GetFileObject())
+			suite.NoError(err)
+			suite.Equal(updated, string(got))
+			suite.NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: reader}))
+		})
+	}
+}
+
 func (suite *fileCacheTestSuite) TestRenameUncachedFileOverFailedUploadRefreshesReplacement() {
 	fc, mockComponent, _, cleanup := suite.setupMockFileCacheForFlush(gomock.NewController(suite.T()))
 	defer cleanup()
