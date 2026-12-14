@@ -801,7 +801,7 @@ func openFile(path *C.char, fi *C.fuse_file_info_t, createFallback bool) C.int {
 		}
 		if fi.flags&C.O_TRUNC != 0 {
 			// A successful create gets no kernel truncate; libfuse's following GetAttr must already see size zero.
-			err := fuseFS.NextComponent().TruncateFile(internal.TruncateFileOptions{Name: name, NewSize: 0})
+			err := fuseFS.NextComponent().TruncateFile(internal.TruncateFileOptions{Name: name, OldSize: -1, NewSize: 0})
 			if err != nil {
 				log.Err("Libfuse::libfuse_open : Failed to truncate %s after create [%s]", name, err.Error())
 				return -C.int(errnoOf(err, syscall.ENOENT, syscall.EACCES, syscall.EINVAL))

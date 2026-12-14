@@ -9,15 +9,21 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 
+	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/container"
 	"github.com/Azure/azure-storage-fuse/v2/common"
 	"github.com/Azure/azure-storage-fuse/v2/common/config"
 	"github.com/Azure/azure-storage-fuse/v2/common/log"
 	"github.com/Azure/azure-storage-fuse/v2/component/attr_cache"
+	"github.com/Azure/azure-storage-fuse/v2/component/azstorage"
 	"github.com/Azure/azure-storage-fuse/v2/component/block_cache"
 	"github.com/Azure/azure-storage-fuse/v2/component/loopback"
 	"github.com/Azure/azure-storage-fuse/v2/internal"
@@ -27,10 +33,11 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// createCollisionBackend adds conditional creation and blob-style symlinks to loopbackfs.
+// createCollisionBackend stores data locally but uses the real Azure truncate implementation.
 type createCollisionBackend struct {
 	internal.BaseComponent
 	path string
+	blob *azstorage.BlockBlob
 }
 
 func (b *createCollisionBackend) CreateFile(options internal.CreateFileOptions) (*handlemap.Handle, error) {
@@ -50,6 +57,10 @@ func (b *createCollisionBackend) GetAttr(options internal.GetAttrOptions) (*inte
 	return attr, err
 }
 
+func (b *createCollisionBackend) TruncateFile(options internal.TruncateFileOptions) error {
+	return b.blob.TruncateFile(options)
+}
+
 func TestCreateExistingFileIntegration(t *testing.T) {
 	checkFuseAvailable(t)
 	require.NoError(t, log.SetDefaultLogger("silent", common.LogConfig{}))
@@ -59,8 +70,37 @@ func TestCreateExistingFileIntegration(t *testing.T) {
 	t.Cleanup(func() { common.IsStream = wasStream })
 
 	storagePath := t.TempDir()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		name := strings.TrimPrefix(r.URL.Path, "/container/")
+		if name != "file" && name != "link" {
+			http.NotFound(w, r)
+			return
+		}
+		storageFile := filepath.Join(storagePath, name)
+		switch r.Method {
+		case http.MethodHead:
+			http.ServeFile(w, r, storageFile)
+		case http.MethodPut:
+			data, err := io.ReadAll(r.Body)
+			if err == nil {
+				err = os.WriteFile(storageFile, data, 0600)
+			}
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			w.Header().Set("ETag", `"truncated"`)
+			w.WriteHeader(http.StatusCreated)
+		default:
+			t.Errorf("unexpected truncate request: %s %s", r.Method, r.URL)
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	t.Cleanup(server.Close)
+	client, err := container.NewClientWithNoCredential(server.URL+"/container", nil)
+	require.NoError(t, err)
 	storage := loopback.NewLoopbackFSComponent()
-	backend := &createCollisionBackend{path: storagePath}
+	backend := &createCollisionBackend{path: storagePath, blob: &azstorage.BlockBlob{Container: client}}
 	backend.SetNextComponent(storage)
 	attributes := attr_cache.NewAttrCacheComponent()
 	attributes.SetNextComponent(backend)
@@ -112,6 +152,9 @@ loopbackfs:
 			info, err := file.Stat()
 			require.NoError(t, err)
 			assert.Zero(t, info.Size(), "post-create attributes must reflect O_TRUNC before close")
+			storageInfo, err := os.Stat(storageFile)
+			require.NoError(t, err)
+			assert.Zero(t, storageInfo.Size(), "the storage blob must already be truncated before writing")
 			_, err = file.WriteString("new")
 			require.NoError(t, err)
 			require.NoError(t, file.Close())

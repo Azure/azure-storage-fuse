@@ -779,7 +779,7 @@ func testCreateExistingFile(suite *libfuseTestSuite) {
 		call := suite.mock.EXPECT().CreateFile(options).Return(nil, syscall.EEXIST)
 		call = suite.mock.EXPECT().GetAttr(internal.GetAttrOptions{Name: name}).Return(&internal.ObjAttr{Size: 10}, nil).After(call)
 		if flags&C.O_TRUNC != 0 {
-			call = suite.mock.EXPECT().TruncateFile(internal.TruncateFileOptions{Name: name, NewSize: 0}).Return(nil).After(call)
+			call = suite.mock.EXPECT().TruncateFile(internal.TruncateFileOptions{Name: name, OldSize: -1, NewSize: 0}).Return(nil).After(call)
 		}
 		suite.mock.EXPECT().OpenFile(internal.OpenFileOptions{Name: name, Flags: int(flags), Mode: fs.FileMode(fuseFS.filePermission)}).Return(handle, nil).After(call)
 		info := &C.fuse_file_info_t{}
@@ -816,7 +816,7 @@ func testCreateExistingFileErrors(suite *libfuseTestSuite) {
 			suite.mock.EXPECT().CreateFile(internal.CreateFileOptions{Name: "path", Mode: 0775}).Return(nil, syscall.EEXIST)
 			suite.mock.EXPECT().GetAttr(internal.GetAttrOptions{Name: "path"}).Return(tc.attr, tc.attrErr)
 			if tc.truncateErr != nil {
-				suite.mock.EXPECT().TruncateFile(internal.TruncateFileOptions{Name: "path", NewSize: 0}).Return(tc.truncateErr)
+				suite.mock.EXPECT().TruncateFile(internal.TruncateFileOptions{Name: "path", OldSize: -1, NewSize: 0}).Return(tc.truncateErr)
 			}
 			info := &C.fuse_file_info_t{}
 			info.flags = C.O_RDWR | C.O_CREAT | C.O_TRUNC
