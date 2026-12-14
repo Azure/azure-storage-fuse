@@ -568,7 +568,7 @@ func (fc *FileCache) FlushFile(options internal.FlushFileOptions) error {
 	// Write to storage
 	// Create a new handle for the SDK to use to upload (read local file)
 	// The local handle can still be used for read and write.
-	uploadHandle, finishUpload, err := fc.local.openForUpload(options.Handle.Path)
+	uploadHandle, finishUpload, err := fc.local.openForUpload(options.Handle.Path, f)
 	if err != nil {
 		log.Err("FileCache::FlushFile : error [unable to open upload handle] %s [%s]", options.Handle.Path, err.Error())
 		return err
@@ -579,10 +579,12 @@ func (fc *FileCache) FlushFile(options internal.FlushFileOptions) error {
 			File: uploadHandle,
 		})
 
-	finishUpload()
+	if cleanupErr := finishUpload(); cleanupErr != nil {
+		err = errors.Join(err, cleanupErr)
+	}
 
 	if err != nil {
-		log.Err("FileCache::FlushFile : %s upload failed [%s]", options.Handle.Path, err.Error())
+		log.Err("FileCache::FlushFile : %s upload or cleanup failed [%s]", options.Handle.Path, err.Error())
 		return err
 	}
 

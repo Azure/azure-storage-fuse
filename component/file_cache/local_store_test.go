@@ -65,6 +65,9 @@ func (suite *localStoreTestSuite) TestDeletePermissionErrorPreservesMode() {
 func (suite *localStoreTestSuite) TestOpenForUploadRestoresMode() {
 	path := filepath.Join(suite.store.dir, "file")
 	suite.Require().NoError(os.WriteFile(path, []byte("data"), 0200))
+	cached, err := suite.store.openFile("file", os.O_WRONLY, 0)
+	suite.Require().NoError(err)
+	defer cached.Close()
 
 	ordinary, err := os.Open(path)
 	if err == nil {
@@ -73,7 +76,7 @@ func (suite *localStoreTestSuite) TestOpenForUploadRestoresMode() {
 	}
 	suite.Require().ErrorIs(err, fs.ErrPermission)
 
-	f, finishUpload, err := suite.store.openForUpload("file")
+	f, finishUpload, err := suite.store.openForUpload("file", cached)
 	suite.Require().NoError(err)
 	defer f.Close()
 
@@ -85,7 +88,7 @@ func (suite *localStoreTestSuite) TestOpenForUploadRestoresMode() {
 	suite.NoError(err)
 	suite.Equal("data", string(data))
 
-	finishUpload()
+	suite.NoError(finishUpload())
 	info, err = os.Stat(path)
 	suite.Require().NoError(err)
 	suite.Equal(fs.FileMode(0200), info.Mode().Perm())
@@ -94,9 +97,12 @@ func (suite *localStoreTestSuite) TestOpenForUploadRestoresMode() {
 func (suite *localStoreTestSuite) TestOpenForUploadRestoresModeOnReopenFailure() {
 	path := filepath.Join(suite.store.dir, "file")
 	suite.Require().NoError(os.WriteFile(path, []byte("data"), 0200))
+	cached, err := suite.store.openFile("file", os.O_WRONLY, 0)
+	suite.Require().NoError(err)
+	defer cached.Close()
 
 	attempts := 0
-	f, finishUpload, err := suite.store.openForUploadWith("file", func(path string) (*os.File, error) {
+	f, finishUpload, err := suite.store.openForUploadWith("file", cached, func(path string) (*os.File, error) {
 		attempts++
 		if attempts == 1 {
 			return nil, &os.PathError{Op: "open", Path: path, Err: syscall.EACCES}
@@ -113,6 +119,77 @@ func (suite *localStoreTestSuite) TestOpenForUploadRestoresModeOnReopenFailure()
 	info, err := os.Stat(path)
 	suite.Require().NoError(err)
 	suite.Equal(fs.FileMode(0200), info.Mode().Perm())
+}
+
+func (suite *localStoreTestSuite) TestOpenForUploadRestoresModeWithoutParentSearch() {
+	for _, reopenFails := range []bool{false, true} {
+		name := "after-upload"
+		if reopenFails {
+			name = "reopen-failure"
+		}
+		suite.Run(name, func() {
+			dir := filepath.Join(suite.store.dir, name)
+			suite.Require().NoError(os.Mkdir(dir, 0700))
+			path := filepath.Join(dir, "file")
+			cached, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0200)
+			suite.Require().NoError(err)
+			defer cached.Close()
+			defer func() { suite.NoError(os.Chmod(dir, 0700)) }()
+
+			denySearch := func() {
+				suite.Require().NoError(os.Chmod(dir, 0600))
+				_, err := os.Stat(path)
+				if err == nil {
+					suite.T().Skip("path lookup succeeded; parent search denial cannot be exercised")
+				}
+				suite.Require().ErrorIs(err, fs.ErrPermission)
+			}
+			attempts := 0
+			upload, finishUpload, err := suite.store.openForUploadWith(name+"/file", cached, func(path string) (*os.File, error) {
+				attempts++
+				if attempts == 1 {
+					return nil, &os.PathError{Op: "open", Path: path, Err: syscall.EACCES}
+				}
+				if reopenFails {
+					denySearch()
+				}
+				return os.Open(path)
+			})
+			if reopenFails {
+				suite.ErrorIs(err, fs.ErrPermission)
+				suite.Nil(upload)
+				suite.Nil(finishUpload)
+			} else {
+				suite.Require().NoError(err)
+				defer upload.Close()
+				denySearch()
+				suite.NoError(finishUpload())
+			}
+			info, err := cached.Stat()
+			suite.Require().NoError(err)
+			suite.Equal(fs.FileMode(0200), info.Mode().Perm())
+		})
+	}
+}
+
+func (suite *localStoreTestSuite) TestOpenForUploadReopenFailureIncludesRestoreError() {
+	cached, err := suite.store.createFile("file", os.O_CREATE|os.O_RDWR, 0200)
+	suite.Require().NoError(err)
+	defer cached.Close()
+
+	attempts := 0
+	upload, finishUpload, err := suite.store.openForUploadWith("file", cached, func(path string) (*os.File, error) {
+		attempts++
+		if attempts == 1 {
+			return nil, &os.PathError{Op: "open", Path: path, Err: syscall.EACCES}
+		}
+		suite.Require().NoError(cached.Close())
+		return nil, &os.PathError{Op: "open", Path: path, Err: syscall.EMFILE}
+	})
+	suite.ErrorIs(err, syscall.EMFILE)
+	suite.ErrorIs(err, os.ErrClosed)
+	suite.Nil(upload)
+	suite.Nil(finishUpload)
 }
 
 func (suite *localStoreTestSuite) TestWalkPassesObjectNames() {

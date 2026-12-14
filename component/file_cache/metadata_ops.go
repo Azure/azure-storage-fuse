@@ -277,6 +277,8 @@ func (fc *FileCache) Chmod(options internal.ChmodOptions) error {
 		return err
 	}
 
+	// Share the transfer lock so upload cleanup cannot undo chmod. This deliberately waits
+	// for same-file downloads and uploads, even when no temporary mode change is needed.
 	flock := fc.fileLocks.Get(options.Name)
 	flock.Lock()
 	defer flock.Unlock()

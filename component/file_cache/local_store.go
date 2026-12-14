@@ -64,42 +64,46 @@ func (s *localStore) createFile(name string, flag int, perm fs.FileMode) (*os.Fi
 
 // openForUpload keeps temporary read permission until the returned cleanup runs after upload.
 // This preserves reads on NFS and the final ctime update at upload completion.
-func (s *localStore) openForUpload(name string) (*os.File, func(), error) {
-	return s.openForUploadWith(name, os.Open)
+// cached must stay open until cleanup restores its mode without resolving the path again.
+func (s *localStore) openForUpload(name string, cached *os.File) (*os.File, func() error, error) {
+	return s.openForUploadWith(name, cached, os.Open)
 }
 
-func (s *localStore) openForUploadWith(name string, open func(string) (*os.File, error)) (*os.File, func(), error) {
+func (s *localStore) openForUploadWith(name string, cached *os.File, open func(string) (*os.File, error)) (*os.File, func() error, error) {
 	path := s.path(name)
 	f, err := open(path)
 	if err == nil {
-		return f, func() { _ = f.Close() }, nil
+		return f, f.Close, nil
 	}
 	if !errors.Is(err, fs.ErrPermission) {
 		return nil, nil, err
 	}
 
-	info, statErr := os.Stat(path)
+	info, statErr := cached.Stat()
 	if statErr != nil {
 		return nil, nil, statErr
 	}
-	if chmodErr := os.Chmod(path, info.Mode()|0444); chmodErr != nil {
+	if chmodErr := cached.Chmod(info.Mode() | 0444); chmodErr != nil {
 		return nil, nil, chmodErr
 	}
 	log.Info("localStore::openForUpload : read mode added to file %s", name)
 
-	restoreMode := func() {
-		if chmodErr := os.Chmod(path, info.Mode()); chmodErr != nil {
+	restoreMode := func() error {
+		chmodErr := cached.Chmod(info.Mode())
+		if chmodErr != nil {
 			log.Err("localStore::openForUpload : failed to remove read mode from file %s [%s]", name, chmodErr.Error())
 		}
+		return chmodErr
 	}
 	f, err = open(path)
 	if err != nil {
-		restoreMode()
+		if restoreErr := restoreMode(); restoreErr != nil {
+			err = errors.Join(err, restoreErr)
+		}
 		return nil, nil, err
 	}
-	return f, func() {
-		_ = f.Close()
-		restoreMode()
+	return f, func() error {
+		return errors.Join(f.Close(), restoreMode())
 	}, nil
 }
 
