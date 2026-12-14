@@ -3720,6 +3720,24 @@ func (suite *fileCacheTestSuite) TestRefreshSkipsFileWithOpenHandles() {
 	}
 }
 
+// Opening a file that already has open handles doesn't refresh it, so it mustn't ask storage for the file's
+// attributes either: the answer would be ignored, and an error such as EACCES would fail the open.
+func (suite *fileCacheTestSuite) TestRefreshSkipsStorageForFileWithOpenHandles() {
+	mockCtrl := gomock.NewController(suite.T())
+	defer mockCtrl.Finish()
+	fc, _, cachePath, cleanup := suite.setupMockFileCacheForFlush(mockCtrl)
+	defer cleanup()
+	fc.refreshSec = 3600
+
+	// The mock expects no GetAttr, so gomock fails the test if OpenFile asks storage.
+	const name = "file"
+	suite.Require().NoError(os.WriteFile(filepath.Join(cachePath, name), []byte("data"), 0644))
+	addOpenHandle(fc, name)
+	h, err := fc.OpenFile(internal.OpenFileOptions{Name: name, Flags: os.O_RDONLY, Mode: 0644})
+	suite.Require().NoError(err)
+	suite.Require().NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: h}))
+}
+
 // When a download fails, OpenFile deletes the partial local copy with deleteLocalCopy, so that a pending chmod that a
 // Chmod recorded for the copy meanwhile goes away with it, instead of keeping the file's entry.
 func (suite *fileCacheTestSuite) TestFailedDownloadForgetsPendingChmod() {
