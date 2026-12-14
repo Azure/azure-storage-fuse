@@ -26,8 +26,8 @@ This release includes all changes of [2.5.7-preview.1](https://github.com/Azure/
 - Restore `file_cache`'s temporary upload permissions through its cached-file descriptor even when the parent directory becomes inaccessible, and return restoration errors instead of reporting a successful flush. ([PR #2548](https://github.com/Azure/azure-storage-fuse/pull/2548))
 - `block_cache` preserves existing bytes when growing or shrinking blobs with no committed blocks that are at most 256 MiB before truncation. Growth zero-fills the added space. ([PR #2561](https://github.com/Azure/azure-storage-fuse/pull/2561))
 - On flat-namespace accounts, a file rename keeps the source and returns an error if the copy fails, is aborted, or its status cannot be read. ([PR #2561](https://github.com/Azure/azure-storage-fuse/pull/2561))
-- On flat-namespace accounts, partial directory renames return an error without rolling back. Concurrently deleted files are skipped, and cache invalidation covers both paths on failure. ([PR #2561](https://github.com/Azure/azure-storage-fuse/pull/2561))
-- `file_cache` keeps failed uploads reachable during the current mount, even if a directory move leaves them at the old path. A rename rejected with `EBUSY` never reaches storage; `EIO` can mean storage moved the file or directory but the cache could not finish. Save a copy before unmounting, which clears the cache. ([PR #2561](https://github.com/Azure/azure-storage-fuse/pull/2561))
+- Flat-namespace directory renames skip concurrently deleted files and preserve the first file rename error even if later listing fails. On failure, both cache paths are invalidated; completed moves are not rolled back. ([PR #2561](https://github.com/Azure/azure-storage-fuse/pull/2561))
+- `file_cache` keeps failed uploads recoverable during the mount without stale markers causing false rename errors or stale reads. `EBUSY` means the rename never reached storage; `EIO` can mean storage moved the path but the cache could not finish. Save unuploaded data before unmounting. ([PR #2561](https://github.com/Azure/azure-storage-fuse/pull/2561))
 
 **Other Changes**
 

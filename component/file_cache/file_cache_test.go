@@ -922,6 +922,50 @@ func (suite *fileCacheTestSuite) expectRetainedData(fc *FileCache, name string, 
 	suite.True(fc.hasFailedUpload(name))
 }
 
+func (suite *fileCacheTestSuite) TestRenameDirAfterDirtyFileDeleted() {
+	fc, mockComponent, _, cleanup := suite.setupMockFileCacheForFlush(gomock.NewController(suite.T()))
+	defer cleanup()
+
+	name := "drafts/report.pdf"
+	handle := suite.createFileForFlush(fc, name)
+	_, err := fc.WriteFile(&internal.WriteFileOptions{Handle: handle, Data: []byte("dirty data")})
+	suite.Require().NoError(err)
+
+	deleteOpts := internal.DeleteFileOptions{Name: name}
+	mockComponent.EXPECT().DeleteFile(deleteOpts).Return(nil)
+	suite.Require().NoError(fc.DeleteFile(deleteOpts))
+	suite.Require().ErrorIs(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: handle}), os.ErrNotExist)
+
+	renameOpts := internal.RenameDirOptions{Src: "drafts", Dst: "published"}
+	mockComponent.EXPECT().RenameDir(renameOpts).Return(nil)
+	suite.NoError(fc.RenameDir(renameOpts))
+}
+
+func (suite *fileCacheTestSuite) TestRenameUncachedFileOverFailedUploadRefreshesReplacement() {
+	fc, mockComponent, _, cleanup := suite.setupMockFileCacheForFlush(gomock.NewController(suite.T()))
+	defer cleanup()
+
+	options := internal.RenameFileOptions{Src: "incoming.txt", Dst: "current.txt"}
+	suite.failUpload(fc, mockComponent, options.Dst, []byte("unuploaded edits"))
+	mockComponent.EXPECT().RenameFile(options).Return(nil)
+	suite.Require().NoError(fc.RenameFile(options))
+
+	for _, contents := range []string{"remote-v1", "remote-v2"} {
+		mockComponent.EXPECT().GetAttr(internal.GetAttrOptions{Name: options.Dst}).
+			Return(&internal.ObjAttr{Path: options.Dst, Size: int64(len(contents)), Mode: 0600, Flags: internal.NewFileBitMap()}, nil)
+		mockComponent.EXPECT().CopyToFile(gomock.Any()).DoAndReturn(func(opts internal.CopyToFileOptions) error {
+			_, err := opts.File.WriteString(contents)
+			return err
+		})
+		handle, err := fc.OpenFile(internal.OpenFileOptions{Name: options.Dst, Flags: os.O_RDONLY, Mode: 0600})
+		suite.Require().NoError(err)
+		got, err := io.ReadAll(handle.GetFileObject())
+		suite.NoError(err)
+		suite.Equal(contents, string(got))
+		suite.Require().NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: handle}))
+	}
+}
+
 func (suite *fileCacheTestSuite) TestRenameDirMovesUnuploadedFile() {
 	defer suite.cleanupTest()
 	fc, mockComponent, cachePath, cleanup := suite.setupMockFileCacheForFlush(gomock.NewController(suite.T()))

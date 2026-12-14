@@ -535,9 +535,19 @@ func (fc *FileCache) FlushFile(options internal.FlushFileOptions) error {
 	defer func() {
 		if uploaded {
 			fc.failedUploads.Delete(options.Handle.Path)
-		} else {
-			fc.failedUploads.Store(options.Handle.Path, struct{}{})
+			return
 		}
+		// An open descriptor can outlive a removed cache path. There is nothing
+		// to retain at that path, regardless of the error returned by the flush.
+		_, statErr := fc.local.lstat(options.Handle.Path)
+		if errors.Is(statErr, fs.ErrNotExist) {
+			fc.failedUploads.Delete(options.Handle.Path)
+			return
+		}
+		if statErr != nil {
+			log.Warn("FileCache::FlushFile : unable to check cache path %s [%s]", options.Handle.Path, statErr.Error())
+		}
+		fc.failedUploads.Store(options.Handle.Path, struct{}{})
 	}()
 
 	f := options.Handle.GetFileObject()

@@ -173,6 +173,42 @@ func TestBlockBlobRenameDirectoryReportsPartialMove(t *testing.T) {
 	assert.Zero(t, markerLookups)
 }
 
+func TestBlockBlobRenameDirectoryPreservesChildErrorOnListingFailure(t *testing.T) {
+	require.NoError(t, log.SetDefaultLogger("silent", common.LogConfig{Level: common.ELogLevel.LOG_DEBUG()}))
+	const root = "/account/container"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Query().Get("comp") == "list":
+			if r.URL.Query().Get("marker") == "page-2" {
+				w.Header().Set("x-ms-error-code", "InternalError")
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = io.WriteString(w, `<EnumerationResults><Blobs><Blob><Name>drafts/report.pdf</Name></Blob>`+
+				`</Blobs><NextMarker>page-2</NextMarker></EnumerationResults>`)
+		case r.Method == http.MethodPut && r.URL.Path == root+"/published/report.pdf":
+			w.Header().Set("x-ms-error-code", "AuthorizationPermissionMismatch")
+			w.WriteHeader(http.StatusForbidden)
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	cli, err := container.NewClientWithNoCredential(srv.URL+root, &container.ClientOptions{
+		ClientOptions: azcore.ClientOptions{Retry: policy.RetryOptions{MaxRetries: -1}},
+	})
+	require.NoError(t, err)
+	err = (&BlockBlob{Container: cli}).RenameDirectory("drafts", "published")
+	require.ErrorContains(t, err, "rename file drafts/report.pdf")
+	assert.ErrorContains(t, err, "InternalError")
+	var responseErr *azcore.ResponseError
+	require.ErrorAs(t, err, &responseErr)
+	assert.Equal(t, http.StatusForbidden, responseErr.StatusCode)
+}
+
 func TestBlockBlobRenameDirectorySkipsFileDeletedDuringMove(t *testing.T) {
 	require.NoError(t, log.SetDefaultLogger("silent", common.LogConfig{Level: common.ELogLevel.LOG_DEBUG()}))
 	const root = "/account/container"
