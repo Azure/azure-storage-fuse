@@ -291,9 +291,11 @@ func (fc *FileCache) OpenFile(options internal.OpenFileOptions) (*handlemap.Hand
 	flock.Inc()
 
 	handle := handlemap.NewHandle(options.Name)
-	// A retained file holds data that never reached storage, so the next close retries its upload.
-	if options.Flags&os.O_TRUNC != 0 || (!downloadRequired && fc.hasFailedUpload(options.Name)) {
+	if options.Flags&os.O_TRUNC != 0 {
 		handle.Flags.Set(handlemap.HandleFlagDirty)
+	}
+	if !downloadRequired && fc.hasFailedUpload(options.Name) {
+		handle.Flags.Set(handlemap.HandleFlagUploadRetry)
 	}
 	inf, err := f.Stat()
 	if err == nil {
@@ -492,7 +494,7 @@ func (fc *FileCache) SyncFile(options internal.SyncFileOptions) error {
 // concurrent PutBlockList calls race against each other.
 // To prevent this, we acquire a per-file lock before uploading the file.
 //
-// Fast-path: If the handle is not dirty, or if lazyWrite defers the upload, we return immediately
+// Fast-path: If the handle has no work to flush, or if lazyWrite defers the upload, we return immediately
 // without acquiring the lock to avoid unnecessary contention on the hot flush path.
 func (fc *FileCache) FlushFile(options internal.FlushFileOptions) error {
 	//defer exectime.StatTimeCurrentBlock("FileCache::FlushFile")()
@@ -504,7 +506,7 @@ func (fc *FileCache) FlushFile(options internal.FlushFileOptions) error {
 	// Fast-path: skip the lock entirely when no upload will happen.
 	// libfuse calls flush on every close() of a file descriptor, even when nothing was written,
 	// so this avoids contention for the common read-only / clean-handle case.
-	if !options.Handle.Dirty() {
+	if !options.Handle.NeedsFlush() {
 		return nil
 	}
 
@@ -522,13 +524,11 @@ func (fc *FileCache) FlushFile(options internal.FlushFileOptions) error {
 	flock.Lock()
 	defer flock.Unlock()
 
-	// Re-check Dirty() after acquiring the lock.
-	// Another goroutine that held the lock before us may have already uploaded the file
-	// and cleared the dirty flag. Uploading again would be redundant (and the second
-	// PutBlockList could race with the next write sequence, producing InvalidBlockList).
-	if !options.Handle.Dirty() {
-		log.Debug("FileCache::FlushFile : %s handle %d is no longer dirty after acquiring lock, skipping upload",
-			options.Handle.Path, options.Handle.ID)
+	// Another handle may have already recovered this path. Drop only the retry, not any new writes.
+	if options.Handle.Flags.IsSet(handlemap.HandleFlagUploadRetry) && !fc.hasFailedUpload(options.Handle.Path) {
+		options.Handle.Flags.Clear(handlemap.HandleFlagUploadRetry)
+	}
+	if !options.Handle.NeedsFlush() {
 		return nil
 	}
 
@@ -536,6 +536,7 @@ func (fc *FileCache) FlushFile(options internal.FlushFileOptions) error {
 	defer func() {
 		if uploaded {
 			fc.failedUploads.Delete(options.Handle.Path)
+			options.Handle.Flags.Clear(handlemap.HandleFlagUploadRetry)
 		} else {
 			fc.failedUploads.Store(options.Handle.Path, struct{}{})
 		}
@@ -570,10 +571,10 @@ func (fc *FileCache) FlushFile(options internal.FlushFileOptions) error {
 	// handle dirty for the next flush or close. Dirty() reports Flushing too, so a concurrent flush waits for this
 	// upload rather than returning before the data is in storage.
 	options.Handle.Flags.Set(handlemap.HandleFlagFlushing)
-	options.Handle.Flags.Clear(handlemap.HandleFlagDirty)
+	wasDirty := options.Handle.Flags.Clear(handlemap.HandleFlagDirty)
 	defer func() {
-		if !uploaded {
-			options.Handle.Flags.Set(handlemap.HandleFlagDirty) // the next flush or close retries the upload
+		if !uploaded && wasDirty {
+			options.Handle.Flags.Set(handlemap.HandleFlagDirty)
 		}
 		options.Handle.Flags.Clear(handlemap.HandleFlagFlushing)
 	}()

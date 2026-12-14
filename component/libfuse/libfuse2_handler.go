@@ -769,8 +769,7 @@ func libfuse_flush(path *C.char, fi *C.fuse_file_info_t) C.int {
 
 	markNativeWritesDirty(fileHandle, handle)
 
-	// If the file handle is not dirty, there is no need to flush
-	if !handle.Dirty() {
+	if !handle.NeedsFlush() {
 		return 0
 	}
 

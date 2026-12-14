@@ -21,11 +21,12 @@ const InvalidHandleID HandleID = 0
 
 // Flags represented in BitMap for various flags in the handle
 const (
-	HandleFlagUnknown  uint64 = iota
-	HandleFlagDirty           // File has been modified with write operation or is a new file
-	HandleFlagFSynced         // User has called fsync on the file explicitly
-	HandleFlagCached          // File is cached in the local system by blobfuse2
-	HandleFlagFlushing        // A snapshot of the file is being uploaded to storage
+	HandleFlagUnknown     uint64 = iota
+	HandleFlagDirty              // File has been modified with write operation or is a new file
+	HandleFlagFSynced            // User has called fsync on the file explicitly
+	HandleFlagCached             // File is cached in the local system by blobfuse2
+	HandleFlagFlushing           // A snapshot of the file is being uploaded to storage
+	HandleFlagUploadRetry        // Handle reopened with a failed file-cache upload to retry
 )
 
 // Structure to hold in memory cache for streaming layer
@@ -75,6 +76,11 @@ func NewHandle(path string) *Handle {
 func (handle *Handle) Dirty() bool {
 	// Read both flags at once, so that a flush handing the state over between them is never seen as clean.
 	return handle.Flags.IsAnySet(HandleFlagDirty, HandleFlagFlushing)
+}
+
+// NeedsFlush reports whether the handle has writes in progress or pending, or a retained upload to retry.
+func (handle *Handle) NeedsFlush() bool {
+	return handle.Flags.IsAnySet(HandleFlagDirty, HandleFlagFlushing, HandleFlagUploadRetry)
 }
 
 // Fsynced : Handle is Fsynced or not

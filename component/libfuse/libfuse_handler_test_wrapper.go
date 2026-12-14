@@ -529,6 +529,10 @@ func testFlushNativeDirty(suite *libfuseTestSuite) {
 	suite.assert.Equal(C.int(0), libfuse_flush(path, fi))
 
 	suite.assert.Equal(C.int(0), libfuse_flush(path, fi))
+
+	handle.Flags.Set(handlemap.HandleFlagUploadRetry)
+	suite.mock.EXPECT().FlushFile(options).Return(syscall.EIO)
+	suite.assert.Equal(C.int(-C.EIO), libfuse_flush(path, fi))
 }
 
 // testFlushNativeWriteDuringUpload : flush takes the dirty mark of native writes before uploading, so a native write
