@@ -668,7 +668,7 @@ func init() {
 	subDirectory := config.AddStringFlag("subdirectory", "", "Mount only this sub-directory from given container.")
 	config.BindPFlag(compName+".subdirectory", subDirectory)
 
-	disableCompression := config.AddBoolFlag("disable-compression", false, "Disable transport layer compression.")
+	disableCompression := config.AddBoolFlag("disable-compression", true, "Disable transport layer compression (deprecated: always enabled; false is ignored).")
 	config.BindPFlag(compName+".disable-compression", disableCompression)
 
 	telemetry := config.AddStringFlag("telemetry", "", "Additional telemetry information.")
