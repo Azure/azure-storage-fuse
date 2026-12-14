@@ -774,19 +774,67 @@ func testCreateExistingFile(suite *libfuseTestSuite) {
 	defer C.free(unsafe.Pointer(path))
 	options := internal.CreateFileOptions{Name: name, Mode: fs.FileMode(0775)}
 
-	handle := handlemap.NewHandle(name)
-	suite.mock.EXPECT().CreateFile(options).Return(nil, syscall.EEXIST)
-	suite.mock.EXPECT().OpenFile(internal.OpenFileOptions{Name: name, Flags: C.O_RDWR | C.O_TRUNC, Mode: fs.FileMode(fuseFS.filePermission)}).Return(handle, nil)
-	info := &C.fuse_file_info_t{}
-	info.flags = C.O_RDWR | C.O_CREAT | C.O_TRUNC
-	suite.assert.Equal(C.int(0), libfuse_create(path, 0775, info))
-	C.release_native_file_object(info)
-	handlemap.Delete(handle.ID)
+	for _, flags := range []C.int{C.O_RDWR, C.O_RDWR | C.O_TRUNC} {
+		handle := handlemap.NewHandle(name)
+		call := suite.mock.EXPECT().CreateFile(options).Return(nil, syscall.EEXIST)
+		call = suite.mock.EXPECT().GetAttr(internal.GetAttrOptions{Name: name}).Return(&internal.ObjAttr{Size: 10}, nil).After(call)
+		if flags&C.O_TRUNC != 0 {
+			call = suite.mock.EXPECT().TruncateFile(internal.TruncateFileOptions{Name: name, NewSize: 0}).Return(nil).After(call)
+		}
+		suite.mock.EXPECT().OpenFile(internal.OpenFileOptions{Name: name, Flags: int(flags), Mode: fs.FileMode(fuseFS.filePermission)}).Return(handle, nil).After(call)
+		info := &C.fuse_file_info_t{}
+		info.flags = flags | C.O_CREAT | C.O_NOCTTY
+		suite.assert.Equal(C.int(0), libfuse_create(path, 0775, info))
+		C.release_native_file_object(info)
+		handlemap.Delete(handle.ID)
+	}
 
 	suite.mock.EXPECT().CreateFile(options).Return(nil, syscall.EEXIST)
-	info = &C.fuse_file_info_t{}
+	info := &C.fuse_file_info_t{}
 	info.flags = C.O_RDWR | C.O_CREAT | C.O_EXCL
 	suite.assert.Equal(C.int(-C.EEXIST), libfuse_create(path, 0775, info))
+}
+
+func testCreateExistingFileErrors(suite *libfuseTestSuite) {
+	defer suite.cleanupTest()
+	path := C.CString("/path")
+	defer C.free(unsafe.Pointer(path))
+	for _, tc := range []struct {
+		name        string
+		attr        *internal.ObjAttr
+		attrErr     error
+		truncateErr error
+		want        C.int
+	}{
+		{"symlink", &internal.ObjAttr{Flags: internal.NewSymlinkBitMap()}, nil, nil, -C.EEXIST},
+		{"directory", &internal.ObjAttr{Flags: internal.NewDirBitMap()}, nil, nil, -C.EEXIST},
+		{"disappeared", nil, syscall.ENOENT, nil, -C.ENOENT},
+		{"lookup denied", nil, syscall.EACCES, nil, -C.EACCES},
+		{"truncate denied", &internal.ObjAttr{Size: 10}, nil, syscall.EACCES, -C.EACCES},
+	} {
+		suite.Run(tc.name, func() {
+			suite.mock.EXPECT().CreateFile(internal.CreateFileOptions{Name: "path", Mode: 0775}).Return(nil, syscall.EEXIST)
+			suite.mock.EXPECT().GetAttr(internal.GetAttrOptions{Name: "path"}).Return(tc.attr, tc.attrErr)
+			if tc.truncateErr != nil {
+				suite.mock.EXPECT().TruncateFile(internal.TruncateFileOptions{Name: "path", NewSize: 0}).Return(tc.truncateErr)
+			}
+			info := &C.fuse_file_info_t{}
+			info.flags = C.O_RDWR | C.O_CREAT | C.O_TRUNC
+			suite.assert.Equal(tc.want, libfuse_create(path, 0775, info))
+			suite.assert.Zero(info.fh)
+		})
+	}
+
+	savedIgnoreOpenFlags := fuseFS.ignoreOpenFlags
+	fuseFS.ignoreOpenFlags = false
+	defer func() { fuseFS.ignoreOpenFlags = savedIgnoreOpenFlags }()
+	for _, flags := range []C.int{C.O_WRONLY, C.O_RDWR | C.O_APPEND} {
+		suite.mock.EXPECT().CreateFile(internal.CreateFileOptions{Name: "path", Mode: 0775}).Return(nil, syscall.EEXIST)
+		info := &C.fuse_file_info_t{}
+		info.flags = flags | C.O_CREAT | C.O_TRUNC
+		suite.assert.Equal(C.int(-C.EINVAL), libfuse_create(path, 0775, info))
+		suite.assert.Zero(info.fh)
+	}
 }
 
 func testGetAttrInvalidArgument(suite *libfuseTestSuite) {

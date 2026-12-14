@@ -1,4 +1,4 @@
-//go:build integration && !fuse2
+//go:build integration
 
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.

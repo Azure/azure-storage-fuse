@@ -604,7 +604,7 @@ func libfuse_create(path *C.char, mode C.mode_t, fi *C.fuse_file_info_t) C.int {
 		if errnoOf(err, syscall.EEXIST) == syscall.EEXIST && fi.flags&C.O_EXCL == 0 {
 			log.Info("Libfuse::libfuse2_create : %s exists, opening it", name)
 			fi.flags &^= C.O_CREAT | C.O_NOCTTY
-			return libfuse_open(path, fi)
+			return openFile(path, fi, true)
 		}
 		log.Err("Libfuse::libfuse2_create : Failed to create %s [%s]", name, err.Error())
 		return -C.int(errnoOf(err, syscall.EEXIST, syscall.EACCES, syscall.EINVAL))
@@ -631,6 +631,10 @@ func libfuse_create(path *C.char, mode C.mode_t, fi *C.fuse_file_info_t) C.int {
 //
 //export libfuse_open
 func libfuse_open(path *C.char, fi *C.fuse_file_info_t) C.int {
+	return openFile(path, fi, false)
+}
+
+func openFile(path *C.char, fi *C.fuse_file_info_t, createFallback bool) C.int {
 	name := trimFusePath(path)
 	log.Trace("Libfuse::libfuse2_open : %s", name)
 	if !common.IsValidObjectName(name) {
@@ -651,6 +655,26 @@ func libfuse_open(path *C.char, fi *C.fuse_file_info_t) C.int {
 	// O_APPEND has no effect on reads but makes block_cache prepare for writes.
 	if fuseFS.readOnly && fi.flags&C.O_ACCMODE == C.O_RDONLY {
 		fi.flags &^= C.O_APPEND
+	}
+
+	if createFallback {
+		attr, err := fuseFS.NextComponent().GetAttr(internal.GetAttrOptions{Name: name})
+		if err != nil || attr == nil {
+			log.Err("Libfuse::libfuse2_open : Failed to get attributes of %s after create [%v]", name, err)
+			return -C.int(errnoOf(err, syscall.ENOENT, syscall.EACCES, syscall.EINVAL))
+		}
+		if attr.IsDir() || attr.IsSymlink() {
+			log.Err("Libfuse::libfuse2_open : Cannot reopen non-regular file %s after create", name)
+			return -C.EEXIST
+		}
+		if fi.flags&C.O_TRUNC != 0 {
+			// A successful create gets no kernel truncate; libfuse's following GetAttr must already see size zero.
+			err := fuseFS.NextComponent().TruncateFile(internal.TruncateFileOptions{Name: name, NewSize: 0})
+			if err != nil {
+				log.Err("Libfuse::libfuse2_open : Failed to truncate %s after create [%s]", name, err.Error())
+				return -C.int(errnoOf(err, syscall.ENOENT, syscall.EACCES, syscall.EINVAL))
+			}
+		}
 	}
 
 	handle, err := fuseFS.NextComponent().OpenFile(

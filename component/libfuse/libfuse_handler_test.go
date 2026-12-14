@@ -407,6 +407,10 @@ func (suite *libfuseTestSuite) TestCreateExistingFile() {
 	testCreateExistingFile(suite)
 }
 
+func (suite *libfuseTestSuite) TestCreateExistingFileErrors() {
+	testCreateExistingFileErrors(suite)
+}
+
 func (suite *libfuseTestSuite) TestGetAttrInvalidArgument() {
 	testGetAttrInvalidArgument(suite)
 }
