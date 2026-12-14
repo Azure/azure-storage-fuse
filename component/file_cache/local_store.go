@@ -5,20 +5,30 @@ package file_cache
 
 import (
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"time"
 
+	"github.com/Azure/azure-storage-fuse/v2/common"
 	"github.com/Azure/azure-storage-fuse/v2/common/log"
+	"golang.org/x/sys/unix"
 )
 
 // localStore holds the local copies of cached files. Its methods take object names, which are paths
 // relative to the cache directory that validateObjectName accepted, so no other code builds the paths
 // of cached files.
 type localStore struct {
-	dir     string      // cache directory
+	dir     string // cache directory
+	root    *os.Root
 	dirPerm fs.FileMode // mode of the parent directories that createFile adds
+}
+
+func (s *localStore) usage() (float64, error) {
+	return common.CacheRootUsage(s.root)
 }
 
 // path returns the local path of the named file.
@@ -27,39 +37,54 @@ func (s *localStore) path(name string) string {
 }
 
 func (s *localStore) stat(name string) (fs.FileInfo, error) {
-	return os.Stat(s.path(name))
+	if name == "" {
+		name = "."
+	}
+	f, err := s.openFile(name, unix.O_PATH, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return f.Stat()
 }
 
 func (s *localStore) lstat(name string) (fs.FileInfo, error) {
-	return os.Lstat(s.path(name))
+	return s.stat(name)
 }
 
 func (s *localStore) readDir(name string) ([]fs.DirEntry, error) {
-	return os.ReadDir(s.path(name))
+	name = strings.TrimSuffix(name, "/")
+	if name == "" {
+		name = "."
+	}
+	f, err := s.openFile(name, unix.O_DIRECTORY, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	entries, err := f.ReadDir(-1)
+	slices.SortFunc(entries, func(a, b fs.DirEntry) int { return strings.Compare(a.Name(), b.Name()) })
+	return entries, err
 }
 
 // walk is filepath.WalkDir for the named directory, except that fn gets object names instead of paths.
 func (s *localStore) walk(name string, fn fs.WalkDirFunc) error {
-	return filepath.WalkDir(s.path(name), func(path string, d fs.DirEntry, err error) error {
-		rel, relErr := filepath.Rel(s.dir, path)
-		if relErr != nil {
-			return relErr
-		}
-		return fn(rel, d, err)
-	})
+	return fs.WalkDir(s.root.FS(), name, fn)
 }
 
 func (s *localStore) openFile(name string, flag int, perm fs.FileMode) (*os.File, error) {
-	return os.OpenFile(s.path(name), flag, perm)
+	return common.OpenCacheFile(s.root, name, flag, perm)
 }
 
 // createFile is openFile for a file whose parent directories may not exist yet: it creates them first.
 func (s *localStore) createFile(name string, flag int, perm fs.FileMode) (*os.File, error) {
-	path := s.path(name)
-	if err := os.MkdirAll(filepath.Dir(path), s.dirPerm); err != nil {
+	if !filepath.IsLocal(name) || filepath.Clean(name) != name || name == "." {
+		return nil, fs.ErrInvalid
+	}
+	if err := common.MakeCacheDirs(s.root, filepath.Dir(name), s.dirPerm); err != nil {
 		return nil, err
 	}
-	return os.OpenFile(path, flag, perm)
+	return s.openFile(name, flag, perm)
 }
 
 // openForUpload keeps temporary read permission until the returned cleanup runs after upload.
@@ -67,7 +92,9 @@ func (s *localStore) createFile(name string, flag int, perm fs.FileMode) (*os.Fi
 // cached must stay open until cleanup restores its mode without resolving the path again.
 // The mode changes only if cached is the file at the path, which may not be the case after a rename.
 func (s *localStore) openForUpload(name string, cached *os.File) (*os.File, func() error, error) {
-	return s.openForUploadWith(name, cached, os.Open)
+	return s.openForUploadWith(name, cached, func(string) (*os.File, error) {
+		return s.openFile(name, os.O_RDONLY, 0)
+	})
 }
 
 func (s *localStore) openForUploadWith(name string, cached *os.File, open func(string) (*os.File, error)) (*os.File, func() error, error) {
@@ -85,7 +112,7 @@ func (s *localStore) openForUploadWith(name string, cached *os.File, open func(s
 		return nil, nil, statErr
 	}
 	// The handle's file may have been renamed, and its name reused, since the handle was opened.
-	if pathInfo, statErr := os.Stat(path); statErr != nil || !os.SameFile(info, pathInfo) {
+	if pathInfo, statErr := s.stat(name); statErr != nil || !os.SameFile(info, pathInfo) {
 		return nil, nil, err
 	}
 	if chmodErr := cached.Chmod(info.Mode() | 0444); chmodErr != nil {
@@ -113,28 +140,43 @@ func (s *localStore) openForUploadWith(name string, cached *os.File, open func(s
 }
 
 func (s *localStore) chmod(name string, mode fs.FileMode) error {
-	return os.Chmod(s.path(name), mode)
+	return s.withMetadataFile(name, func(path string) error { return os.Chmod(path, mode) })
 }
 
 func (s *localStore) chown(name string, uid, gid int) error {
-	return os.Chown(s.path(name), uid, gid)
+	return s.withMetadataFile(name, func(path string) error { return os.Chown(path, uid, gid) })
 }
 
 func (s *localStore) chtimes(name string, atime, mtime time.Time) error {
-	return os.Chtimes(s.path(name), atime, mtime)
+	return s.withMetadataFile(name, func(path string) error { return os.Chtimes(path, atime, mtime) })
+}
+
+func (s *localStore) withMetadataFile(name string, fn func(string) error) error {
+	f, err := s.openFile(name, unix.O_PATH, 0)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	// O_PATH pins the inode even if its pathname changes and works on files
+	// without read permission.
+	return fn(fmt.Sprintf("/proc/self/fd/%d", f.Fd()))
 }
 
 func (s *localStore) truncate(name string, size int64) error {
-	return os.Truncate(s.path(name), size)
+	f, err := s.openFile(name, os.O_WRONLY, 0)
+	if err != nil {
+		return err
+	}
+	return errors.Join(f.Truncate(size), f.Close())
 }
 
 func (s *localStore) rename(src, dst string) error {
-	return os.Rename(s.path(src), s.path(dst))
+	return common.RenameCacheEntry(s.root, src, dst)
 }
 
 // remove deletes the named file or empty directory.
 func (s *localStore) remove(name string) error {
-	return os.Remove(s.path(name))
+	return common.RemoveCacheEntry(s.root, name)
 }
 
 // deleteFile deletes the named file without changing permissions. A missing file counts as deleted.
@@ -142,7 +184,7 @@ func (s *localStore) deleteFile(name string) error {
 	path := s.path(name)
 	log.Debug("localStore::deleteFile : attempting to delete %s", path)
 
-	err := os.Remove(path)
+	err := s.remove(name)
 	if errors.Is(err, fs.ErrNotExist) {
 		log.Debug("localStore::deleteFile : %s does not exist in local cache", path)
 		return nil

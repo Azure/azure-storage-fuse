@@ -6,11 +6,7 @@ package file_cache
 import (
 	"errors"
 	"fmt"
-	"io"
-	"io/fs"
-	"os"
 	"strings"
-	"syscall"
 
 	"github.com/Azure/azure-storage-fuse/v2/common"
 	"github.com/Azure/azure-storage-fuse/v2/common/config"
@@ -85,7 +81,7 @@ func (fc *FileCache) GenConfig() string {
 // Configure : Pipeline will call this method after constructor so that you can read config and initialize yourself
 //
 //	Return failure if any config is not valid to exit the process
-func (fc *FileCache) Configure(_ bool) error {
+func (fc *FileCache) Configure(_ bool) (retErr error) {
 	log.Trace("FileCache::Configure : %s", fc.Name())
 
 	conf := FileCacheOptions{}
@@ -130,10 +126,13 @@ func (fc *FileCache) Configure(_ bool) error {
 		return fmt.Errorf("config error in %s [%s]", fc.Name(), err.Error())
 	}
 
-	fc.tmpPath = common.ExpandPath(conf.TmpPath)
-	if fc.tmpPath == "" {
+	if conf.TmpPath == "" {
 		log.Err("FileCache: config error [tmp-path not set]")
 		return fmt.Errorf("config error in %s error [tmp-path not set]", fc.Name())
+	}
+	fc.tmpPath, err = common.ExpandCachePath(conf.TmpPath)
+	if err != nil {
+		return fmt.Errorf("configure %s cache path: %w", fc.Name(), err)
 	}
 
 	err = config.UnmarshalKey("mount-path", &fc.mountPath)
@@ -147,18 +146,17 @@ func (fc *FileCache) Configure(_ bool) error {
 	}
 
 	// Extract values from 'conf' and store them as you wish here
-	_, err = os.Stat(fc.tmpPath)
-	if errors.Is(err, fs.ErrNotExist) {
-		log.Err("FileCache: config error [tmp-path does not exist. attempting to create tmp-path.]")
-		err := os.MkdirAll(fc.tmpPath, os.FileMode(0755))
-		if err != nil {
-			log.Err("FileCache: config error creating directory after clean [%s]", err.Error())
-			return fmt.Errorf("config error in %s [%s]", fc.Name(), err.Error())
-		}
+	root, err := common.OpenCacheRoot(fc.tmpPath, true)
+	if err != nil {
+		return fmt.Errorf("configure %s cache root: %w", fc.Name(), err)
 	}
+	defer func() {
+		if retErr != nil {
+			retErr = errors.Join(retErr, root.Close())
+		}
+	}()
 
-	var stat syscall.Statfs_t
-	err = syscall.Statfs(fc.tmpPath, &stat)
+	stat, err := common.CacheRootStatFS(root)
 	if err != nil {
 		log.Err("FileCache::Configure : config error %s [%s]. Assigning a default value of 4GB or if any value is assigned to .disk-size-mb in config.", fc.Name(), err.Error())
 		fc.maxCacheSizeMB = 4192
@@ -176,7 +174,7 @@ func (fc *FileCache) Configure(_ bool) error {
 	}
 
 	if !fc.allowNonEmpty {
-		empty, err := isLocalDirEmpty(fc.tmpPath)
+		empty, err := common.CacheDirEmpty(root)
 		if err != nil {
 			log.Err("FileCache::Configure : unable to inspect cache directory [%s]: %v", fc.tmpPath, err)
 			return fmt.Errorf("config error in %s: unable to inspect temp directory: %w", fc.Name(), err)
@@ -199,7 +197,7 @@ func (fc *FileCache) Configure(_ bool) error {
 		fc.defaultPermission = common.DefaultFilePermissionBits
 	}
 
-	fc.local = &localStore{dir: fc.tmpPath, dirPerm: fc.defaultPermission}
+	fc.local = &localStore{dir: fc.tmpPath, root: root, dirPerm: fc.defaultPermission}
 	cacheConfig := fc.GetPolicyConfig(conf)
 	fc.policy = NewLRUPolicy(cacheConfig)
 
@@ -286,21 +284,6 @@ func (fc *FileCache) GetPolicyConfig(conf FileCacheOptions) cachePolicyConfig {
 		policyTrace:   conf.EnablePolicyTrace,
 		statsFn:       fc.updateStats,
 	}
-}
-
-// isLocalDirEmpty reports whether the local directory has no entries.
-func isLocalDirEmpty(path string) (bool, error) {
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_DIRECTORY, 0)
-	if err != nil {
-		return false, err
-	}
-	defer f.Close()
-
-	_, err = f.Readdirnames(1)
-	if errors.Is(err, io.EOF) {
-		return true, nil
-	}
-	return false, err
 }
 
 // On init register this component to pipeline and supply your constructor
