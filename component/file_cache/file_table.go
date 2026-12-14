@@ -18,7 +18,8 @@ type fileEntry struct {
 	mu sync.Mutex // held by an operation on the file; see fileTable.lock
 
 	// localStale is set by the operation that holds mu before it downloads, changes or deletes the local copy to
-	// match storage, when the copy's size and times may not be the file's. unlock clears it.
+	// match storage, when the copy's size and times may not be the file's; deleteLocalCopy sets it too. unlock clears
+	// it.
 	localStale atomic.Bool
 
 	refs int // guarded by fileTable.mu: operations that hold or wait for mu, and setChmodPending while it runs
@@ -96,9 +97,11 @@ func (t *fileTable) localStale(name string) bool {
 }
 
 // deleteLocalCopy deletes the file's local copy with local.deleteFile and, once the copy is gone, forgets what
-// file_cache knew about it: when it was downloaded, and that storage doesn't have its mode yet. The caller must hold
+// file_cache knew about it: when it was downloaded, and that storage doesn't have its mode yet. It marks the copy
+// stale first, so that GetAttr, ReadDir and StreamDir don't use a copy that is being deleted. The caller must hold
 // the entry's lock.
 func (t *fileTable) deleteLocalCopy(e *fileEntry, local *localStore) error {
+	e.localStale.Store(true)
 	e.copyMu.Lock()
 	defer e.copyMu.Unlock()
 	err := local.deleteFile(e.name)

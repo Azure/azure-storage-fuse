@@ -3813,8 +3813,8 @@ func (suite *fileCacheTestSuite) TestRenameFileMovesLocalCopyState() {
 	suite.True(chmodPending(fc, "dst"))
 }
 
-// While FlushFile uploads files, GetAttr and StreamDir must report the local copies, which have the data being
-// uploaded, instead of what storage had before.
+// While FlushFile uploads files, GetAttr and ReadDir must report the local copies, which have the data being uploaded,
+// instead of what storage had before, and StreamDir must list a new file that isn't in storage yet.
 func (suite *fileCacheTestSuite) TestAttributesWhileUploading() {
 	mockCtrl := gomock.NewController(suite.T())
 	defer mockCtrl.Finish()
@@ -3853,6 +3853,8 @@ func (suite *fileCacheTestSuite) TestAttributesWhileUploading() {
 	mockComponent.EXPECT().GetAttr(internal.GetAttrOptions{Name: "dir/new"}).Return(nil, syscall.ENOENT).AnyTimes()
 	mockComponent.EXPECT().StreamDir(internal.StreamDirOptions{Name: "dir"}).
 		Return([]*internal.ObjAttr{{Path: "dir/old", Name: "old", Size: 3}}, "", nil)
+	mockComponent.EXPECT().ReadDir(internal.ReadDirOptions{Name: "dir"}).
+		Return([]*internal.ObjAttr{{Path: "dir/old", Name: "old", Size: 3}}, nil)
 
 	var wg sync.WaitGroup
 	var finishOnce sync.Once
@@ -3886,10 +3888,18 @@ func (suite *fileCacheTestSuite) TestAttributesWhileUploading() {
 		listed = append(listed, a.Path)
 	}
 	suite.ElementsMatch([]string{"dir/old", "dir/new"}, listed, "StreamDir must list the new file being uploaded")
+
+	attrs, err = fc.ReadDir(internal.ReadDirOptions{Name: "dir"})
+	suite.Require().NoError(err)
+	sizes := map[string]int64{}
+	for _, a := range attrs {
+		sizes[a.Path] = a.Size
+	}
+	suite.Equal(map[string]int64{"dir/old": 8, "dir/new": 8}, sizes, "ReadDir must report the local copies being uploaded")
 }
 
-// While OpenFile downloads a file, GetAttr must report storage's size instead of the part downloaded so far.
-func (suite *fileCacheTestSuite) TestGetAttrWhileDownloading() {
+// While OpenFile downloads a file, GetAttr and ReadDir must report storage's size instead of the part downloaded so far.
+func (suite *fileCacheTestSuite) TestAttributesWhileDownloading() {
 	mockCtrl := gomock.NewController(suite.T())
 	defer mockCtrl.Finish()
 
@@ -3899,6 +3909,8 @@ func (suite *fileCacheTestSuite) TestGetAttrWhileDownloading() {
 	const name = "file"
 	mockComponent.EXPECT().GetAttr(internal.GetAttrOptions{Name: name}).
 		Return(&internal.ObjAttr{Path: name, Name: name, Size: 8, Mode: 0644}, nil).AnyTimes()
+	mockComponent.EXPECT().ReadDir(internal.ReadDirOptions{Name: ""}).
+		Return([]*internal.ObjAttr{{Path: name, Name: name, Size: 8, Mode: 0644}}, nil)
 	downloading := make(chan struct{})
 	finish := make(chan struct{})
 	mockComponent.EXPECT().CopyToFile(gomock.Any()).DoAndReturn(func(o internal.CopyToFileOptions) error {
@@ -3933,6 +3945,98 @@ func (suite *fileCacheTestSuite) TestGetAttrWhileDownloading() {
 	attr, err := fc.GetAttr(internal.GetAttrOptions{Name: name})
 	suite.Require().NoError(err)
 	suite.EqualValues(8, attr.Size, "GetAttr must not report the part downloaded so far")
+
+	attrs, err := fc.ReadDir(internal.ReadDirOptions{Name: ""})
+	suite.Require().NoError(err)
+	suite.Require().Len(attrs, 1)
+	suite.EqualValues(8, attrs[0].Size, "ReadDir must not report the part downloaded so far")
+}
+
+// DeleteFile, RenameFile and TruncateFile change a file in storage before they change its local copy to match. Until
+// they're done, the local copy is stale, so that GetAttr, ReadDir and StreamDir don't use it.
+func (suite *fileCacheTestSuite) TestLocalCopyStaleWhileStorageChanges() {
+	for _, tc := range []struct {
+		op    string
+		stale []string // the files whose local copies are stale during the operation
+		block func(m *internal.MockComponent, wait func() error)
+		run   func(fc *FileCache) error
+	}{
+		{
+			op:    "DeleteFile",
+			stale: []string{"file"},
+			block: func(m *internal.MockComponent, wait func() error) {
+				m.EXPECT().DeleteFile(gomock.Any()).DoAndReturn(func(internal.DeleteFileOptions) error { return wait() })
+			},
+			run: func(fc *FileCache) error { return fc.DeleteFile(internal.DeleteFileOptions{Name: "file"}) },
+		},
+		{
+			op:    "RenameFile",
+			stale: []string{"file", "renamed"},
+			block: func(m *internal.MockComponent, wait func() error) {
+				m.EXPECT().RenameFile(gomock.Any()).DoAndReturn(func(internal.RenameFileOptions) error { return wait() })
+			},
+			run: func(fc *FileCache) error {
+				return fc.RenameFile(internal.RenameFileOptions{Src: "file", Dst: "renamed"})
+			},
+		},
+		{
+			op:    "TruncateFile",
+			stale: []string{"file"},
+			block: func(m *internal.MockComponent, wait func() error) {
+				m.EXPECT().TruncateFile(gomock.Any()).DoAndReturn(func(internal.TruncateFileOptions) error { return wait() })
+			},
+			run: func(fc *FileCache) error {
+				return fc.TruncateFile(internal.TruncateFileOptions{Name: "file", NewSize: 2})
+			},
+		},
+	} {
+		suite.Run(tc.op, func() {
+			mockCtrl := gomock.NewController(suite.T())
+			defer mockCtrl.Finish()
+			fc, mockComponent, cachePath, cleanup := suite.setupMockFileCacheForFlush(mockCtrl)
+			defer cleanup()
+			suite.Require().NoError(os.WriteFile(filepath.Join(cachePath, "file"), []byte("data"), 0644))
+			// An open handle keeps the file's entry after the operation, so that unlock has to clear the flag.
+			addOpenHandle(fc, "file")
+
+			started := make(chan struct{})
+			finish := make(chan struct{})
+			var release sync.Once
+			tc.block(mockComponent, func() error {
+				close(started)
+				<-finish
+				return nil
+			})
+			var wg sync.WaitGroup
+			var runErr error
+			defer func() {
+				release.Do(func() { close(finish) })
+				wg.Wait()
+			}()
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				runErr = tc.run(fc)
+			}()
+			select {
+			case <-started:
+			case <-time.After(5 * time.Second):
+				suite.FailNow(tc.op + " didn't call storage")
+			}
+
+			for _, name := range tc.stale {
+				suite.True(fc.files.localStale(name), "%s: the local copy of %s must be stale", tc.op, name)
+			}
+			release.Do(func() { close(finish) })
+			wg.Wait()
+			suite.Require().NoError(runErr)
+			// Eviction, which the operation can schedule, also marks a copy stale while it deletes it.
+			for _, name := range tc.stale {
+				suite.Eventually(func() bool { return !fc.files.localStale(name) }, 5*time.Second, 10*time.Millisecond,
+					"%s: %s must not stay stale", tc.op, name)
+			}
+		})
+	}
 }
 
 // In order for 'go test' to run this suite, we need to create

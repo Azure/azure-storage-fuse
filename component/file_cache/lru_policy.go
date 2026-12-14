@@ -515,7 +515,6 @@ func (p *lruPolicy) deleteItem(name string) bool {
 	}
 
 	// There are no open handles for this file so its safe to remove this
-	entry.localStale.Store(true)
 	err := p.files.deleteLocalCopy(entry, p.local)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		log.Err("lruPolicy::DeleteItem : failed to delete local file %s [%s]", name, err.Error())
