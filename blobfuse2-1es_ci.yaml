@@ -5,13 +5,14 @@ trigger:
       - pr-mirror/*
       - feature/tachyon
 
-# Execute this for every PR on main, and for stacked PRs targeting syeleti/* branches
+# Execute this for every PR on main, and for stacked PRs targeting syeleti/* or singhprasha/* branches
 pr:
   branches:
     include:
     - main
     - feature/tachyon
     - syeleti/*
+    - singhprasha/*
   paths:
     exclude:
     - README.md
@@ -127,6 +128,19 @@ extends:
           - script: |
               go test -v -timeout=15m ./test/loopback_e2e -args -blobfuse2=$(WORK_DIR)/blobfuse2
             displayName: 'File cache loopback mount E2E'
+            workingDirectory: $(WORK_DIR)
+
+          # Run the libfuse worker thread tests and benchmarks with every libfuse version from 3.10.5 (Ubuntu 22.04) to
+          # 3.18.2 (Ubuntu 26.04), built from source, see test/scripts/libfuse_runtime_matrix.sh. The worker threads of a
+          # mount depend on the libfuse it loads: these agents have libfuse 3.10, which starts them on demand, so the
+          # cap of libfuse 3.12 and later that starved mounts on Ubuntu 24.04 (issue #2513) shows only with the others.
+          # Fails if a test fails with any version, or if the latency-bound read throughput of a version is below half
+          # of the best version's.
+          - script: |
+              OUT_DIR="$(Agent.TempDirectory)/libfuse-runtimes" CACHE_DIR="$(Agent.TempDirectory)/libfuse-cache" \
+                test/scripts/libfuse_runtime_matrix.sh
+            displayName: 'libfuse worker threads with libfuse 3.10 to 3.18'
+            condition: and(succeeded(), eq(variables['distro_version'], 'ubuntu_22_x86'))
             workingDirectory: $(WORK_DIR)
 
           # Compare the libfuse read/write callback benchmarks with the base of the change, and fail if they got

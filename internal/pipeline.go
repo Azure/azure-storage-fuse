@@ -97,13 +97,14 @@ func (p *Pipeline) Start(ctx context.Context) (err error) {
 	for i := len(p.components) - 1; i >= 0; i-- {
 		if err = p.components[i].Start(ctx); err != nil {
 			errs = append(errs, err)
-			// stop all the upstream components before returning, f.e., this would prevent the upstream components
-			// to use the logger after it is destroyed.
+			// Stop already-started downstream components in forward order and abort startup
+			// rather than continuing up the pipeline (which would mount libfuse over a broken stack).
 			for j := i + 1; j < len(p.components); j++ {
-				if err = p.components[j].Stop(); err != nil {
-					errs = append(errs, err)
+				if stopErr := p.components[j].Stop(); stopErr != nil {
+					errs = append(errs, stopErr)
 				}
 			}
+			break
 		}
 	}
 

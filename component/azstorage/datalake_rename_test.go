@@ -82,6 +82,25 @@ func TestDatalakeRenameRequestPaths(t *testing.T) {
 	}
 }
 
+// A rename response without Last-Modified keeps the times of the file but still gives it the new ETag, which attr_cache
+// caches for the destination
+func TestDatalakeRenameFileWithoutLastModified(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("ETag", `"renamed"`)
+		w.WriteHeader(http.StatusCreated)
+	}))
+	defer server.Close()
+	client, err := filesystem.NewClientWithNoCredential(strings.Replace(server.URL, "127.0.0.1", "localhost", 1)+"/container", nil)
+	require.NoError(t, err)
+	dl := &Datalake{Filesystem: client}
+	modified := time.Date(2026, time.October, 18, 0, 0, 0, 0, time.UTC)
+	attr := &internal.ObjAttr{Mtime: modified, Atime: modified, Ctime: modified, ETag: "source"}
+
+	require.NoError(t, dl.RenameFile("parent/source", "other/target", attr))
+	assert.Equal(t, "renamed", attr.ETag)
+	assert.True(t, modified.Equal(attr.Mtime))
+}
+
 func TestDatalakeRenameStorageErrors(t *testing.T) {
 	for _, tt := range []struct {
 		name      string

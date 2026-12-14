@@ -18,6 +18,8 @@ import (
 	"github.com/Azure/azure-storage-fuse/v2/common/config"
 	"github.com/Azure/azure-storage-fuse/v2/common/log"
 	"github.com/Azure/azure-storage-fuse/v2/internal"
+
+	"github.com/stretchr/testify/assert"
 )
 
 // integrationHarness manages a live FUSE mount for integration tests.
@@ -45,7 +47,7 @@ type integrationHarness struct {
 // which the harness injects automatically). Pass "" for defaults.
 // The caller must call h.start(t) before interacting with MountDir and h.stop(t)
 // in a defer to unmount and clean up.
-func newIntegrationHarness(t *testing.T, backend internal.Component, libfuseCfg string) *integrationHarness {
+func newIntegrationHarness(t testing.TB, backend internal.Component, libfuseCfg string) *integrationHarness {
 	t.Helper()
 	checkFuseAvailable(t)
 
@@ -63,6 +65,10 @@ func newIntegrationHarness(t *testing.T, backend internal.Component, libfuseCfg 
 	if err := lf.Configure(true); err != nil {
 		t.Fatalf("failed to configure libfuse: %v", err)
 	}
+	if reason := allowOtherUnavailable(lf); reason != "" {
+		os.RemoveAll(mountDir)
+		t.Skip(reason)
+	}
 
 	_, cancel := context.WithCancel(context.Background())
 	return &integrationHarness{
@@ -75,7 +81,7 @@ func newIntegrationHarness(t *testing.T, backend internal.Component, libfuseCfg 
 
 // start launches the FUSE event loop in a goroutine and blocks until the
 // mount point is visible in /proc/mounts (up to 5 s).
-func (h *integrationHarness) start(t *testing.T) {
+func (h *integrationHarness) start(t testing.TB) {
 	t.Helper()
 
 	// ForegroundMount=true suppresses the SIGUSR2 sent to the parent process by
@@ -106,7 +112,7 @@ func (h *integrationHarness) start(t *testing.T) {
 
 // stop unmounts the FUSE filesystem, waits for the goroutine to finish, then
 // cleans up the mount directory.
-func (h *integrationHarness) stop(t *testing.T) {
+func (h *integrationHarness) stop(t testing.TB) {
 	t.Helper()
 
 	// Trigger unmount so fuse_main returns and the goroutine can exit.
@@ -130,7 +136,7 @@ func (h *integrationHarness) stop(t *testing.T) {
 
 // listDir calls os.ReadDir against MountDir (or a subdirectory) and fails the
 // test on error. dir is relative to MountDir; pass "" for the root.
-func (h *integrationHarness) listDir(t *testing.T, dir string) {
+func (h *integrationHarness) listDir(t testing.TB, dir string) {
 	t.Helper()
 	target := h.MountDir
 	if dir != "" {
@@ -155,17 +161,56 @@ func waitForMount(mountDir string, timeout time.Duration) bool {
 }
 
 // checkFuseAvailable skips the test if FUSE is not usable by the current process.
-func checkFuseAvailable(t *testing.T) {
+func checkFuseAvailable(t testing.TB) {
 	t.Helper()
 	if _, err := os.Stat("/dev/fuse"); err != nil {
 		t.Skip("FUSE not available (/dev/fuse missing): ", err)
 	}
 	if os.Getuid() != 0 {
-		// Non-root can mount FUSE only when /etc/fuse.conf contains
-		// "user_allow_other".  Check for that rather than skipping blindly.
-		data, _ := os.ReadFile("/etc/fuse.conf")
-		if !strings.Contains(string(data), "user_allow_other") {
-			t.Skip("FUSE integration tests require root or 'user_allow_other' in /etc/fuse.conf")
+		// Without root, libfuse mounts through the setuid fusermount3
+		if _, err := exec.LookPath("fusermount3"); err != nil {
+			t.Skip("FUSE integration tests require root or fusermount3: ", err)
 		}
+	}
+}
+
+// allowOtherUnavailable returns why the mount of lf cannot be made if it uses allow-other or allow-root, which
+// fusermount3 accepts only from root or with "user_allow_other" in /etc/fuse.conf, and "" if it can.
+func allowOtherUnavailable(lf *Libfuse) string {
+	if os.Getuid() == 0 || (!lf.allowOther && !lf.allowRoot) {
+		return ""
+	}
+	data, _ := os.ReadFile("/etc/fuse.conf")
+	if fuseConfAllowsOther(string(data)) {
+		return ""
+	}
+	return "allow-other requires root or 'user_allow_other' in /etc/fuse.conf"
+}
+
+// fuseConfAllowsOther reports whether conf, the contents of /etc/fuse.conf, enables user_allow_other. As fusermount3
+// does, it ignores what follows a '#' and the white space around a directive.
+func fuseConfAllowsOther(conf string) bool {
+	for _, line := range strings.Split(conf, "\n") {
+		directive, _, _ := strings.Cut(line, "#")
+		if strings.TrimSpace(directive) == "user_allow_other" {
+			return true
+		}
+	}
+	return false
+}
+
+// TestFuseConfAllowsOther checks that the harness reads /etc/fuse.conf as fusermount3 does
+func TestFuseConfAllowsOther(t *testing.T) {
+	for _, tc := range []struct {
+		conf   string
+		allows bool
+	}{
+		{"user_allow_other\n", true},
+		{"mount_max = 1000\n\tuser_allow_other  \n", true},
+		{"user_allow_other # shared mounts\n", true},
+		{"#user_allow_other\n", false},
+		{"", false},
+	} {
+		assert.Equal(t, tc.allows, fuseConfAllowsOther(tc.conf), "%q", tc.conf)
 	}
 }

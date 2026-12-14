@@ -10,6 +10,7 @@ import (
 
 	"github.com/Azure/azure-storage-fuse/v2/common"
 	"github.com/Azure/azure-storage-fuse/v2/internal"
+	"github.com/Azure/azure-storage-fuse/v2/internal/stats_manager"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -87,4 +88,29 @@ func TestReadLinkReadError(t *testing.T) {
 	_, err := az.ReadLink(internal.ReadLinkOptions{Name: "link", Size: 6})
 	assert.ErrorIs(t, err, syscall.ENOENT)
 	assert.Zero(t, conn.getAttrCalls)
+}
+
+func TestReadLinkUpdatesStats(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		readErr   error
+		wantCount any
+	}{
+		{name: "success", wantCount: int64(1)},
+		{name: "read error", readErr: syscall.ENOENT},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			stats_manager.EnableForTest(t)
+			prev := azStatsCollector
+			azStatsCollector = stats_manager.NewStatsCollector(compName)
+			t.Cleanup(func() { azStatsCollector = prev })
+
+			az := &AzStorage{storage: &fakeReadLinkConn{blobSize: 6, readErr: tt.readErr}}
+			_, err := az.ReadLink(internal.ReadLinkOptions{Name: "link", Size: 6})
+			assert.ErrorIs(t, err, tt.readErr)
+
+			stats := azStatsCollector.StopAndGetStats()
+			assert.Equal(t, tt.wantCount, stats[readLink])
+		})
+	}
 }

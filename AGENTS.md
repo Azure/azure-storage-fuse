@@ -13,7 +13,8 @@ Run commands from the repository root. You need the Go version in `go.mod`, `gcc
 | Unit tests | `make test` | No Azure credentials needed; about 6 minutes. Narrow with `PKG=./component/file_cache TEST_FLAGS='-run TestFileCacheTestSuite/TestOpenFile -v'`. |
 | Race detector | `make test-race PKG=./component/file_cache` | Run for any change to locking, goroutines or handle lifetime. |
 | Real FUSE mount, no Azure | `make test-loopback` | Mounts over a local directory with `loopbackfs`. Needs `/dev/fuse` and `fusermount3`. |
-| libfuse FUSE integration tests | `make test-integration` | Mounts FUSE in-process over a Go backend (`-tags=integration`); about 10 seconds. Needs `/dev/fuse` and `user_allow_other` in `/etc/fuse.conf` or root. CI doesn't run these. |
+| libfuse FUSE integration tests | `make test-integration` | Mounts FUSE in-process over a Go backend (`-tags=integration`); about 20 seconds. Needs `/dev/fuse` and `fusermount3`, or root; tests that mount with `allow-other` also need `user_allow_other` in `/etc/fuse.conf`. CI runs only the worker thread tests, through `make test-libfuse-runtimes`. |
+| libfuse versions | `make test-libfuse-runtimes` | Builds libfuse 3.10.5, 3.14.0 (with the fix that Debian 12 and Ubuntu 24.04 apply), 3.16.2 and 3.18.2 from source and runs the worker thread tests and latency-bound read benchmarks of `component/libfuse` with each (`LIBFUSE_VERSIONS` to change the list); about 2 minutes once the builds are cached in `.bin/libfuse`. Needs `/dev/fuse` and `fusermount3`. CI runs it, and fails if a test fails with a version or a version's read throughput is below half of the best one's. |
 | Lint | `make lint` | golangci-lint pinned to the CI version. Other versions report different findings. |
 | Format | `make fmt`, `make fmt-check` | |
 | License headers | `make copyright-check` | Runs the CI checker, `test/scripts/check_copyright.py`, which checks only files tracked by git: `git add` new files first. |

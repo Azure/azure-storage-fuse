@@ -96,8 +96,12 @@ test-loopback: build ## Mount blobfuse2 over a local directory with FUSE and run
 	go test -count=1 -timeout=15m ./test/loopback_e2e -args -blobfuse2=$(CURDIR)/blobfuse2
 
 .PHONY: test-integration
-test-integration: ## Run the libfuse tests that mount FUSE in-process over a Go backend (not run by CI)
+test-integration: ## Run the libfuse tests that mount FUSE in-process over a Go backend
 	go test -count=1 -timeout=15m -tags=integration $(TEST_FLAGS) ./component/libfuse
+
+.PHONY: test-libfuse-runtimes
+test-libfuse-runtimes: ## Run the libfuse worker thread tests and benchmarks with libfuse 3.10 to 3.18, built from source
+	test/scripts/libfuse_runtime_matrix.sh
 
 .PHONY: test-azure
 test-azure: ## Run the azstorage suites against the real account in ~/azuretest.json

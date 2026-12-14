@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/Azure/azure-storage-fuse/v2/common"
 	"github.com/Azure/azure-storage-fuse/v2/common/log"
@@ -160,7 +161,7 @@ func (dl *Datalake) TestPipeline() error {
 
 	if dl.Filesystem == nil || dl.Filesystem.DFSURL() == "" || dl.Filesystem.BlobURL() == "" {
 		log.Err("Datalake::TestPipeline : Filesystem Client is not built, check your credentials")
-		return nil
+		return errors.New("filesystem client is not built, check your credentials")
 	}
 
 	// The DFS and Blob validation probes use separate clients and have no result
@@ -421,27 +422,34 @@ func (dl *Datalake) GetAttr(name string) (blobAttr *internal.ObjAttr, err error)
 		}
 	}
 
+	if prop.Permissions == nil {
+		// Only accounts with a hierarchical namespace return the permissions of a path
+		log.Err("Datalake::GetAttr : No permissions returned for %s, check that the account has a hierarchical namespace", name)
+		return blobAttr, fmt.Errorf("no permissions returned for %s, check that the account has a hierarchical namespace", name)
+	}
+
 	mode, err := getFileMode(*prop.Permissions)
 	if err != nil {
 		log.Err("Datalake::GetAttr : Failed to get file mode for %s [%s]", name, err.Error())
 		return blobAttr, err
 	}
 
+	lmt := derefOr(prop.LastModified, time.Time{})
 	blobAttr = &internal.ObjAttr{
 		Path:   name,
 		Name:   filepath.Base(name),
-		Size:   *prop.ContentLength,
+		Size:   derefOr(prop.ContentLength, 0),
 		Mode:   mode,
-		Mtime:  *prop.LastModified,
-		Atime:  *prop.LastModified,
-		Ctime:  *prop.LastModified,
-		Crtime: *prop.LastModified,
+		Mtime:  lmt,
+		Atime:  lmt,
+		Ctime:  lmt,
+		Crtime: lmt,
 		Flags:  internal.NewFileBitMap(),
 		ETag:   sanitizeEtag(prop.ETag),
 	}
 	parseMetadata(blobAttr, prop.Metadata)
 
-	if *prop.ResourceType == "directory" {
+	if derefOr(prop.ResourceType, "") == "directory" {
 		blobAttr.Flags = internal.NewDirBitMap()
 		blobAttr.Mode = blobAttr.Mode | os.ModeDir
 	}
@@ -451,6 +459,8 @@ func (dl *Datalake) GetAttr(name string) (blobAttr *internal.ObjAttr, err error)
 		if err != nil {
 			// Just ignore the error here as rest of the attributes have been retrieved
 			log.Err("Datalake::GetAttr : Failed to get ACL for %s [%s]", name, err.Error())
+		} else if acl.ACL == nil || acl.Owner == nil {
+			log.Err("Datalake::GetAttr : No ACL or owner returned for %s", name)
 		} else {
 			mode, err := getFileModeFromACL(dl.Config.authConfig.ObjectID, *acl.ACL, *acl.Owner)
 			if err != nil {

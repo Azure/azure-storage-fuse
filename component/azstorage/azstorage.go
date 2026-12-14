@@ -530,7 +530,7 @@ func (az *AzStorage) ReadLink(options internal.ReadLinkOptions) (string, error) 
 	// The blob content is not trusted to be small, never download more than a valid target can hold.
 	data, err := az.storage.ReadBuffer(options.Name, 0, min(options.Size, common.MaxSymlinkTargetLen))
 
-	if err != nil {
+	if err == nil {
 		azStatsCollector.PushEvents(readLink, options.Name, nil)
 		azStatsCollector.UpdateStats(stats_manager.Increment, readLink, (int64)(1))
 	}
