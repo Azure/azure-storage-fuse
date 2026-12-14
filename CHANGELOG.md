@@ -25,6 +25,7 @@ This release includes all changes of [2.5.7-preview.1](https://github.com/Azure/
 - With `file_cache`, restore the original permissions when opening a write-only cached file for upload fails after temporarily adding read access. ([PR #2548](https://github.com/Azure/azure-storage-fuse/pull/2548))
 - With `file_cache`, a failed local cache deletion no longer changes the file's permissions to `0666` or replaces the original removal error with a chmod error. ([PR #2548](https://github.com/Azure/azure-storage-fuse/pull/2548))
 - Restore `file_cache`'s temporary upload permissions through its cached-file descriptor even when the parent directory becomes inaccessible, and return restoration errors instead of reporting a successful flush. ([PR #2548](https://github.com/Azure/azure-storage-fuse/pull/2548))
+- With the libfuse 2 build (`fuse2` packages), programs that blobfuse2 started, such as `du` for the file cache usage, kept the mount connected. If blobfuse2 exited while one of them ran, file operations on the mount hung instead of failing with `Transport endpoint is not connected`. ([PR #2559](https://github.com/Azure/azure-storage-fuse/pull/2559))
 
 **Other Changes**
 
