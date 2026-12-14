@@ -4,6 +4,8 @@
 package file_cache
 
 import (
+	"os"
+	"path/filepath"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -90,6 +92,25 @@ func (suite *fileTableTestSuite) TestFailedTryLockLeavesNoIdleEntry() {
 		wg.Wait()
 		suite.Require().Zero(tableSize(t), "round %d left the idle entry", round)
 	}
+}
+
+// A pending chmod is recorded only for a file with a local copy, and goes away with the copy. So a Chmod that found a
+// copy which was deleted before it recorded the pending chmod leaves no entry behind.
+func (suite *fileTableTestSuite) TestPendingChmodNeedsLocalCopy() {
+	local := &localStore{dir: suite.T().TempDir(), dirPerm: 0755}
+	t := newFileTable()
+
+	t.setChmodPending("deleted", local)
+	suite.Zero(tableSize(t), "a file without a local copy must not get an entry")
+
+	suite.Require().NoError(os.WriteFile(filepath.Join(local.dir, "cached"), nil, 0600))
+	t.setChmodPending("cached", local)
+	e := t.lock("cached")
+	suite.True(e.chmodPending.Load())
+	suite.Require().NoError(t.deleteLocalCopy(e, local))
+	suite.False(e.chmodPending.Load())
+	t.unlock(e)
+	suite.Zero(tableSize(t), "the entry must go away with the local copy")
 }
 
 func TestFileTableTestSuite(t *testing.T) {

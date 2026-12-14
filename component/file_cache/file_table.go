@@ -24,20 +24,9 @@ type fileEntry struct {
 
 	// chmodPending reports that storage doesn't have the mode of the file's local copy yet, because the file wasn't in
 	// storage when the mode was set. FlushFile sets the local copy's mode in storage after the next upload, so the
-	// flag goes away with the copy.
+	// flag goes away with the copy. It's set only while the copy exists, and cleared under fileTable.mu, see
+	// setChmodPending.
 	chmodPending atomic.Bool
-}
-
-// deleteLocalCopy deletes the file's local copy with local.deleteFile and, once the copy is gone, forgets what
-// file_cache knew about it: when it was downloaded, and that storage doesn't have its mode yet. The caller must hold
-// the entry's lock.
-func (e *fileEntry) deleteLocalCopy(local *localStore) error {
-	err := local.deleteFile(e.name)
-	if err == nil {
-		e.downloadTime = time.Time{}
-		e.chmodPending.Store(false)
-	}
-	return err
 }
 
 // fileTable holds the entries of the files that file_cache works on, by object name. A file keeps its entry while
@@ -99,10 +88,30 @@ func (t *fileTable) locked(name string) bool {
 	return ok && v.(*fileEntry).locked.Load()
 }
 
-// setChmodPending records that storage doesn't have the named file's mode yet. It doesn't take the file's lock.
-func (t *fileTable) setChmodPending(name string) {
+// deleteLocalCopy deletes the file's local copy with local.deleteFile and, once the copy is gone, forgets what
+// file_cache knew about it: when it was downloaded, and that storage doesn't have its mode yet. The caller must hold
+// the entry's lock.
+func (t *fileTable) deleteLocalCopy(e *fileEntry, local *localStore) error {
+	err := local.deleteFile(e.name)
+	if err == nil {
+		e.downloadTime = time.Time{}
+		t.mu.Lock()
+		e.chmodPending.Store(false)
+		t.mu.Unlock()
+	}
+	return err
+}
+
+// setChmodPending records that storage doesn't have the mode of the named file's local copy yet, if the copy exists.
+// It doesn't take the file's lock, but it looks for the copy under t.mu, under which deleteLocalCopy clears the flag
+// once the copy is deleted. So when the copy that Chmod found has been deleted since, no flag is left behind to keep
+// an entry that nothing would remove.
+func (t *fileTable) setChmodPending(name string, local *localStore) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if _, err := local.lstat(name); err != nil {
+		return
+	}
 	t.get(name).chmodPending.Store(true)
 }
 

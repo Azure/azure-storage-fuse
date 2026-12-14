@@ -1575,6 +1575,13 @@ func chmodPending(fc *FileCache, name string) bool {
 	return ok && v.(*fileEntry).chmodPending.Load()
 }
 
+// downloadTime returns when fc downloaded the named file's local copy, or zero.
+func downloadTime(fc *FileCache, name string) time.Time {
+	entry := fc.files.lock(name)
+	defer fc.files.unlock(entry)
+	return entry.downloadTime
+}
+
 // TestFlushFileConcurrent verifies that concurrent FlushFile calls for the same file
 // are serialized by the per-file lock.
 //
@@ -3676,6 +3683,81 @@ func (suite *fileCacheTestSuite) TestEvictionForgetsPendingChmod() {
 	suite.EventuallyWithT(func(c *assert.CollectT) {
 		assert.Zero(c, tableSize(fc.files), "entries left")
 	}, 5*time.Second, 10*time.Millisecond)
+}
+
+// When a download fails, OpenFile deletes the partial local copy with deleteLocalCopy, so that a pending chmod that a
+// Chmod recorded for the copy meanwhile goes away with it, instead of keeping the file's entry.
+func (suite *fileCacheTestSuite) TestFailedDownloadForgetsPendingChmod() {
+	mockCtrl := gomock.NewController(suite.T())
+	defer mockCtrl.Finish()
+	fc, mockComponent, _, cleanup := suite.setupMockFileCacheForFlush(mockCtrl)
+	defer cleanup()
+
+	const name = "file"
+	mockComponent.EXPECT().GetAttr(internal.GetAttrOptions{Name: name}).
+		Return(&internal.ObjAttr{Path: name, Name: name, Size: 8, Mode: 0644}, nil).AnyTimes()
+	mockComponent.EXPECT().CopyToFile(gomock.Any()).DoAndReturn(func(internal.CopyToFileOptions) error {
+		fc.files.setChmodPending(name, fc.local) // as a Chmod of the file during the download does
+		return syscall.EIO
+	})
+
+	_, err := fc.OpenFile(internal.OpenFileOptions{Name: name, Flags: os.O_RDONLY, Mode: 0644})
+	suite.Require().ErrorIs(err, syscall.EIO)
+	suite.Zero(tableSize(fc.files), "a failed download must leave no entry behind")
+}
+
+// When DeleteFile can't delete the local copy, the copy keeps its pending chmod: a handle that is still open uploads
+// the copy to storage again when it's flushed, and storage has to get its mode then.
+func (suite *fileCacheTestSuite) TestDeleteFileKeepsPendingChmodOfRemainingCopy() {
+	defer suite.cleanupTest()
+	suite.cleanupTest()
+	cfg := fmt.Sprintf("file_cache:\n  path: %s\n  offload-io: true\n  create-empty-file: true\n  timeout-sec: 120\n\nloopbackfs:\n  path: %s",
+		suite.cache_path, suite.fake_storage_path)
+	suite.setupTestHelper(cfg)
+	fc := suite.fileCache
+
+	h, err := fc.CreateFile(internal.CreateFileOptions{Name: "kept", Mode: 0600})
+	suite.Require().NoError(err)
+	defer func() { suite.NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: h})) }()
+	suite.Require().True(chmodPending(fc, "kept"))
+
+	// Files can't be deleted from a directory without write permission, unless the process overrides permissions.
+	suite.Require().NoError(os.Chmod(suite.cache_path, 0555))
+	defer func() { suite.NoError(os.Chmod(suite.cache_path, 0755)) }()
+	if probe, err := os.Create(filepath.Join(suite.cache_path, "probe")); err == nil {
+		_ = probe.Close()
+		suite.T().Skip("the process can write to a directory without write permission")
+	}
+
+	suite.Require().NoError(fc.DeleteFile(internal.DeleteFileOptions{Name: "kept"}))
+	suite.FileExists(filepath.Join(suite.cache_path, "kept"))
+	suite.True(chmodPending(fc, "kept"), "the local copy is still there, and so is its pending chmod")
+}
+
+// RenameFile moves what file_cache knows about the local copy along with it: when it was downloaded, which refresh-sec
+// needs, and a pending chmod. A pending chmod of the destination stays, because a Chmod of the destination can record
+// one for the renamed copy before RenameFile moves the source's state.
+func (suite *fileCacheTestSuite) TestRenameFileMovesLocalCopyState() {
+	defer suite.cleanupTest()
+	suite.cleanupTest()
+	cfg := fmt.Sprintf("file_cache:\n  path: %s\n  offload-io: true\n  timeout-sec: 120\n  refresh-sec: 3600\n\nloopbackfs:\n  path: %s",
+		suite.cache_path, suite.fake_storage_path)
+	suite.setupTestHelper(cfg)
+	fc := suite.fileCache
+
+	suite.Require().NoError(os.WriteFile(filepath.Join(suite.fake_storage_path, "src"), []byte("data"), 0644))
+	h, err := fc.OpenFile(internal.OpenFileOptions{Name: "src", Flags: os.O_RDONLY, Mode: 0644})
+	suite.Require().NoError(err)
+	suite.Require().NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: h}))
+	downloaded := downloadTime(fc, "src")
+	suite.Require().False(downloaded.IsZero())
+
+	suite.Require().NoError(os.WriteFile(filepath.Join(suite.cache_path, "dst"), nil, 0600))
+	fc.files.setChmodPending("dst", fc.local)
+
+	suite.Require().NoError(fc.RenameFile(internal.RenameFileOptions{Src: "src", Dst: "dst"}))
+	suite.Equal(downloaded, downloadTime(fc, "dst"))
+	suite.True(chmodPending(fc, "dst"))
 }
 
 // In order for 'go test' to run this suite, we need to create
