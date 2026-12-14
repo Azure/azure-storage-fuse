@@ -134,6 +134,9 @@ func (fc *FileCache) isDownloadRequired(name string, entry *fileEntry) (bool, bo
 	err = nil // reset err variable
 	var attr *internal.ObjAttr
 	if downloadRequired || refreshDue {
+		// The local copy is stale while storage decides whether it's replaced: GetAttr, ReadDir and StreamDir use
+		// storage's attributes meanwhile.
+		entry.localStale.Store(true)
 		attr, err = fc.NextComponent().GetAttr(internal.GetAttrOptions{Name: name})
 		if err != nil {
 			log.Err("FileCache::isDownloadRequired : Failed to get attr of %s [%s]", name, err.Error())
@@ -157,6 +160,9 @@ func (fc *FileCache) isDownloadRequired(name string, entry *fileEntry) (bool, bo
 		}
 	}
 
+	if !downloadRequired {
+		entry.localStale.Store(false) // the local copy stays
+	}
 	return downloadRequired, fileExists, attr, err
 }
 

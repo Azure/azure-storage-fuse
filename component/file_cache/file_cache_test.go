@@ -3952,6 +3952,57 @@ func (suite *fileCacheTestSuite) TestAttributesWhileDownloading() {
 	suite.EqualValues(8, attrs[0].Size, "ReadDir must not report the part downloaded so far")
 }
 
+// While OpenFile asks storage about an expired local copy, which it may replace, GetAttr must report storage's size.
+func (suite *fileCacheTestSuite) TestAttributesWhileRevalidating() {
+	mockCtrl := gomock.NewController(suite.T())
+	defer mockCtrl.Finish()
+
+	fc, mockComponent, cachePath, cleanup := suite.setupMockFileCacheForFlush(mockCtrl)
+	defer cleanup()
+
+	// The local copy has 3 bytes and storage has 8. With timeout-sec 0, the copy has expired.
+	const name = "file"
+	suite.Require().NoError(os.WriteFile(filepath.Join(cachePath, name), []byte("old"), 0644))
+	revalidating := make(chan struct{})
+	finish := make(chan struct{})
+	var calls atomic.Int32
+	mockComponent.EXPECT().GetAttr(internal.GetAttrOptions{Name: name}).
+		DoAndReturn(func(internal.GetAttrOptions) (*internal.ObjAttr, error) {
+			if calls.Add(1) == 1 { // OpenFile's
+				close(revalidating)
+				<-finish
+			}
+			return &internal.ObjAttr{Path: name, Name: name, Size: 8, Mode: 0644}, nil
+		}).AnyTimes()
+	mockComponent.EXPECT().CopyToFile(gomock.Any()).DoAndReturn(func(o internal.CopyToFileOptions) error {
+		_, err := o.File.WriteAt([]byte("new data"), 0)
+		return err
+	})
+
+	opened := make(chan *handlemap.Handle, 1)
+	var release sync.Once
+	defer func() {
+		release.Do(func() { close(finish) })
+		if h := <-opened; h != nil {
+			suite.NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: h}))
+		}
+	}()
+	go func() {
+		h, err := fc.OpenFile(internal.OpenFileOptions{Name: name, Flags: os.O_RDONLY, Mode: 0644})
+		suite.NoError(err)
+		opened <- h
+	}()
+	select {
+	case <-revalidating:
+	case <-time.After(5 * time.Second):
+		suite.FailNow("OpenFile didn't ask storage")
+	}
+
+	attr, err := fc.GetAttr(internal.GetAttrOptions{Name: name})
+	suite.Require().NoError(err)
+	suite.EqualValues(8, attr.Size, "GetAttr must not report the expired local copy")
+}
+
 // GetAttr and ReadDir report the local copy's size and time on a copy of storage's attributes. The next component
 // can keep the attributes that it returns, as attr_cache does, and OpenFile relies on them being storage's.
 func (suite *fileCacheTestSuite) TestLocalAttributesDontChangeStorageAttributes() {
