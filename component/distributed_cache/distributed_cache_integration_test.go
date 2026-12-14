@@ -6,7 +6,6 @@
 package distributed_cache
 
 import (
-	"bytes"
 	"context"
 	"encoding/binary"
 	"fmt"
@@ -472,104 +471,6 @@ func (suite *distCacheIntegSuite) TestReadInBuffer_L2MissThenHit() {
 	suite.assert.Equal(testData, buf2[:n2], "second read should serve from L2 cache")
 }
 
-// --- Test: Legacy unversioned chunk in L2 is ignored in favor of raw bytes ---
-
-func (suite *distCacheIntegSuite) TestReadInBuffer_IgnoresLegacyUnversionedChunk() {
-	const (
-		fileName     = "legacy_gzip_blob.bin"
-		chunkSize    = 1 * 1024 * 1024
-		legacyPrefix = "test/container"
-	)
-
-	rawStoredBytes := bytes.Repeat([]byte("R"), chunkSize)
-	legacyDecodedBytes := bytes.Repeat([]byte("D"), chunkSize)
-	suite.Require().NotEqual(rawStoredBytes, legacyDecodedBytes)
-
-	storageFile := filepath.Join(suite.storagePath, fileName)
-	suite.Require().NoError(os.WriteFile(storageFile, rawStoredBytes, 0644))
-
-	attr, err := suite.loopbackComp.GetAttr(internal.GetAttrOptions{Name: fileName})
-	suite.Require().NoError(err)
-	suite.Require().NotEmpty(attr.ETag)
-
-	// Simulate an older mount (unversioned "test/container" prefix) having
-	// already populated transport-decoded bytes for the same path, ETag, and
-	// offset into the shared cache cluster.
-	legacyClient, err := dcache.New(
-		dcache.WithServerList([]string{suite.srv.addr}),
-		dcache.WithChunkSize(chunkSize),
-		dcache.WithCachePrefix(legacyPrefix),
-		dcache.WithChecksumVerification(true),
-	)
-	suite.Require().NoError(err)
-	defer func() { _ = legacyClient.Close() }()
-
-	legacyGroupID := []byte(fmt.Sprintf("%s\x00v%s", fileName, attr.ETag))
-	suite.Require().NoError(legacyClient.UploadChunk(
-		context.Background(),
-		fileName,
-		attr.ETag,
-		0,
-		legacyDecodedBytes,
-		dcache.WithIgnoreLock(true),
-		dcache.WithGroupID(legacyGroupID),
-		dcache.WithMetadata(map[string][]byte{"gid": legacyGroupID}),
-	))
-
-	// Sanity-check that the legacy entry is live and passes checksum verification
-	// for an older client.
-	legacyVerify := make([]byte, chunkSize)
-	legacyN, err := legacyClient.DownloadChunk(context.Background(), fileName, attr.ETag, 0, legacyVerify)
-	suite.Require().NoError(err)
-	suite.Require().Equal(chunkSize, legacyN)
-	suite.Require().Equal(legacyDecodedBytes, legacyVerify)
-
-	// Upgraded mount reads with the same path, ETag, and offset: must NOT serve
-	// legacyDecodedBytes, must fetch rawStoredBytes from storage, and must
-	// populate the versioned key space.
-	buf := make([]byte, chunkSize)
-	lookupETag := attr.ETag
-	n, err := suite.distCache.ReadInBuffer(&internal.ReadInBufferOptions{
-		Path:   fileName,
-		Offset: 0,
-		Data:   buf,
-		Size:   chunkSize,
-		Etag:   &lookupETag,
-	})
-	suite.Require().NoError(err)
-	suite.assert.Equal(chunkSize, n)
-	suite.assert.Equal(rawStoredBytes, buf[:n], "upgraded mount must ignore legacy unversioned L2 chunk")
-
-	suite.distCache.inflight.Wait()
-
-	// Remove backing file to prove subsequent upgraded reads hit L2, while an
-	// older mount repopulates the legacy key and deletes the legacy group ID.
-	suite.Require().NoError(os.Remove(storageFile))
-	suite.Require().NoError(legacyClient.UploadChunk(
-		context.Background(),
-		fileName,
-		attr.ETag,
-		0,
-		legacyDecodedBytes,
-		dcache.WithIgnoreLock(true),
-		dcache.WithGroupID(legacyGroupID),
-	))
-	suite.Require().NoError(legacyClient.DeleteGroup(context.Background(), legacyGroupID))
-
-	buf2 := make([]byte, chunkSize)
-	lookupETag2 := attr.ETag
-	n2, err := suite.distCache.ReadInBuffer(&internal.ReadInBufferOptions{
-		Path:   fileName,
-		Offset: 0,
-		Data:   buf2,
-		Size:   chunkSize,
-		Etag:   &lookupETag2,
-	})
-	suite.Require().NoError(err)
-	suite.assert.Equal(chunkSize, n2)
-	suite.assert.Equal(rawStoredBytes, buf2[:n2], "upgraded mount must serve raw bytes from versioned L2 key")
-}
-
 // --- Test: poll observes L2 hit after peer populates ---
 
 // AlreadyLocked → poll → L2 hit: prime lock, start reader, prime chunk
@@ -586,7 +487,7 @@ func (suite *distCacheIntegSuite) TestReadInBuffer_Poll_HitsL2AfterPeerPopulates
 	err := os.WriteFile(filepath.Join(suite.storagePath, fileName), loopbackData, 0644)
 	suite.assert.NoError(err)
 
-	cacheKey := dcache.GenerateCacheKey(suite.distCache.cachePrefix, fileName, "", 0, int64(chunkSize))
+	cacheKey := dcache.GenerateCacheKey("test/container", fileName, "", 0, int64(chunkSize))
 	suite.srv.primeLock(cacheKey)
 
 	buf := make([]byte, chunkSize)
@@ -631,7 +532,7 @@ func (suite *distCacheIntegSuite) TestReadInBuffer_Poll_TimeoutFallsThroughNoPop
 	err := os.WriteFile(filepath.Join(suite.storagePath, fileName), testData, 0644)
 	suite.assert.NoError(err)
 
-	cacheKey := dcache.GenerateCacheKey(suite.distCache.cachePrefix, fileName, "", 0, int64(chunkSize))
+	cacheKey := dcache.GenerateCacheKey("test/container", fileName, "", 0, int64(chunkSize))
 	suite.srv.primeLock(cacheKey)
 
 	chunksBefore := suite.srv.chunkCount()
@@ -672,7 +573,7 @@ func (suite *distCacheIntegSuite) TestReadInBuffer_Poll_InheritsLockPopulatesL2(
 	err := os.WriteFile(filepath.Join(suite.storagePath, fileName), testData, 0644)
 	suite.assert.NoError(err)
 
-	cacheKey := dcache.GenerateCacheKey(suite.distCache.cachePrefix, fileName, "", 0, int64(chunkSize))
+	cacheKey := dcache.GenerateCacheKey("test/container", fileName, "", 0, int64(chunkSize))
 	suite.srv.primeLock(cacheKey)
 	chunksBefore := suite.srv.chunkCount()
 
@@ -726,7 +627,7 @@ func (suite *distCacheIntegSuite) TestReadInBuffer_Poll_ZeroByteHitFallsThroughN
 	err := os.WriteFile(filepath.Join(suite.storagePath, fileName), testData, 0644)
 	suite.assert.NoError(err)
 
-	cacheKey := dcache.GenerateCacheKey(suite.distCache.cachePrefix, fileName, "", 0, int64(chunkSize))
+	cacheKey := dcache.GenerateCacheKey("test/container", fileName, "", 0, int64(chunkSize))
 	suite.srv.primeLock(cacheKey)
 	chunksBefore := suite.srv.chunkCount()
 
@@ -778,7 +679,7 @@ func (suite *distCacheIntegSuite) TestReadInBuffer_ChecksumMismatch_BypassFallsT
 
 	corruptData := make([]byte, chunkSize)
 	rand.Read(corruptData)
-	cacheKey := dcache.GenerateCacheKey(suite.distCache.cachePrefix, fileName, "", 0, int64(chunkSize))
+	cacheKey := dcache.GenerateCacheKey("test/container", fileName, "", 0, int64(chunkSize))
 	suite.srv.primeCorruptChunk(cacheKey, corruptData)
 	uploadsBefore := suite.srv.uploadCount()
 
@@ -811,7 +712,7 @@ func (suite *distCacheIntegSuite) TestReadInBuffer_ChecksumMismatch_StrictReturn
 
 	corruptData := make([]byte, chunkSize)
 	rand.Read(corruptData)
-	cacheKey := dcache.GenerateCacheKey(suite.distCache.cachePrefix, fileName, "", 0, int64(chunkSize))
+	cacheKey := dcache.GenerateCacheKey("test/container", fileName, "", 0, int64(chunkSize))
 	suite.srv.primeCorruptChunk(cacheKey, corruptData)
 
 	suite.distCache.bypassOnError = false
@@ -839,7 +740,7 @@ func (suite *distCacheIntegSuite) TestReadInBuffer_Poll_ChecksumMismatch_BypassF
 	err := os.WriteFile(filepath.Join(suite.storagePath, fileName), loopbackData, 0644)
 	suite.assert.NoError(err)
 
-	cacheKey := dcache.GenerateCacheKey(suite.distCache.cachePrefix, fileName, "", 0, int64(chunkSize))
+	cacheKey := dcache.GenerateCacheKey("test/container", fileName, "", 0, int64(chunkSize))
 	suite.srv.primeLock(cacheKey)
 	uploadsBefore := suite.srv.uploadCount()
 
@@ -887,7 +788,7 @@ func (suite *distCacheIntegSuite) TestReadInBuffer_Poll_ChecksumMismatch_StrictR
 	err := os.WriteFile(filepath.Join(suite.storagePath, fileName), loopbackData, 0644)
 	suite.assert.NoError(err)
 
-	cacheKey := dcache.GenerateCacheKey(suite.distCache.cachePrefix, fileName, "", 0, int64(chunkSize))
+	cacheKey := dcache.GenerateCacheKey("test/container", fileName, "", 0, int64(chunkSize))
 	suite.srv.primeLock(cacheKey)
 
 	suite.distCache.bypassOnError = false
@@ -1332,55 +1233,4 @@ func (suite *blockCacheDistCacheSuite) TestGracefulDegradation_ServerDown() {
 
 	err = suite.blockCache.ReleaseFile(internal.ReleaseFileOptions{Handle: h})
 	suite.assert.NoError(err)
-}
-
-// --- Test: Rolling upgrade through full block_cache → distributed_cache pipeline ---
-
-func (suite *blockCacheDistCacheSuite) TestRead_RollingUpgrade_IgnoresLegacyDecodedChunks() {
-	const (
-		fileName     = "bc_rolling_upgrade.gz"
-		chunkSize    = 1 * 1024 * 1024
-		fileSize     = 2 * chunkSize
-		legacyPrefix = "test/container"
-	)
-
-	rawStored := append(bytes.Repeat([]byte("0"), chunkSize), bytes.Repeat([]byte("1"), chunkSize)...)
-	legacyDecodedChunk0 := bytes.Repeat([]byte("L"), chunkSize)
-	suite.Require().NotEqual(rawStored[:chunkSize], legacyDecodedChunk0)
-
-	suite.Require().NoError(os.WriteFile(filepath.Join(suite.storagePath, fileName), rawStored, 0644))
-
-	attr, err := suite.loopbackComp.GetAttr(internal.GetAttrOptions{Name: fileName})
-	suite.Require().NoError(err)
-	suite.Require().NotEmpty(attr.ETag)
-
-	// Pre-populate ONLY chunk 0 under the legacy unversioned prefix while
-	// leaving chunk 1 cold. Without key versioning, an upgraded mount would
-	// mix decoded bytes on chunk 0 (L2 hit) with raw bytes on chunk 1 (L2 miss).
-	legacyKey0 := dcache.GenerateCacheKey(legacyPrefix, fileName, attr.ETag, 0, chunkSize)
-	suite.srv.primeChunk(legacyKey0, legacyDecodedChunk0)
-
-	h, err := suite.blockCache.OpenFile(internal.OpenFileOptions{Name: fileName})
-	suite.Require().NoError(err)
-
-	got := make([]byte, fileSize)
-	offset := 0
-	for offset < fileSize {
-		n, readErr := suite.blockCache.ReadInBuffer(&internal.ReadInBufferOptions{
-			Handle: h,
-			Offset: int64(offset),
-			Data:   got[offset:],
-		})
-		if n > 0 {
-			offset += n
-		}
-		if readErr != nil {
-			suite.Require().ErrorIs(readErr, io.EOF)
-			break
-		}
-	}
-	suite.assert.Equal(fileSize, offset)
-	suite.assert.Equal(rawStored, got, "upgraded pipeline must return raw bytes for all chunks despite legacy L2 chunk")
-
-	suite.assert.NoError(suite.blockCache.ReleaseFile(internal.ReleaseFileOptions{Handle: h}))
 }

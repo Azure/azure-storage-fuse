@@ -775,7 +775,7 @@ distributed_cache:
 	dc := NewDistCacheComponent().(*DistCache)
 	err := dc.Configure(true)
 	require.NoError(t, err)
-	assert.Equal(t, "v2:myacct/mycontainer", dc.cachePrefix)
+	assert.Equal(t, "myacct/mycontainer", dc.cachePrefix)
 }
 
 func TestConfigure_ValidatesDNSServer(t *testing.T) {
@@ -827,7 +827,7 @@ distributed_cache:
 	dc := NewDistCacheComponent().(*DistCache)
 	err := dc.Configure(true)
 	require.NoError(t, err)
-	assert.Equal(t, "v2:envacct/mycontainer", dc.cachePrefix)
+	assert.Equal(t, "envacct/mycontainer", dc.cachePrefix)
 }
 
 func TestConfigure_VerifyChecksumDefaultAndOverride(t *testing.T) {
@@ -940,36 +940,8 @@ distributed_cache:
 
 	assert.NotEqual(t, dcA.cachePrefix, dcB.cachePrefix,
 		"different accounts must yield different prefixes")
-	assert.Equal(t, "v2:tenantA/shared", dcA.cachePrefix)
-	assert.Equal(t, "v2:tenantB/shared", dcB.cachePrefix)
-}
-
-func TestConfigure_CachePrefixVersionsRawBytes_DisjointFromLegacyKey(t *testing.T) {
-	loadConfig(t, `
-azstorage:
-  account-name: myacct
-  container: mycontainer
-distributed_cache:
-  server-list: "localhost:9065"
-`)
-
-	dc := NewDistCacheComponent().(*DistCache)
-	require.NoError(t, dc.Configure(true))
-
-	const legacyPrefix = "myacct/mycontainer"
-	for _, chunkSize := range []int64{4 * _1MiB, 16 * _1MiB} {
-		for _, etag := range []string{`"0x8DEADBEEF"`, ""} {
-			legacyKey := dcache.GenerateCacheKey(legacyPrefix, "dir/blob.gz", etag, 0, chunkSize)
-			versionedKey := dcache.GenerateCacheKey(dc.cachePrefix, "dir/blob.gz", etag, 0, chunkSize)
-			assert.NotEqual(t, legacyKey, versionedKey,
-				"versioned raw-byte cache key must not collide with legacy unversioned key")
-		}
-	}
-
-	legacyGroupID := []byte(fmt.Sprintf("%s\x00v%s", "dir/blob.gz", `"0x8DEADBEEF"`))
-	versionedGroupID := fileGroupID(dc.cachePrefix, "dir/blob.gz", `"0x8DEADBEEF"`)
-	assert.NotEqual(t, legacyGroupID, versionedGroupID,
-		"versioned group ID must not collide with legacy group ID")
+	assert.Equal(t, "tenantA/shared", dcA.cachePrefix)
+	assert.Equal(t, "tenantB/shared", dcB.cachePrefix)
 }
 
 // TestConfigure_TinyFairShare_DisablesPool verifies the wiring from

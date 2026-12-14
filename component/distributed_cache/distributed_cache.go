@@ -66,20 +66,7 @@ const (
 	distCacheDemandMultiplier = 4
 
 	_1MiB = 1024 * 1024
-
-	// rawBytesCacheKeyVersion namespaces distributed_cache keys for raw stored
-	// blob bytes. Older BlobFuse2 mounts left HTTP transport decompression
-	// enabled by default and could cache decoded bytes under the unversioned
-	// "<account>/<container>" prefix for Content-Encoding: gzip blobs.
-	// Versioning the prefix keeps upgraded mounts isolated from legacy keys
-	// even while older mounts continue running and repopulating them during a
-	// rolling upgrade.
-	rawBytesCacheKeyVersion = "v2"
 )
-
-func buildCachePrefix(accountName, container string) string {
-	return rawBytesCacheKeyVersion + ":" + accountName + "/" + container
-}
 
 // Environment variables recognized by distributed_cache. Only server-discovery
 // keys are exposed; behavioral tuning stays YAML/CLI-only, matching the
@@ -254,7 +241,7 @@ func (dc *DistCache) Configure(isParent bool) error {
 	if accountName == "" || container == "" {
 		return fmt.Errorf("distributed_cache: cache prefix unresolved; set both azstorage.account-name and azstorage.container")
 	}
-	dc.cachePrefix = buildCachePrefix(accountName, container)
+	dc.cachePrefix = accountName + "/" + container
 	log.Info("DistCache::Configure : cache-prefix=%s (derived from azstorage account/container)", dc.cachePrefix)
 
 	// L1 (block_cache) and L2 (distributed_cache) must align on chunk size.
@@ -544,11 +531,11 @@ func (dc *DistCache) pollChunkIntoBuffer(ctx context.Context, name, etag string,
 }
 
 // fileGroupID returns a versioned group ID for a file. All chunks uploaded in
-// the same version share this ID. Including rawBytesCacheKeyVersion,
-// cachePrefix, and the Azure blob ETag isolates group deletions across
-// representation versions, tenants, and blob revisions.
-func fileGroupID(cachePrefix, name, etag string) []byte {
-	return []byte(fmt.Sprintf("%s\x00%s\x00%s\x00v%s", rawBytesCacheKeyVersion, cachePrefix, name, etag))
+// the same version share this ID. The etag is the Azure blob ETag for the file
+// revision, ensuring that DeleteGroup for an old version cannot affect chunks
+// uploaded under a new version.
+func fileGroupID(name string, etag string) []byte {
+	return []byte(fmt.Sprintf("%s\x00v%s", name, etag))
 }
 
 // resolveETag returns the caller-supplied ETag from ReadInBufferOptions.
@@ -704,7 +691,7 @@ func (dc *DistCache) doUpload(name, etag string, offset int64, buf []byte, lengt
 	defer dc.inflight.Done()
 	defer func() { dc.bufs <- buf }()
 
-	gid := fileGroupID(dc.cachePrefix, name, etag)
+	gid := fileGroupID(name, etag)
 	log.Debug("DistCache::doUpload : uploading block %s offset=%d with group %q", name, offset, string(gid))
 	opts := []dcache.UploadOption{
 		dcache.WithIgnoreLock(false),
