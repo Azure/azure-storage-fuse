@@ -21,7 +21,6 @@
 // Decide whether to add fuse2 or fuse3
 #ifdef __FUSE2__
 #include <fuse.h>
-#include <fuse/fuse_lowlevel.h>
 #else
 #include <fuse3/fuse.h>
 #include "libfuse_compat.h"
@@ -165,31 +164,6 @@ static struct fuse *g_fuse = NULL;
 static void set_fuse_ptr(struct fuse *f) {
     g_fuse = f;
 }
-
-#ifdef __FUSE2__
-/*
- * libfuse 2 opens the FUSE device without close-on-exec, unlike libfuse 3, so every program that blobfuse2 starts,
- * such as du to measure the cache, inherits it. The kernel aborts the requests of a mount only when the last
- * descriptor of its device is closed: if blobfuse2 exits while such a program runs, applications using the mount
- * hang until the program exits, instead of failing with ENOTCONN. Called from the init callback, which libfuse runs
- * before it serves any other request. Returns 0 or a negative errno: -ENODEV if the FUSE instance is unknown because
- * the init callback was not called by libfuse's init, which a mount extension could do.
- */
-static int set_fuse_device_cloexec(void)
-{
-    struct fuse *f = fuse_get_context()->fuse;
-    struct fuse_chan *ch = f == NULL ? NULL : fuse_session_next_chan(fuse_get_session(f), NULL);
-    if (ch == NULL)
-        return -ENODEV;
-
-    int fd = fuse_chan_fd(ch);
-    int flags = fcntl(fd, F_GETFD);
-    if (flags == -1 || fcntl(fd, F_SETFD, flags | FD_CLOEXEC) == -1)
-        return -errno;
-
-    return 0;
-}
-#endif
 
 /*
  * Returns 1 when FOPEN_CACHE_DIR is supported, 0 when the kernel does not

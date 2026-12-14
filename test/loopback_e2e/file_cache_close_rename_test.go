@@ -13,8 +13,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -92,16 +90,14 @@ func TestFileCacheCloseRenameDoesNotHang(t *testing.T) {
 	}()
 
 	if !w.monitor(done) {
-		waits := m.kernelWaits()
 		summary := m.dumpAndStop()
 		select {
 		case <-done:
 		case <-time.After(time.Minute):
-			t.Log("workload goroutines are still blocked after blobfuse2 exited and its FUSE connection was aborted")
+			t.Log("workload goroutines are still blocked after blobfuse2 exited")
 		}
-		t.Logf("blobfuse2 output:\n%s", readOutput(m.output))
-		t.Fatalf("no file operation completed for %v after %d operations; blobfuse2 appears hung.\n%s\n%s",
-			*stallTimeout, w.progress.Load(), waits, summary)
+		t.Fatalf("no file operation completed for %v after %d operations; blobfuse2 appears hung.\n%s",
+			*stallTimeout, w.progress.Load(), summary)
 	}
 
 	for _, err := range w.errors() {
@@ -129,49 +125,38 @@ func TestFileCacheListsSubdirectory(t *testing.T) {
 	}
 }
 
-// TestFuseDeviceIsCloseOnExec checks that programs blobfuse2 starts, such as du to measure the cache, do not inherit
-// the FUSE device. The kernel aborts a mount's requests only when the last descriptor of its device is closed, so a
-// program holding it would make applications hang after blobfuse2 exits instead of failing with ENOTCONN.
+// TestFuseDeviceIsCloseOnExec checks that programs blobfuse2 starts, such as du, do not inherit the FUSE device. While
+// a program holds it, the mount hangs after blobfuse2 exits instead of failing.
 func TestFuseDeviceIsCloseOnExec(t *testing.T) {
 	m := mountLoopback(t, true)
-	// The mount serves requests once blobfuse2 has handled the kernel's first request, INIT.
+	// Wait for the mount to serve requests: blobfuse2 sets the flag when it handles the first one, INIT.
 	if _, err := os.Stat(m.dir); err != nil {
 		t.Fatal(err)
 	}
 
-	pid := m.cmd.Process.Pid
-	fds, err := os.ReadDir(fmt.Sprintf("/proc/%d/fd", pid))
+	proc := fmt.Sprintf("/proc/%d", m.cmd.Process.Pid)
+	fds, err := os.ReadDir(proc + "/fd")
 	if err != nil {
 		t.Fatal(err)
 	}
-	var devices int
+	devices := 0
 	for _, fd := range fds {
-		if target, err := os.Readlink(fmt.Sprintf("/proc/%d/fd/%s", pid, fd.Name())); err != nil || target != "/dev/fuse" {
+		if target, _ := os.Readlink(proc + "/fd/" + fd.Name()); target != "/dev/fuse" {
 			continue
 		}
 		devices++
-		flags, err := fdFlags(pid, fd.Name())
-		if err != nil {
-			t.Fatal(err)
+		var pos, flags uint64
+		info := readOutput(proc + "/fdinfo/" + fd.Name())
+		if _, err := fmt.Sscanf(info, "pos: %d\nflags: %o", &pos, &flags); err != nil {
+			t.Fatalf("parsing flags of /dev/fuse descriptor %s: %v\n%s", fd.Name(), err, info)
 		}
 		if flags&syscall.O_CLOEXEC == 0 {
-			t.Errorf("descriptor %s of /dev/fuse in blobfuse2 is not close-on-exec (flags %#o)", fd.Name(), flags)
+			t.Errorf("/dev/fuse descriptor %s of blobfuse2 is not close-on-exec", fd.Name())
 		}
 	}
 	if devices == 0 {
-		t.Fatalf("blobfuse2 (pid %d) has no descriptor of /dev/fuse", pid)
+		t.Fatal("blobfuse2 has no /dev/fuse descriptor")
 	}
-}
-
-// fdFlags returns the open flags of a descriptor of a process, as /proc/<pid>/fdinfo reports them.
-func fdFlags(pid int, fd string) (uint64, error) {
-	path := fmt.Sprintf("/proc/%d/fdinfo/%s", pid, fd)
-	for _, line := range strings.Split(readOutput(path), "\n") {
-		if value, found := strings.CutPrefix(line, "flags:"); found {
-			return strconv.ParseUint(strings.TrimSpace(value), 8, 64)
-		}
-	}
-	return 0, fmt.Errorf("no flags in %s", path)
 }
 
 func TestReadOnlyMountRefreshesFileSize(t *testing.T) {
@@ -423,7 +408,6 @@ type loopbackMount struct {
 	output     string
 	log        string
 	fusermount string
-	device     string // major:minor of the mount, which names its FUSE connection
 	cmd        *exec.Cmd
 	exited     chan struct{}
 }
@@ -510,11 +494,7 @@ func mountLoopbackWithCache(t *testing.T, directIO, prepopulateCache, cleanupOnS
 	})
 
 	deadline := time.Now().Add(30 * time.Second)
-	for {
-		if device, found := m.mountDevice(); found {
-			m.device = device
-			break
-		}
+	for !m.mounted() {
 		select {
 		case <-m.exited:
 			t.Fatalf("blobfuse2 exited before mounting:\n%s", readOutput(m.output))
@@ -527,50 +507,22 @@ func mountLoopbackWithCache(t *testing.T, directIO, prepopulateCache, cleanupOnS
 	return m
 }
 
-// mountDevice returns the device number (major:minor) of the mount point from the mount table. It reads the mount
-// table instead of touching the mount point, which could block on a hung mount.
-func (m *loopbackMount) mountDevice() (string, bool) {
+// mounted reads the mount table instead of touching the mount point, which could block on a hung mount.
+func (m *loopbackMount) mounted() bool {
 	data, err := os.ReadFile("/proc/self/mountinfo")
 	if err != nil {
-		return "", false
+		return false
 	}
 	for _, line := range strings.Split(string(data), "\n") {
 		if fields := strings.Fields(line); len(fields) > 4 && fields[4] == m.dir {
-			return fields[2], true
+			return true
 		}
 	}
-	return "", false
+	return false
 }
 
-func (m *loopbackMount) mounted() bool {
-	_, found := m.mountDevice()
-	return found
-}
-
-// connection returns the fusectl directory of the mount's FUSE connection, named after the minor device number.
-func (m *loopbackMount) connection() string {
-	major, minor, _ := strings.Cut(m.device, ":")
-	if major != "0" || minor == "" {
-		return ""
-	}
-	return filepath.Join("/sys/fs/fuse/connections", minor)
-}
-
-// abort aborts the mount's FUSE connection, which fails its waiting and future requests with an error. The exit of
-// blobfuse2 does that only once no process holds the FUSE device anymore. The connection is aborted only while the
-// mount is still in the mount table, as its number can be reused once the mount is gone.
-func (m *loopbackMount) abort() {
-	if device, found := m.mountDevice(); !found || device != m.device || m.connection() == "" {
-		return
-	}
-	_ = os.WriteFile(filepath.Join(m.connection(), "abort"), []byte("1"), 0)
-}
-
-// unmount ends the mount after a test. A mount that cannot be unmounted, for example because blobfuse2 hangs, is
-// aborted and detached, so that the test does not hang.
 func (m *loopbackMount) unmount() {
-	if m.mounted() && m.runFusermount("-u") != nil {
-		m.abort()
+	if m.mounted() && exec.Command(m.fusermount, "-u", m.dir).Run() != nil {
 		m.detach()
 	}
 	m.waitForExit(15 * time.Second)
@@ -579,118 +531,26 @@ func (m *loopbackMount) unmount() {
 // detach lazily unmounts so that a busy or hung mount is still removed.
 func (m *loopbackMount) detach() {
 	if m.mounted() {
-		_ = m.runFusermount("-u", "-z")
+		_ = exec.Command(m.fusermount, "-u", "-z", m.dir).Run()
 	}
 }
 
-// runFusermount runs fusermount with args on the mount point, and stops waiting for it after a minute so that a
-// hung fusermount cannot hang the test.
-func (m *loopbackMount) runFusermount(args ...string) error {
-	cmd := exec.Command(m.fusermount, append(args, m.dir)...)
-	if err := cmd.Start(); err != nil {
-		return err
-	}
-	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
-	select {
-	case err := <-done:
-		return err
-	case <-time.After(time.Minute):
-		_ = cmd.Process.Kill()
-		return fmt.Errorf("%s %s %s did not exit within a minute", m.fusermount, strings.Join(args, " "), m.dir)
-	}
-}
-
-// waitForExit waits for blobfuse2 to exit and kills it after the timeout. It stops waiting after another timeout,
-// because a process cannot exit while one of its threads waits for a FUSE request that is never answered.
 func (m *loopbackMount) waitForExit(timeout time.Duration) {
 	select {
 	case <-m.exited:
-		return
 	case <-time.After(timeout):
-	}
-	_ = m.cmd.Process.Kill()
-	select {
-	case <-m.exited:
-	case <-time.After(timeout):
+		_ = m.cmd.Process.Kill()
+		<-m.exited
 	}
 }
 
-// dumpAndStop makes the hung daemon print its goroutines and exit, then aborts its FUSE connection, which releases
-// the workload goroutines blocked in file system calls. The exit alone does not release them while a process that
-// blobfuse2 started still holds the FUSE device. Abort before running fusermount: a new process closes the test's
-// open files on the mount when it starts the program, and closing a file of a hung mount waits for the daemon.
+// dumpAndStop makes the hung daemon print its goroutines and exit. Its exit aborts the FUSE
+// connection, which releases workload goroutines blocked in file system calls.
 func (m *loopbackMount) dumpAndStop() string {
 	_ = m.cmd.Process.Signal(syscall.SIGQUIT)
 	m.waitForExit(30 * time.Second)
-	m.abort()
 	m.detach()
 	return summarizeDump(m.output)
-}
-
-// kernelWaits reports the requests waiting on the mount's FUSE connection, and where the threads of the test,
-// blobfuse2 and the processes blobfuse2 started wait in the kernel. File system calls waiting for blobfuse2 to
-// answer wait in request_wait_answer; other waits point at something outside blobfuse2.
-func (m *loopbackMount) kernelWaits() string {
-	var b strings.Builder
-	if connection := m.connection(); connection != "" {
-		if waiting, err := os.ReadFile(filepath.Join(connection, "waiting")); err == nil {
-			fmt.Fprintf(&b, "Requests waiting on the FUSE connection: %s", waiting)
-		}
-	}
-	fmt.Fprintf(&b, "Test threads: %s\n", threadWaits(os.Getpid()))
-	pid := m.cmd.Process.Pid
-	fmt.Fprintf(&b, "blobfuse2 threads: %s\n", threadWaits(pid))
-	for _, child := range childProcesses(pid) {
-		fmt.Fprintf(&b, "blobfuse2 child %d %s threads: %s\n", child, strings.TrimSpace(readOutput(fmt.Sprintf("/proc/%d/comm", child))),
-			threadWaits(child))
-	}
-	return b.String()
-}
-
-// threadWaits counts the threads of a process by the kernel function that they wait in.
-func threadWaits(pid int) string {
-	tasks, err := os.ReadDir(fmt.Sprintf("/proc/%d/task", pid))
-	if err != nil {
-		return err.Error()
-	}
-	counts := map[string]int{}
-	for _, task := range tasks {
-		wchan, err := os.ReadFile(fmt.Sprintf("/proc/%d/task/%s/wchan", pid, task.Name()))
-		if err != nil || len(wchan) == 0 || string(wchan) == "0" {
-			wchan = []byte("running")
-		}
-		counts[string(wchan)]++
-	}
-	waits := make([]string, 0, len(counts))
-	for wchan, count := range counts {
-		waits = append(waits, fmt.Sprintf("%s: %d", wchan, count))
-	}
-	sort.Strings(waits)
-	return strings.Join(waits, ", ")
-}
-
-// childProcesses returns the processes whose parent is pid.
-func childProcesses(pid int) []int {
-	entries, err := os.ReadDir("/proc")
-	if err != nil {
-		return nil
-	}
-	var children []int
-	for _, entry := range entries {
-		child, err := strconv.Atoi(entry.Name())
-		if err != nil {
-			continue
-		}
-		// The parent PID is the second field after the command name, which can contain spaces and parentheses.
-		stat := readOutput(fmt.Sprintf("/proc/%d/stat", child))
-		if end := strings.LastIndexByte(stat, ')'); end >= 0 {
-			if fields := strings.Fields(stat[end+1:]); len(fields) > 1 && fields[1] == strconv.Itoa(pid) {
-				children = append(children, child)
-			}
-		}
-	}
-	return children
 }
 
 // summarizeDump reports file-cache goroutines from a SIGQUIT dump. The original deadlock shows

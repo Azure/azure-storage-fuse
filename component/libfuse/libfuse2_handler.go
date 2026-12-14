@@ -12,6 +12,7 @@ package libfuse
 // #cgo LDFLAGS: -lfuse -ldl
 // #include "libfuse_wrapper.h"
 // #include "extension_handler.h"
+// #include <fuse/fuse_lowlevel.h>
 // #include <stdint.h>
 // #include <sys/types.h>
 import "C"
@@ -229,10 +230,11 @@ func (lf *Libfuse) destroyFuse() error {
 func libfuse2_init(conn *C.fuse_conn_info_t) (res unsafe.Pointer) {
 	log.Trace("Libfuse::libfuse2_init : init")
 
-	// First, so that the programs blobfuse2 starts from now on, such as du for the cache usage, do not inherit the FUSE
-	// device, see set_fuse_device_cloexec.
-	if errc := C.set_fuse_device_cloexec(); errc != 0 {
-		log.Err("Libfuse::libfuse2_init : Failed to set close-on-exec on the FUSE device [%s]", syscall.Errno(-errc))
+	// libfuse 2, unlike libfuse 3, opens the FUSE device without close-on-exec. Programs that blobfuse2 starts, such as
+	// du for the cache usage, would inherit it, and while one runs, the mount hangs after blobfuse2 exits instead of
+	// failing with ENOTCONN.
+	if f := C.fuse_get_context().fuse; f != nil {
+		syscall.CloseOnExec(int(C.fuse_chan_fd(C.fuse_session_next_chan(C.fuse_get_session(f), nil))))
 	}
 
 	log.Info("Libfuse::NotifyMountToParent : Notifying parent for successful mount")
