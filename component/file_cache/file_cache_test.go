@@ -1166,7 +1166,7 @@ func (suite *fileCacheTestSuite) TestRenameDirFailureDuringFailedUpload() {
 	suite.Require().ErrorIs(<-released, syscall.EIO)
 
 	local := filepath.Join(cachePath, name)
-	suite.Require().Eventually(func() bool { return fc.policy.IsCached(local) }, time.Second, 5*time.Millisecond)
+	suite.Require().Eventually(func() bool { return fc.policy.IsCached(name) }, time.Second, 5*time.Millisecond)
 	got, err := os.ReadFile(local)
 	suite.Require().NoError(err)
 	suite.assert.Equal(data, got)
