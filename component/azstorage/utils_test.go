@@ -4,6 +4,7 @@
 package azstorage
 
 import (
+	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -259,6 +260,12 @@ func (s *utilsTestSuite) TestBlockNonProxyOptions() {
 	opt, err := getAzBlobServiceClientOptions(&AzStorageConfig{})
 	assert.NoError(err)
 	assert.EqualValues(0, opt.Retry.MaxRetries)
+
+	client, ok := opt.Transport.(*http.Client)
+	s.Require().True(ok)
+	transport, ok := client.Transport.(*http.Transport)
+	s.Require().True(ok)
+	assert.True(transport.DisableCompression)
 }
 
 func (s *utilsTestSuite) TestBlockProxyOptions() {
@@ -281,6 +288,12 @@ func (s *utilsTestSuite) TestBfsNonProxyOptions() {
 	opt, err := getAzDatalakeServiceClientOptions(&AzStorageConfig{})
 	assert.NoError(err)
 	assert.EqualValues(0, opt.Retry.MaxRetries)
+
+	client, ok := opt.Transport.(*http.Client)
+	s.Require().True(ok)
+	transport, ok := client.Transport.(*http.Transport)
+	s.Require().True(ok)
+	assert.True(transport.DisableCompression)
 }
 
 func (s *utilsTestSuite) TestBfsProxyOptions() {
