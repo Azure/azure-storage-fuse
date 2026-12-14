@@ -229,6 +229,12 @@ func (lf *Libfuse) destroyFuse() error {
 func libfuse2_init(conn *C.fuse_conn_info_t) (res unsafe.Pointer) {
 	log.Trace("Libfuse::libfuse2_init : init")
 
+	// First, so that the programs blobfuse2 starts from now on, such as du for the cache usage, do not inherit the FUSE
+	// device, see set_fuse_device_cloexec.
+	if errc := C.set_fuse_device_cloexec(); errc != 0 {
+		log.Err("Libfuse::libfuse2_init : Failed to set close-on-exec on the FUSE device [%s]", syscall.Errno(-errc))
+	}
+
 	log.Info("Libfuse::NotifyMountToParent : Notifying parent for successful mount")
 	if err := common.NotifyMountToParent(); err != nil {
 		log.Err("Libfuse::NotifyMountToParent : Failed to notify parent, error: [%v]", err)
