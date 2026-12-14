@@ -77,7 +77,7 @@ func (fc *FileCache) DeleteFile(options internal.DeleteFileOptions) error {
 		log.Err("FileCache::DeleteFile : failed to delete local file %s [%s]", localPath, err.Error())
 	}
 
-	fc.policy.CachePurge(localPath)
+	fc.policy.CachePurge(options.Name)
 
 	return nil
 }
@@ -194,7 +194,7 @@ func (fc *FileCache) RenameFile(options internal.RenameFileOptions) error {
 			log.Err("FileCache::RenameFile : failed to delete local file %s [%s]", localDstPath, err.Error())
 		}
 
-		fc.policy.CachePurge(localDstPath)
+		fc.policy.CachePurge(options.Dst)
 	}
 
 	err = deleteFile(localSrcPath)
@@ -202,14 +202,14 @@ func (fc *FileCache) RenameFile(options internal.RenameFileOptions) error {
 		log.Err("FileCache::RenameFile : failed to delete local file %s [%s]", localSrcPath, err.Error())
 	}
 
-	fc.policy.CachePurge(localSrcPath)
+	fc.policy.CachePurge(options.Src)
 
 	if fc.cacheTimeout == 0 {
 		// Destination file needs to be deleted immediately
-		fc.policy.CachePurge(localDstPath)
+		fc.policy.CachePurge(options.Dst)
 	} else {
 		// Add destination file to cache, it will be removed on timeout
-		fc.policy.CacheValid(localDstPath)
+		fc.policy.CacheValid(options.Dst)
 	}
 
 	return nil
@@ -269,7 +269,7 @@ func (fc *FileCache) TruncateFile(options internal.TruncateFileOptions) error {
 	localPath := filepath.Join(fc.tmpPath, options.Name)
 	info, err := os.Stat(localPath)
 	if err == nil {
-		fc.policy.CacheValid(localPath)
+		fc.policy.CacheValid(options.Name)
 
 		if info.Size() != options.NewSize {
 			err = os.Truncate(localPath, options.NewSize)
@@ -307,7 +307,7 @@ func (fc *FileCache) Chmod(options internal.ChmodOptions) error {
 	localPath := filepath.Join(fc.tmpPath, options.Name)
 	info, err := os.Stat(localPath)
 	if err == nil {
-		fc.policy.CacheValid(localPath)
+		fc.policy.CacheValid(options.Name)
 
 		if info.Mode() != options.Mode {
 			err = os.Chmod(localPath, options.Mode)
@@ -341,7 +341,7 @@ func (fc *FileCache) Chown(options internal.ChownOptions) error {
 	// Update the owner and group of the file in the local cache
 	localPath := filepath.Join(fc.tmpPath, options.Name)
 	if _, err = os.Stat(localPath); err == nil {
-		fc.policy.CacheValid(localPath)
+		fc.policy.CacheValid(options.Name)
 
 		err = os.Chown(localPath, options.Owner, options.Group)
 		if err != nil {

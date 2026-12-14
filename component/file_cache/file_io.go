@@ -46,7 +46,7 @@ func (fc *FileCache) CreateFile(options internal.CreateFileOptions) (*handlemap.
 
 	// Create the file in local cache
 	localPath := filepath.Join(fc.tmpPath, options.Name)
-	fc.policy.CacheValid(localPath)
+	fc.policy.CacheValid(options.Name)
 
 	err := os.MkdirAll(filepath.Dir(localPath), fc.defaultPermission)
 	if err != nil {
@@ -94,8 +94,8 @@ func (fc *FileCache) isDownloadRequired(localPath string, blobPath string, flock
 	var stat *syscall.Stat_t
 
 	// The file is not cached then we need to download
-	if !fc.policy.IsCached(localPath) {
-		log.Debug("FileCache::isDownloadRequired : %s not present in local cache policy", localPath)
+	if !fc.policy.IsCached(blobPath) {
+		log.Debug("FileCache::isDownloadRequired : %s not present in local cache policy", blobPath)
 		downloadRequired = true
 	}
 
@@ -183,7 +183,7 @@ func (fc *FileCache) OpenFile(options internal.OpenFileOptions) (*handlemap.Hand
 	flock.Lock()
 	defer flock.Unlock()
 
-	fc.policy.CacheValid(localPath)
+	fc.policy.CacheValid(options.Name)
 	downloadRequired, fileExists, attr, err := fc.isDownloadRequired(localPath, options.Name, flock)
 
 	// return err in case of authorization permission mismatch
@@ -376,19 +376,18 @@ func (fc *FileCache) ReleaseFile(options internal.ReleaseFileOptions) error {
 			}
 		}
 
-		fc.policy.CachePurge(localPath)
+		fc.policy.CachePurge(options.Handle.Path)
 		return nil
 	}
 
-	fc.policy.CacheInvalidate(localPath) // Invalidate the file from the local cache.
+	fc.policy.CacheInvalidate(options.Handle.Path) // Invalidate the file from the local cache.
 	return nil
 }
 
 // ReadFile: Read the local file
 func (fc *FileCache) ReadFile(options internal.ReadFileOptions) ([]byte, error) {
 	// The file should already be in the cache since CreateFile/OpenFile was called before and a shared lock was acquired.
-	localPath := filepath.Join(fc.tmpPath, options.Handle.Path)
-	fc.policy.CacheValid(localPath)
+	fc.policy.CacheValid(options.Handle.Path)
 
 	f := options.Handle.GetFileObject()
 	if f == nil {
@@ -428,8 +427,7 @@ func (fc *FileCache) ReadInBuffer(options *internal.ReadInBufferOptions) (int, e
 	// Update cache policy every 100 operations (includes both read and write) instead
 	options.Handle.OptCnt++
 	if (options.Handle.OptCnt % defaultCacheUpdateCount) == 0 {
-		localPath := filepath.Join(fc.tmpPath, options.Handle.Path)
-		fc.policy.CacheValid(localPath)
+		fc.policy.CacheValid(options.Handle.Path)
 	}
 
 	// Removing f.ReadAt as it involves lot of house keeping and then calls syscall.Pread
@@ -462,8 +460,7 @@ func (fc *FileCache) WriteFile(options *internal.WriteFileOptions) (int, error) 
 	// Update cache policy every 100 operations (includes both read and write) instead
 	options.Handle.OptCnt++
 	if (options.Handle.OptCnt % defaultCacheUpdateCount) == 0 {
-		localPath := filepath.Join(fc.tmpPath, options.Handle.Path)
-		fc.policy.CacheValid(localPath)
+		fc.policy.CacheValid(options.Handle.Path)
 	}
 
 	// Removing f.WriteAt as it involves lot of house keeping and then calls syscall.Pwrite
@@ -516,7 +513,7 @@ func (fc *FileCache) FlushFile(options internal.FlushFileOptions) error {
 
 	// The file should already be in the cache since CreateFile/OpenFile was called before and a shared lock was acquired.
 	localPath := filepath.Join(fc.tmpPath, options.Handle.Path)
-	fc.policy.CacheValid(localPath)
+	fc.policy.CacheValid(options.Handle.Path)
 
 	// Fast-path: skip the lock entirely when no upload will happen.
 	// libfuse calls flush on every close() of a file descriptor, even when nothing was written,
