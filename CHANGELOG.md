@@ -6,7 +6,7 @@ This release includes all changes of [2.5.7-preview.1](https://github.com/Azure/
 
 **Features**
 - Add the `--max-fuse-threads` mount option, which sets `libfuse.max-fuse-threads` on the command line, for example in the mount options of the Azure Blob CSI driver. ([PR #2531](https://github.com/Azure/azure-storage-fuse/pull/2531))
-- Reopening and closing a file retained after a failed `file_cache` upload retries the upload, even if the file was opened read-only. A successful upload applies pending permission changes and lets subsequent lookups see any recreated parent directories without waiting for the attribute cache to expire. ([PR #2552](https://github.com/Azure/azure-storage-fuse/pull/2552))
+- Reopening and closing a file retained after a failed `file_cache` upload retries the upload, even if the file was opened read-only. A successful upload applies pending permission changes and lets subsequent lookups see any recreated parent directories without waiting for the attribute cache to expire. ([PR #2562](https://github.com/Azure/azure-storage-fuse/pull/2562))
 
 **Bug Fixes**
 - Fix mounts on libfuse 3.12 and later, such as Ubuntu 24.04 and 26.04, Debian 12, RHEL 10 and Azure Linux 3.0, serving at most 10 requests at a time. While writes waited for slow uploads, `ls`, `stat` and reads of other files stalled for seconds to minutes. Workloads with many parallel reads could be several times slower than on Ubuntu 22.04. ([Issue #2513](https://github.com/Azure/azure-storage-fuse/issues/2513), [PR #2530](https://github.com/Azure/azure-storage-fuse/pull/2530))
@@ -25,10 +25,10 @@ This release includes all changes of [2.5.7-preview.1](https://github.com/Azure/
 - With `file_cache`, restore the original permissions when opening a write-only cached file for upload fails after temporarily adding read access. ([PR #2548](https://github.com/Azure/azure-storage-fuse/pull/2548))
 - With `file_cache`, a failed local cache deletion no longer changes the file's permissions to `0666` or replaces the original removal error with a chmod error. ([PR #2548](https://github.com/Azure/azure-storage-fuse/pull/2548))
 - Restore `file_cache`'s temporary upload permissions through its cached-file descriptor even when the parent directory becomes inaccessible, and return restoration errors instead of reporting a successful flush. ([PR #2548](https://github.com/Azure/azure-storage-fuse/pull/2548))
-- `block_cache` preserves existing bytes when growing or shrinking blobs with no committed blocks that are at most 256 MiB before truncation. Growth zero-fills the added space. ([PR #2550](https://github.com/Azure/azure-storage-fuse/pull/2550))
-- On flat-namespace accounts, a file rename keeps the source and returns an error if the copy fails, is aborted, or its status cannot be read. ([PR #2550](https://github.com/Azure/azure-storage-fuse/pull/2550))
-- On flat-namespace accounts, partial directory renames return an error without rolling back. Concurrently deleted files are skipped, and cache invalidation covers both paths on failure. ([PR #2550](https://github.com/Azure/azure-storage-fuse/pull/2550))
-- `file_cache` keeps failed uploads reachable during the current mount, even if a directory move leaves them at the old path. A rename rejected with `EBUSY` never reaches storage; `EIO` can mean storage moved the file or directory but the cache could not finish. Save a copy before unmounting, which clears the cache. ([PR #2550](https://github.com/Azure/azure-storage-fuse/pull/2550))
+- `block_cache` preserves existing bytes when growing or shrinking blobs with no committed blocks that are at most 256 MiB before truncation. Growth zero-fills the added space. ([PR #2561](https://github.com/Azure/azure-storage-fuse/pull/2561))
+- On flat-namespace accounts, a file rename keeps the source and returns an error if the copy fails, is aborted, or its status cannot be read. ([PR #2561](https://github.com/Azure/azure-storage-fuse/pull/2561))
+- On flat-namespace accounts, partial directory renames return an error without rolling back. Concurrently deleted files are skipped, and cache invalidation covers both paths on failure. ([PR #2561](https://github.com/Azure/azure-storage-fuse/pull/2561))
+- `file_cache` keeps failed uploads reachable during the current mount, even if a directory move leaves them at the old path. A rename rejected with `EBUSY` never reaches storage; `EIO` can mean storage moved the file or directory but the cache could not finish. Save a copy before unmounting, which clears the cache. ([PR #2561](https://github.com/Azure/azure-storage-fuse/pull/2561))
 
 **Other Changes**
 
