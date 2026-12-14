@@ -39,6 +39,7 @@ type cachePolicy interface {
 	CacheValid(name string)      // Mark the file as hit
 	CacheInvalidate(name string) // Invalidate the file
 	CachePurge(name string)      // Schedule the file for deletion
+	CacheForget(name string)     // Remove policy state without deleting a future file at this name
 
 	IsCached(name string) bool // Whether or not the cache policy considers this file cached
 

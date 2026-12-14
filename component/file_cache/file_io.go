@@ -282,10 +282,12 @@ func (fc *FileCache) OpenFile(options internal.OpenFileOptions) (*handlemap.Hand
 		log.Err("FileCache::OpenFile : error opening cached file %s [%s]", options.Name, err.Error())
 		if downloadRequired && options.Flags&os.O_TRUNC != 0 {
 			removeErr := fc.local.remove(options.Name)
-			fc.policy.CachePurge(options.Name)
 			if removeErr != nil && !errors.Is(removeErr, fs.ErrNotExist) {
+				fc.policy.CachePurge(options.Name)
 				log.Err("FileCache::OpenFile : failed to remove aborted truncated copy %s [%s]", options.Name, removeErr.Error())
 				err = errors.Join(err, removeErr)
+			} else {
+				fc.policy.CacheForget(options.Name)
 			}
 		}
 		return nil, err
@@ -345,6 +347,14 @@ func (fc *FileCache) ReleaseFile(options internal.ReleaseFileOptions) error {
 		return syscall.EBADF
 	}
 
+	var discardedInfo fs.FileInfo
+	if discard {
+		discardedInfo, err = f.Stat()
+		if err != nil {
+			log.Err("FileCache::releaseFileInternal : failed to stat discarded file %s [%s]", options.Handle.Path, err.Error())
+		}
+	}
+
 	closeErr := f.Close()
 	if closeErr != nil {
 		log.Err("FileCache::releaseFileInternal : error closing file %s(%d) [%s]", options.Handle.Path, int(f.Fd()), closeErr.Error())
@@ -352,18 +362,21 @@ func (fc *FileCache) ReleaseFile(options internal.ReleaseFileOptions) error {
 
 	flock.Dec()
 
+	if discard {
+		if err != nil {
+			return errors.Join(err, closeErr)
+		}
+		return errors.Join(closeErr, fc.discardCachedFile(options.Handle, discardedInfo))
+	}
+
 	if err != nil {
 		// upload failed, so don't invalidate the local file
 		return err
 	}
 
-	// Abandoned opens must not leave a truncated copy available until the cache timeout expires.
-	if discard || options.Handle.Fsynced() {
-		if discard {
-			log.Trace("FileCache::releaseFileInternal : discarding aborted cached copy %s", options.Handle.Path)
-		} else {
-			log.Trace("FileCache::releaseFileInternal : fsync/sync op, purging %s", options.Handle.Path)
-		}
+	// If it is an fsync op then purge the file
+	if options.Handle.Fsynced() {
+		log.Trace("FileCache::releaseFileInternal : fsync/sync op, purging %s", options.Handle.Path)
 
 		// Another handle may still use this path, possibly for a new file created after a rename.
 		// In that case, leave deletion to the cache policy, which skips files with open handles.
@@ -375,13 +388,64 @@ func (fc *FileCache) ReleaseFile(options internal.ReleaseFileOptions) error {
 		}
 
 		fc.policy.CachePurge(options.Handle.Path)
-		if discard && err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return err
-		}
 		return nil
 	}
 
 	fc.policy.CacheInvalidate(options.Handle.Path) // Invalidate the file from the local cache.
+	return nil
+}
+
+// discardCachedFile runs under the path lock. Retained descriptors may refer to an older inode at the same name.
+func (fc *FileCache) discardCachedFile(handle *handlemap.Handle, discardedInfo fs.FileInfo) error {
+	current, err := fc.local.stat(handle.Path)
+	if errors.Is(err, fs.ErrNotExist) {
+		fc.policy.CacheForget(handle.Path)
+		return nil
+	}
+	if err != nil {
+		log.Err("FileCache::discardCachedFile : failed to stat %s [%s]", handle.Path, err.Error())
+		return err
+	}
+	if !os.SameFile(discardedInfo, current) {
+		return nil
+	}
+
+	inUse := false
+	var inspectErr error
+	handlemap.GetHandles().Range(func(_, value any) bool {
+		other, ok := value.(*handlemap.Handle)
+		if !ok {
+			log.Err("FileCache::discardCachedFile : unexpected handle type [%T]", value)
+			inspectErr = syscall.EBADF
+			return false
+		}
+		if other == handle || other.GetFileObject() == nil {
+			return true
+		}
+		info, statErr := other.GetFileObject().Stat()
+		if errors.Is(statErr, fs.ErrClosed) || errors.Is(statErr, syscall.EBADF) {
+			return true
+		}
+		if statErr != nil {
+			log.Err("FileCache::discardCachedFile : failed to inspect open file [%s]", statErr.Error())
+			inspectErr = statErr
+			return false
+		}
+		inUse = os.SameFile(discardedInfo, info)
+		return !inUse
+	})
+	if inspectErr != nil {
+		return inspectErr
+	}
+	if inUse {
+		return nil
+	}
+
+	if err := fc.local.deleteFile(handle.Path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		log.Err("FileCache::discardCachedFile : failed to remove %s [%s]", handle.Path, err.Error())
+		return err
+	}
+	fc.policy.CacheForget(handle.Path)
 	return nil
 }
 

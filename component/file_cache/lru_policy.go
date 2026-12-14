@@ -188,6 +188,11 @@ func (p *lruPolicy) CacheInvalidate(name string) {
 	}
 }
 
+func (p *lruPolicy) CacheForget(name string) {
+	log.Trace("lruPolicy::CacheForget : %s", name)
+	p.removeNode(name)
+}
+
 func (p *lruPolicy) CachePurge(name string) {
 	log.Trace("lruPolicy::CachePurge : %s", name)
 

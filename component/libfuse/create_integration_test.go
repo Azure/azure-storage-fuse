@@ -86,7 +86,7 @@ func testCreateExistingFileIntegration(t *testing.T, cache string) {
 	storagePath := t.TempDir()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		name := strings.TrimPrefix(r.URL.Path, "/container/")
-		if name != "file" && name != "link" && name != "read-only" && name != "truncate-fails" {
+		if name != "file" && name != "link" && name != "read-only" && name != "truncate-fails" && name != "truncate-fails-retained" {
 			http.NotFound(w, r)
 			return
 		}
@@ -95,7 +95,7 @@ func testCreateExistingFileIntegration(t *testing.T, cache string) {
 		case http.MethodHead:
 			http.ServeFile(w, r, storageFile)
 		case http.MethodPut:
-			if name == "truncate-fails" {
+			if name == "truncate-fails" || name == "truncate-fails-retained" {
 				w.Header().Set("x-ms-error-code", "AuthorizationPermissionMismatch")
 				w.WriteHeader(http.StatusForbidden)
 				return
@@ -158,7 +158,7 @@ loopbackfs:
 	h.start(t)
 	defer h.stop(t)
 
-	for _, name := range []string{"file", "link", "read-only", "truncate-fails"} {
+	for _, name := range []string{"file", "link", "read-only", "truncate-fails", "truncate-fails-retained"} {
 		if name == "read-only" && cache != "file_cache" {
 			continue
 		}
@@ -168,6 +168,18 @@ loopbackfs:
 			}
 			mountPath := filepath.Join(h.MountDir, name)
 			storageFile := filepath.Join(storagePath, name)
+			if name == "truncate-fails-retained" {
+				require.NoError(t, os.WriteFile(storageFile, []byte("unlinked contents"), 0600))
+				retained, err := os.Open(mountPath)
+				require.NoError(t, err)
+				defer func() {
+					oldData, readErr := io.ReadAll(retained)
+					assert.NoError(t, readErr)
+					assert.Equal(t, "unlinked contents", string(oldData))
+					assert.NoError(t, retained.Close())
+				}()
+				require.NoError(t, os.Remove(mountPath))
+			}
 			_, err := os.Lstat(mountPath)
 			require.ErrorIs(t, err, os.ErrNotExist)
 			const original = "existing contents or symlink target"
@@ -180,7 +192,7 @@ loopbackfs:
 				wantErr = syscall.EEXIST
 			case "read-only":
 				wantErr = syscall.EACCES
-			case "truncate-fails":
+			case "truncate-fails", "truncate-fails-retained":
 				wantErr = syscall.EIO
 			}
 			if wantErr != nil {
@@ -191,7 +203,7 @@ loopbackfs:
 				data, readErr := os.ReadFile(storageFile)
 				require.NoError(t, readErr)
 				assert.Equal(t, original, string(data))
-				if name == "truncate-fails" || name == "read-only" {
+				if name == "truncate-fails" || name == "truncate-fails-retained" || name == "read-only" {
 					reopened, readErr := os.ReadFile(mountPath)
 					require.NoError(t, readErr)
 					assert.Equal(t, original, string(reopened), "a failed truncating open must not leave a reusable empty cache copy")
