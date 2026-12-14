@@ -476,6 +476,9 @@ func (bb *BlockBlob) RenameDirectory(source string, target string) error {
 		listBlobResp, err := pager.NextPage(context.Background())
 		if err != nil {
 			log.Err("BlockBlob::RenameDirectory : Failed to get list of blobs %s", err.Error())
+			if firstRenameErr != nil {
+				return errors.Join(firstRenameErr, fmt.Errorf("list remaining blobs under %s: %w", source, err))
+			}
 			return err
 		}
 

@@ -532,21 +532,38 @@ func (fc *FileCache) FlushFile(options internal.FlushFileOptions) error {
 		return nil
 	}
 
-	uploaded := false
-	defer func() {
-		if uploaded {
-			fc.failedUploads.Delete(options.Handle.Path)
-			options.Handle.Flags.Clear(handlemap.HandleFlagUploadRetry)
-		} else {
-			fc.failedUploads.Store(options.Handle.Path, struct{}{})
-		}
-	}()
-
 	f := options.Handle.GetFileObject()
 	if f == nil {
 		log.Err("FileCache::FlushFile : error [couldn't find fd in handle] %s", options.Handle.Path)
 		return syscall.EBADF
 	}
+
+	uploaded := false
+	defer func() {
+		if uploaded {
+			fc.failedUploads.Delete(options.Handle.Path)
+			options.Handle.Flags.Clear(handlemap.HandleFlagUploadRetry)
+			return
+		}
+		pathInfo, statErr := fc.local.lstat(options.Handle.Path)
+		if errors.Is(statErr, fs.ErrNotExist) {
+			fc.failedUploads.Delete(options.Handle.Path)
+			return
+		}
+		if statErr != nil {
+			log.Warn("FileCache::FlushFile : unable to check cache path %s [%s]", options.Handle.Path, statErr.Error())
+			return
+		}
+		handleInfo, statErr := f.Stat()
+		if statErr != nil {
+			log.Warn("FileCache::FlushFile : unable to check cached handle for %s [%s]", options.Handle.Path, statErr.Error())
+			return
+		}
+		// The name may now belong to a replacement. Its retention state is independent of this handle.
+		if os.SameFile(handleInfo, pathInfo) {
+			fc.failedUploads.Store(options.Handle.Path, struct{}{})
+		}
+	}()
 
 	// Flush all data to disk that has been buffered by the kernel.
 	// We cannot close the incoming handle since the user called flush, note close and flush can be called on the same handle multiple times.

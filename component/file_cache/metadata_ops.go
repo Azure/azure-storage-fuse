@@ -210,8 +210,10 @@ func (fc *FileCache) RenameFile(options internal.RenameFileOptions) error {
 		// it might happen that dest file was already there and local rename failed
 		// so deleting local dest file ensures next open of that will get the updated file from container
 		err = fc.local.deleteFile(options.Dst)
-		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		if err != nil {
 			log.Err("FileCache::RenameFile : failed to delete local file %s [%s]", options.Dst, err.Error())
+		} else {
+			fc.failedUploads.Delete(options.Dst)
 		}
 
 		fc.policy.CachePurge(options.Dst)
