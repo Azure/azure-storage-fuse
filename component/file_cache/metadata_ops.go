@@ -115,8 +115,11 @@ func (fc *FileCache) GetAttr(options internal.GetAttrOptions) (*internal.ObjAttr
 			// storage: then they may be wrong.
 			if !fc.files.localStale(options.Name) {
 				log.Debug("FileCache::GetAttr : updating %s from local cache", options.Name)
-				attrs.Size = info.Size()
-				attrs.Mtime = info.ModTime()
+				// Change a copy: the next component can keep the attributes it returned, as attr_cache does.
+				merged := *attrs
+				merged.Size = info.Size()
+				merged.Mtime = info.ModTime()
+				attrs = &merged
 			} else {
 				log.Debug("FileCache::GetAttr : local copy of %s is being updated, use storage attributes", options.Name)
 			}

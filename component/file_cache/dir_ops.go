@@ -152,8 +152,11 @@ func (fc *FileCache) ReadDir(options internal.ReadDirOptions) ([]*internal.ObjAt
 					// to match storage: then they may be wrong.
 					if !fc.files.localStale(entryPath) {
 						log.Debug("FileCache::ReadDir : updating %s from local cache", entryPath)
-						attrs[idx].Size = info.Size()
-						attrs[idx].Mtime = info.ModTime()
+						// Change a copy: the next component can keep the attributes it returned, as attr_cache does.
+						merged := *attrs[idx]
+						merged.Size = info.Size()
+						merged.Mtime = info.ModTime()
+						attrs[idx] = &merged
 					}
 				} else if !fc.createEmptyFile { // Case 2 (file only in local cache) so create a new attributes and add them to the storage attributes
 					log.Debug("FileCache::ReadDir : serving %s from local cache", entryPath)

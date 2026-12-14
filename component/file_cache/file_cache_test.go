@@ -3952,6 +3952,31 @@ func (suite *fileCacheTestSuite) TestAttributesWhileDownloading() {
 	suite.EqualValues(8, attrs[0].Size, "ReadDir must not report the part downloaded so far")
 }
 
+// GetAttr and ReadDir report the local copy's size and time on a copy of storage's attributes. The next component
+// can keep the attributes that it returns, as attr_cache does, and OpenFile relies on them being storage's.
+func (suite *fileCacheTestSuite) TestLocalAttributesDontChangeStorageAttributes() {
+	mockCtrl := gomock.NewController(suite.T())
+	defer mockCtrl.Finish()
+
+	fc, mockComponent, cachePath, cleanup := suite.setupMockFileCacheForFlush(mockCtrl)
+	defer cleanup()
+
+	suite.Require().NoError(os.MkdirAll(filepath.Join(cachePath, "dir"), 0755))
+	suite.Require().NoError(os.WriteFile(filepath.Join(cachePath, "dir", "file"), []byte("new data"), 0644))
+	stored := &internal.ObjAttr{Path: "dir/file", Name: "file", Size: 3}
+	mockComponent.EXPECT().GetAttr(internal.GetAttrOptions{Name: "dir/file"}).Return(stored, nil)
+	mockComponent.EXPECT().ReadDir(internal.ReadDirOptions{Name: "dir"}).Return([]*internal.ObjAttr{stored}, nil)
+
+	attr, err := fc.GetAttr(internal.GetAttrOptions{Name: "dir/file"})
+	suite.Require().NoError(err)
+	suite.EqualValues(8, attr.Size)
+	attrs, err := fc.ReadDir(internal.ReadDirOptions{Name: "dir"})
+	suite.Require().NoError(err)
+	suite.Require().Len(attrs, 1)
+	suite.EqualValues(8, attrs[0].Size)
+	suite.EqualValues(3, stored.Size, "the attributes that storage returned must not change")
+}
+
 // DeleteFile, RenameFile and TruncateFile change a file in storage before they change its local copy to match. Until
 // they're done, the local copy is stale, so that GetAttr, ReadDir and StreamDir don't use it.
 func (suite *fileCacheTestSuite) TestLocalCopyStaleWhileStorageChanges() {
