@@ -25,6 +25,7 @@ type FileCache struct {
 	internal.BaseComponent
 
 	tmpPath   string
+	local     *localStore
 	fileLocks *common.LockMap
 	policy    cachePolicy
 	statsMgr  *stats_manager.StatsCollector

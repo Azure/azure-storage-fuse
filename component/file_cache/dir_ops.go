@@ -9,7 +9,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"strings"
 	"syscall"
 	"time"
 
@@ -30,8 +29,7 @@ func (fc *FileCache) scheduleInvalidateDir(name string) {
 func (fc *FileCache) invalidateDirectory(name string) {
 	log.Trace("FileCache::invalidateDirectory : %s", name)
 
-	localPath := filepath.Join(fc.tmpPath, name)
-	_, err := os.Stat(localPath)
+	_, err := fc.local.stat(name)
 	if errors.Is(err, fs.ErrNotExist) {
 		log.Info("FileCache::invalidateDirectory : %s does not exist in local cache.", name)
 		return
@@ -40,26 +38,24 @@ func (fc *FileCache) invalidateDirectory(name string) {
 		return
 	}
 	// TODO : wouldn't this cause a race condition? a thread might get the lock before we purge - and the file would be non-existent
-	err = filepath.WalkDir(localPath, func(path string, d fs.DirEntry, err error) error {
+	err = fc.local.walk(name, func(fileName string, d fs.DirEntry, err error) error {
 		if err == nil && d != nil {
-			log.Debug("FileCache::invalidateDirectory : %s (%v) getting removed from cache", path, d.IsDir())
+			log.Debug("FileCache::invalidateDirectory : %s (%v) getting removed from cache", fileName, d.IsDir())
 			if !d.IsDir() {
-				if fileName, relErr := filepath.Rel(fc.tmpPath, path); relErr == nil {
-					fc.policy.CachePurge(fileName)
-				}
+				fc.policy.CachePurge(fileName)
 			} else {
-				_ = deleteFile(path)
+				_ = fc.local.deleteFile(fileName)
 			}
 		}
 		return nil
 	})
 
 	if err != nil {
-		log.Debug("FileCache::invalidateDirectory : Failed to iterate directory %s [%s].", localPath, err.Error())
+		log.Debug("FileCache::invalidateDirectory : Failed to iterate directory %s [%s].", name, err.Error())
 		return
 	}
 
-	_ = deleteFile(localPath)
+	_ = fc.local.deleteFile(name)
 }
 
 // Note: The primary purpose of the file cache is to keep track of files that are opened by the user.
@@ -136,8 +132,7 @@ func (fc *FileCache) ReadDir(options internal.ReadDirOptions) ([]*internal.ObjAt
 	}
 
 	// To cover cases 2 and 3, grab entries from the local cache
-	localPath := filepath.Join(fc.tmpPath, options.Name)
-	dirents, err := os.ReadDir(localPath)
+	dirents, err := fc.local.readDir(options.Name)
 
 	// If the local ReadDir fails it means the directory falls under case 1.
 	// The directory will not exist locally even if it exists in the container
@@ -146,9 +141,8 @@ func (fc *FileCache) ReadDir(options internal.ReadDirOptions) ([]*internal.ObjAt
 		// Enumerate over the results from the local cache and update/add to attrs to return if necessary (to support case 2 and 3)
 		for _, entry := range dirents {
 			entryPath := filepath.Join(options.Name, entry.Name())
-			entryCachePath := filepath.Join(fc.tmpPath, entryPath)
 
-			info, err := os.Stat(entryCachePath) // Grab local cache attributes
+			info, err := fc.local.stat(entryPath) // Grab local cache attributes
 			// All directory operations are guaranteed to be synced with storage so they cannot be in a case 2 or 3 state.
 			if err == nil && !info.IsDir() {
 				idx, ok := pathToIndex[entryPath] // Grab the index of the corresponding storage attributes
@@ -187,16 +181,14 @@ func (fc *FileCache) StreamDir(options internal.StreamDirOptions) ([]*internal.O
 
 	if token == "" {
 		// This is the last set of objects retrieved from container so we need to add local files here
-		localPath := filepath.Join(fc.tmpPath, options.Name)
-		dirents, readErr := os.ReadDir(localPath)
+		dirents, readErr := fc.local.readDir(options.Name)
 
 		if readErr == nil {
 			// Enumerate over the results from the local cache and add to attrs
 			for _, entry := range dirents {
 				entryPath := filepath.Join(options.Name, entry.Name())
-				entryCachePath := filepath.Join(fc.tmpPath, entryPath)
 
-				info, statErr := os.Stat(entryCachePath) // Grab local cache attributes
+				info, statErr := fc.local.stat(entryPath) // Grab local cache attributes
 				// If local file is not locked then only use its attributes otherwise rely on container attributes
 				if statErr == nil && !info.IsDir() && !fc.fileLocks.Locked(entryPath) {
 					// This is an overhead for streamdir for now
@@ -248,17 +240,15 @@ func (fc *FileCache) IsDirEmpty(options internal.IsDirEmptyOptions) bool {
 
 // deleteEmptyDirs deletes empty directories in local cache and returns an error if a directory is not empty.
 func (fc *FileCache) deleteEmptyDirs(options internal.DeleteDirOptions) (bool, error) {
-	localPath := filepath.Join(fc.tmpPath, options.Name)
+	log.Trace("FileCache::DeleteEmptyDirs : %s", options.Name)
 
-	log.Trace("FileCache::DeleteEmptyDirs : %s", localPath)
-
-	entries, err := os.ReadDir(localPath)
+	entries, err := fc.local.readDir(options.Name)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return true, nil
 		}
 
-		log.Debug("FileCache::DeleteEmptyDirs : Unable to read directory %s [%s]", localPath, err.Error())
+		log.Debug("FileCache::DeleteEmptyDirs : Unable to read directory %s [%s]", options.Name, err.Error())
 		return false, err
 	}
 
@@ -268,17 +258,18 @@ func (fc *FileCache) deleteEmptyDirs(options internal.DeleteDirOptions) (bool, e
 				Name: filepath.Join(options.Name, entry.Name()),
 			})
 			if err != nil {
-				log.Err("FileCache::deleteEmptyDirs : Unable to delete directory %s [%s]", localPath, err.Error())
+				log.Err("FileCache::deleteEmptyDirs : Unable to delete directory %s [%s]", options.Name, err.Error())
 				return val, err
 			}
 		} else {
-			log.Err("FileCache::deleteEmptyDirs : Directory %s is not empty, contains file %s", localPath, entry.Name())
-			return false, fmt.Errorf("unable to delete directory %s, contains file %s", localPath, entry.Name())
+			log.Err("FileCache::deleteEmptyDirs : Directory %s is not empty, contains file %s", options.Name, entry.Name())
+			return false, fmt.Errorf("unable to delete directory %s, contains file %s", options.Name, entry.Name())
 		}
 	}
 
-	if !strings.EqualFold(fc.tmpPath, localPath) {
-		err = os.Remove(localPath)
+	// Keep the cache directory itself.
+	if filepath.Clean(options.Name) != "." {
+		err = fc.local.remove(options.Name)
 		if err != nil {
 			return false, err
 		}

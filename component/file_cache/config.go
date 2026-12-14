@@ -199,6 +199,7 @@ func (fc *FileCache) Configure(_ bool) error {
 		fc.defaultPermission = common.DefaultFilePermissionBits
 	}
 
+	fc.local = &localStore{dir: fc.tmpPath, dirPerm: fc.defaultPermission}
 	cacheConfig := fc.GetPolicyConfig(conf)
 	fc.policy = NewLRUPolicy(cacheConfig)
 
@@ -275,7 +276,7 @@ func (fc *FileCache) GetPolicyConfig(conf FileCacheOptions) cachePolicyConfig {
 	}
 
 	return cachePolicyConfig{
-		tmpPath:       fc.tmpPath,
+		local:         fc.local,
 		maxEviction:   conf.MaxEviction,
 		highThreshold: float64(conf.HighThreshold),
 		lowThreshold:  float64(conf.LowThreshold),
