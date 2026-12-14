@@ -865,11 +865,13 @@ func (suite *fileCacheTestSuite) TestRenameDirFailureInvalidatesCleanFilesAndPre
 	data := []byte("only copy")
 	suite.failUpload(fc, mockComponent, retained, data)
 	name := filepath.Join("dst", "jan.pdf")
-	src, dst := filepath.Join(cachePath, "src", "jan.pdf"), filepath.Join(cachePath, name)
-	for _, path := range []string{src, dst} {
+	srcName := filepath.Join("src", "jan.pdf")
+	src, dst := filepath.Join(cachePath, srcName), filepath.Join(cachePath, name)
+	for _, entry := range []string{srcName, name} {
+		path := filepath.Join(cachePath, entry)
 		suite.Require().NoError(os.MkdirAll(filepath.Dir(path), 0700))
 		suite.Require().NoError(os.WriteFile(path, []byte("old"), 0600))
-		fc.policy.CacheValid(path)
+		fc.policy.CacheValid(entry)
 	}
 
 	options := internal.RenameDirOptions{Src: "src", Dst: "dst"}
