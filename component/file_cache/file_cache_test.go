@@ -3685,6 +3685,41 @@ func (suite *fileCacheTestSuite) TestEvictionForgetsPendingChmod() {
 	}, 5*time.Second, 10*time.Millisecond)
 }
 
+// With refresh-sec, opening a file that another handle is writing must not download it again: that would replace
+// the local copy, and lose what the handle wrote. A file created with create-empty-file has no download time and an
+// empty blob in storage, also when it reuses the name of a file that was downloaded and renamed.
+func (suite *fileCacheTestSuite) TestRefreshSkipsFileWithOpenHandles() {
+	defer suite.cleanupTest()
+	suite.cleanupTest()
+	cfg := fmt.Sprintf("file_cache:\n  path: %s\n  offload-io: true\n  create-empty-file: true\n  timeout-sec: 3600\n  refresh-sec: 3600\n\nloopbackfs:\n  path: %s",
+		suite.cache_path, suite.fake_storage_path)
+	suite.setupTestHelper(cfg)
+	fc := suite.fileCache
+
+	suite.Require().NoError(os.WriteFile(filepath.Join(suite.fake_storage_path, "reused"), []byte("old"), 0644))
+	h, err := fc.OpenFile(internal.OpenFileOptions{Name: "reused", Flags: os.O_RDONLY, Mode: 0644})
+	suite.Require().NoError(err)
+	suite.Require().NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: h}))
+	suite.Require().NoError(fc.RenameFile(internal.RenameFileOptions{Src: "reused", Dst: "moved"}))
+
+	data := []byte("not uploaded yet")
+	for _, name := range []string{"reused", "new"} {
+		writer, err := fc.CreateFile(internal.CreateFileOptions{Name: name, Mode: 0644})
+		suite.Require().NoError(err)
+		_, err = fc.WriteFile(&internal.WriteFileOptions{Handle: writer, Offset: 0, Data: data})
+		suite.Require().NoError(err)
+
+		reader, err := fc.OpenFile(internal.OpenFileOptions{Name: name, Flags: os.O_RDONLY, Mode: 0644})
+		suite.Require().NoError(err)
+		local, err := os.ReadFile(filepath.Join(suite.cache_path, name))
+		suite.Require().NoError(err)
+		suite.Equal(data, local, "%s: the local copy must keep what the open handle wrote", name)
+
+		suite.Require().NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: reader}))
+		suite.Require().NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: writer}))
+	}
+}
+
 // When a download fails, OpenFile deletes the partial local copy with deleteLocalCopy, so that a pending chmod that a
 // Chmod recorded for the copy meanwhile goes away with it, instead of keeping the file's entry.
 func (suite *fileCacheTestSuite) TestFailedDownloadForgetsPendingChmod() {

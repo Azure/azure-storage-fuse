@@ -136,7 +136,9 @@ func (fc *FileCache) isDownloadRequired(name string, entry *fileEntry) (bool, bo
 		}
 	}
 
-	if fc.refreshSec != 0 && !downloadRequired && attr != nil && stat != nil {
+	// A file with open handles isn't downloaded again, see above: that would replace the local copy that the handles
+	// use, and lose what they wrote. So refresh-sec doesn't apply to it either.
+	if fc.refreshSec != 0 && !downloadRequired && attr != nil && stat != nil && entry.handles == 0 {
 		// We decided that based on lmt of file file-cache-timeout has not expired
 		// However, user has configured refresh time then check time has elapsed since last download time of file or not
 		// If so, compare the lmt of file in local cache and once in container and redownload only if lmt of container is latest.
