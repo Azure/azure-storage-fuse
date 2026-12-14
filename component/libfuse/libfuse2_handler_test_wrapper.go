@@ -728,10 +728,10 @@ func testCreateExistingFile(suite *libfuseTestSuite) {
 		handle := handlemap.NewHandle(name)
 		call := suite.mock.EXPECT().CreateFile(options).Return(nil, syscall.EEXIST)
 		call = suite.mock.EXPECT().GetAttr(internal.GetAttrOptions{Name: name}).Return(&internal.ObjAttr{Size: 10}, nil).After(call)
+		call = suite.mock.EXPECT().OpenFile(internal.OpenFileOptions{Name: name, Flags: int(flags), Mode: fs.FileMode(fuseFS.filePermission)}).Return(handle, nil).After(call)
 		if flags&C.O_TRUNC != 0 {
-			call = suite.mock.EXPECT().TruncateFile(internal.TruncateFileOptions{Name: name, OldSize: -1, NewSize: 0}).Return(nil).After(call)
+			suite.mock.EXPECT().TruncateFile(internal.TruncateFileOptions{Name: name, OldSize: -1, NewSize: 0}).Return(nil).After(call)
 		}
-		suite.mock.EXPECT().OpenFile(internal.OpenFileOptions{Name: name, Flags: int(flags), Mode: fs.FileMode(fuseFS.filePermission)}).Return(handle, nil).After(call)
 		info := &C.fuse_file_info_t{}
 		info.flags = flags | C.O_CREAT | C.O_NOCTTY
 		suite.assert.Equal(C.int(0), libfuse_create(path, 0775, info))
@@ -753,25 +753,44 @@ func testCreateExistingFileErrors(suite *libfuseTestSuite) {
 		name        string
 		attr        *internal.ObjAttr
 		attrErr     error
+		openErr     error
 		truncateErr error
 		want        C.int
 	}{
-		{"symlink", &internal.ObjAttr{Flags: internal.NewSymlinkBitMap()}, nil, nil, -C.EEXIST},
-		{"directory", &internal.ObjAttr{Flags: internal.NewDirBitMap()}, nil, nil, -C.EEXIST},
-		{"disappeared", nil, syscall.ENOENT, nil, -C.ENOENT},
-		{"lookup denied", nil, syscall.EACCES, nil, -C.EACCES},
-		{"truncate denied", &internal.ObjAttr{Size: 10}, nil, syscall.EACCES, -C.EACCES},
+		{"symlink", &internal.ObjAttr{Flags: internal.NewSymlinkBitMap()}, nil, nil, nil, -C.EEXIST},
+		{"directory", &internal.ObjAttr{Flags: internal.NewDirBitMap()}, nil, nil, nil, -C.EEXIST},
+		{"disappeared", nil, syscall.ENOENT, nil, nil, -C.ENOENT},
+		{"lookup denied", nil, syscall.EACCES, nil, nil, -C.EACCES},
+		{"open denied", &internal.ObjAttr{Mode: 0400, Size: 10}, nil, syscall.EACCES, nil, -C.EACCES},
+		{"truncate denied", &internal.ObjAttr{Size: 10}, nil, nil, syscall.EACCES, -C.EACCES},
 	} {
 		suite.Run(tc.name, func() {
-			suite.mock.EXPECT().CreateFile(internal.CreateFileOptions{Name: "path", Mode: 0775}).Return(nil, syscall.EEXIST)
-			suite.mock.EXPECT().GetAttr(internal.GetAttrOptions{Name: "path"}).Return(tc.attr, tc.attrErr)
+			call := suite.mock.EXPECT().CreateFile(internal.CreateFileOptions{Name: "path", Mode: 0775}).Return(nil, syscall.EEXIST)
+			call = suite.mock.EXPECT().GetAttr(internal.GetAttrOptions{Name: "path"}).Return(tc.attr, tc.attrErr).After(call)
+			options := internal.OpenFileOptions{Name: "path", Flags: C.O_RDWR | C.O_TRUNC, Mode: fs.FileMode(fuseFS.filePermission)}
+			if tc.openErr != nil {
+				suite.mock.EXPECT().OpenFile(options).Return(nil, tc.openErr).After(call)
+			}
+			var handle *handlemap.Handle
 			if tc.truncateErr != nil {
-				suite.mock.EXPECT().TruncateFile(internal.TruncateFileOptions{Name: "path", OldSize: -1, NewSize: 0}).Return(tc.truncateErr)
+				handle = handlemap.NewHandle("path")
+				handle.Flags.Set(handlemap.HandleFlagDirty)
+				call = suite.mock.EXPECT().OpenFile(options).Return(handle, nil).After(call)
+				call = suite.mock.EXPECT().TruncateFile(internal.TruncateFileOptions{Name: "path", OldSize: -1, NewSize: 0}).Return(tc.truncateErr).After(call)
+				suite.mock.EXPECT().ReleaseFile(internal.ReleaseFileOptions{Handle: handle}).DoAndReturn(
+					func(options internal.ReleaseFileOptions) error {
+						suite.assert.False(options.Handle.Dirty(), "a failed fallback must not upload its truncation on release")
+						return nil
+					}).After(call)
 			}
 			info := &C.fuse_file_info_t{}
 			info.flags = C.O_RDWR | C.O_CREAT | C.O_TRUNC
 			suite.assert.Equal(tc.want, libfuse_create(path, 0775, info))
 			suite.assert.Zero(info.fh)
+			if handle != nil {
+				_, found := handlemap.Load(handle.ID)
+				suite.assert.False(found)
+			}
 		})
 	}
 }

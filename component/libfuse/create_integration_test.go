@@ -25,6 +25,7 @@ import (
 	"github.com/Azure/azure-storage-fuse/v2/component/attr_cache"
 	"github.com/Azure/azure-storage-fuse/v2/component/azstorage"
 	"github.com/Azure/azure-storage-fuse/v2/component/block_cache"
+	"github.com/Azure/azure-storage-fuse/v2/component/file_cache"
 	"github.com/Azure/azure-storage-fuse/v2/component/loopback"
 	"github.com/Azure/azure-storage-fuse/v2/internal"
 	"github.com/Azure/azure-storage-fuse/v2/internal/handlemap"
@@ -54,6 +55,11 @@ func (b *createCollisionBackend) GetAttr(options internal.GetAttrOptions) (*inte
 	if err == nil && options.Name == "link" {
 		attr.Flags.Set(internal.PropFlagSymlink)
 	}
+	if err == nil && options.Name == "read-only" {
+		// Shared-key storage allows writes independently of the HNS mode enforced by file_cache.
+		attr.Mode = 0400
+		attr.Flags.Clear(internal.PropFlagModeDefault)
+	}
 	return attr, err
 }
 
@@ -62,6 +68,14 @@ func (b *createCollisionBackend) TruncateFile(options internal.TruncateFileOptio
 }
 
 func TestCreateExistingFileIntegration(t *testing.T) {
+	for _, cache := range []string{"block_cache", "file_cache"} {
+		t.Run(cache, func(t *testing.T) {
+			testCreateExistingFileIntegration(t, cache)
+		})
+	}
+}
+
+func testCreateExistingFileIntegration(t *testing.T, cache string) {
 	checkFuseAvailable(t)
 	require.NoError(t, log.SetDefaultLogger("silent", common.LogConfig{}))
 	config.ResetConfig()
@@ -72,7 +86,7 @@ func TestCreateExistingFileIntegration(t *testing.T) {
 	storagePath := t.TempDir()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		name := strings.TrimPrefix(r.URL.Path, "/container/")
-		if name != "file" && name != "link" {
+		if name != "file" && name != "link" && name != "read-only" && name != "truncate-fails" {
 			http.NotFound(w, r)
 			return
 		}
@@ -81,6 +95,11 @@ func TestCreateExistingFileIntegration(t *testing.T) {
 		case http.MethodHead:
 			http.ServeFile(w, r, storageFile)
 		case http.MethodPut:
+			if name == "truncate-fails" {
+				w.Header().Set("x-ms-error-code", "AuthorizationPermissionMismatch")
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
 			data, err := io.ReadAll(r.Body)
 			if err == nil {
 				err = os.WriteFile(storageFile, data, 0600)
@@ -104,21 +123,33 @@ func TestCreateExistingFileIntegration(t *testing.T) {
 	backend.SetNextComponent(storage)
 	attributes := attr_cache.NewAttrCacheComponent()
 	attributes.SetNextComponent(backend)
-	blocks := block_cache.NewBlockCacheComponent()
-	blocks.SetNextComponent(attributes)
-
-	h := newIntegrationHarness(t, blocks, fmt.Sprintf(`libfuse:
-  negative-entry-expiration-sec: 60
-  disable-writeback-cache: true
-block_cache:
+	var dataCache internal.Component
+	var cacheConfig string
+	if cache == "file_cache" {
+		dataCache = file_cache.NewFileCacheComponent()
+		cacheConfig = fmt.Sprintf(`file_cache:
+  path: %s
+  create-empty-file: true
+`, t.TempDir())
+	} else {
+		dataCache = block_cache.NewBlockCacheComponent()
+		cacheConfig = `block_cache:
   block-size-mb: 1
   mem-size-mb: 16
   prefetch: 0
   parallelism: 2
+`
+	}
+	dataCache.SetNextComponent(attributes)
+
+	h := newIntegrationHarness(t, dataCache, fmt.Sprintf(`libfuse:
+  negative-entry-expiration-sec: 60
+  disable-writeback-cache: true
+%s
 loopbackfs:
   path: %s
-`, storagePath))
-	for _, component := range []internal.Component{storage, attributes, blocks} {
+`, cacheConfig, storagePath))
+	for _, component := range []internal.Component{storage, attributes, dataCache} {
 		require.NoError(t, component.Configure(true))
 		require.NoError(t, component.Start(context.Background()))
 		t.Cleanup(func() { assert.NoError(t, component.Stop()) })
@@ -126,8 +157,14 @@ loopbackfs:
 	h.start(t)
 	defer h.stop(t)
 
-	for _, name := range []string{"file", "link"} {
+	for _, name := range []string{"file", "link", "read-only", "truncate-fails"} {
+		if name == "read-only" && cache != "file_cache" {
+			continue
+		}
 		t.Run(name, func(t *testing.T) {
+			if name == "read-only" && os.Geteuid() == 0 {
+				t.Skip("requires a non-root process to enforce cached-file permissions")
+			}
 			mountPath := filepath.Join(h.MountDir, name)
 			storageFile := filepath.Join(storagePath, name)
 			_, err := os.Lstat(mountPath)
@@ -136,11 +173,20 @@ loopbackfs:
 			require.NoError(t, os.WriteFile(storageFile, []byte(original), 0600))
 
 			file, err := os.OpenFile(mountPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0600)
-			if name == "link" {
+			var wantErr error
+			switch name {
+			case "link":
+				wantErr = syscall.EEXIST
+			case "read-only":
+				wantErr = syscall.EACCES
+			case "truncate-fails":
+				wantErr = syscall.EIO
+			}
+			if wantErr != nil {
 				if file != nil {
 					assert.NoError(t, file.Close())
 				}
-				assert.ErrorIs(t, err, syscall.EEXIST)
+				assert.ErrorIs(t, err, wantErr)
 				data, readErr := os.ReadFile(storageFile)
 				require.NoError(t, readErr)
 				assert.Equal(t, original, string(data))

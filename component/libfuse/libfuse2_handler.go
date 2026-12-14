@@ -574,7 +574,13 @@ func newFileHandle(handle *handlemap.Handle, fi *C.fuse_file_info_t) bool {
 
 // abandonFileHandle releases a file that was opened or created, but could not be handed to libfuse. libfuse does not
 // release a file whose open failed.
-func abandonFileHandle(handle *handlemap.Handle) {
+// discardDirty prevents cleanup of a failed create fallback from uploading its unexposed truncation.
+func abandonFileHandle(handle *handlemap.Handle, discardDirty bool) {
+	if discardDirty {
+		handle.Lock()
+		handle.Flags.Clear(handlemap.HandleFlagDirty)
+		handle.Unlock()
+	}
 	if err := fuseFS.NextComponent().ReleaseFile(internal.ReleaseFileOptions{Handle: handle}); err != nil {
 		log.Err("Libfuse::abandonFileHandle : error closing file %s, handle: %d [%s]", handle.Path, handle.ID, err.Error())
 	}
@@ -621,7 +627,7 @@ func libfuse_create(path *C.char, mode C.mode_t, fi *C.fuse_file_info_t) C.int {
 	handlemap.Add(handle)
 	if !newFileHandle(handle, fi) {
 		log.Err("Libfuse::libfuse2_create : Failed to allocate the file handle of %s", name)
-		abandonFileHandle(handle)
+		abandonFileHandle(handle, false)
 		return -C.ENOMEM
 	}
 	log.Trace("Libfuse::libfuse2_create : %s, handle %d", name, handle.ID)
@@ -675,16 +681,9 @@ func openFile(path *C.char, fi *C.fuse_file_info_t, createFallback bool) C.int {
 			log.Err("Libfuse::libfuse2_open : Cannot reopen non-regular file %s after create", name)
 			return -C.EEXIST
 		}
-		if fi.flags&C.O_TRUNC != 0 {
-			// A successful create gets no kernel truncate; libfuse's following GetAttr must already see size zero.
-			err := fuseFS.NextComponent().TruncateFile(internal.TruncateFileOptions{Name: name, OldSize: -1, NewSize: 0})
-			if err != nil {
-				log.Err("Libfuse::libfuse2_open : Failed to truncate %s after create [%s]", name, err.Error())
-				return -C.int(errnoOf(err, syscall.ENOENT, syscall.EACCES, syscall.EINVAL))
-			}
-		}
 	}
 
+	truncateOnCreate := createFallback && fi.flags&C.O_TRUNC != 0
 	handle, err := fuseFS.NextComponent().OpenFile(
 		internal.OpenFileOptions{
 			Name:  name,
@@ -700,8 +699,19 @@ func openFile(path *C.char, fi *C.fuse_file_info_t, createFallback bool) C.int {
 	handlemap.Add(handle)
 	if !newFileHandle(handle, fi) {
 		log.Err("Libfuse::libfuse2_open : Failed to allocate the file handle of %s", name)
-		abandonFileHandle(handle)
+		abandonFileHandle(handle, truncateOnCreate)
 		return -C.ENOMEM
+	}
+	if truncateOnCreate {
+		// Check the open first, but make truncation visible before libfuse's post-create GetAttr.
+		err := fuseFS.NextComponent().TruncateFile(internal.TruncateFileOptions{Name: name, OldSize: -1, NewSize: 0})
+		if err != nil {
+			log.Err("Libfuse::libfuse2_open : Failed to truncate %s after create [%s]", name, err.Error())
+			C.release_native_file_object(fi)
+			fi.fh = 0
+			abandonFileHandle(handle, true)
+			return -C.int(errnoOf(err, syscall.ENOENT, syscall.EACCES, syscall.EINVAL))
+		}
 	}
 	log.Trace("Libfuse::libfuse2_open : %s, handle %d", name, handle.ID)
 
