@@ -277,17 +277,6 @@ func (fc *FileCache) Chmod(options internal.ChmodOptions) error {
 		return err
 	}
 
-	// Share the transfer lock so upload cleanup cannot undo chmod. This deliberately waits
-	// for same-file downloads and uploads, even when no temporary mode change is needed.
-	flock := fc.fileLocks.Get(options.Name)
-	flock.Lock()
-	defer flock.Unlock()
-
-	return fc.chmod(options)
-}
-
-// chmod requires the per-file lock, including when FlushFile replays a deferred chmod.
-func (fc *FileCache) chmod(options internal.ChmodOptions) error {
 	// Update the file in storage
 	err := fc.NextComponent().Chmod(options)
 	deferred, err := fc.validateStorageError(options.Name, err, "Chmod", true)

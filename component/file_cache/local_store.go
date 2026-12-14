@@ -65,6 +65,7 @@ func (s *localStore) createFile(name string, flag int, perm fs.FileMode) (*os.Fi
 // openForUpload keeps temporary read permission until the returned cleanup runs after upload.
 // This preserves reads on NFS and the final ctime update at upload completion.
 // cached must stay open until cleanup restores its mode without resolving the path again.
+// The mode changes only if cached is the file at the path, which may not be the case after a rename.
 func (s *localStore) openForUpload(name string, cached *os.File) (*os.File, func() error, error) {
 	return s.openForUploadWith(name, cached, os.Open)
 }
@@ -82,6 +83,10 @@ func (s *localStore) openForUploadWith(name string, cached *os.File, open func(s
 	info, statErr := cached.Stat()
 	if statErr != nil {
 		return nil, nil, statErr
+	}
+	// The handle's file may have been renamed, and its name reused, since the handle was opened.
+	if pathInfo, statErr := os.Stat(path); statErr != nil || !os.SameFile(info, pathInfo) {
+		return nil, nil, err
 	}
 	if chmodErr := cached.Chmod(info.Mode() | 0444); chmodErr != nil {
 		return nil, nil, chmodErr

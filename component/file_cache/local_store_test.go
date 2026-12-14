@@ -192,6 +192,29 @@ func (suite *localStoreTestSuite) TestOpenForUploadReopenFailureIncludesRestoreE
 	suite.Nil(finishUpload)
 }
 
+// After a rename, the file at the handle's name can be a different file. Neither file's mode may change then.
+func (suite *localStoreTestSuite) TestOpenForUploadLeavesRenamedFile() {
+	cached, err := suite.store.createFile("renamed", os.O_CREATE|os.O_RDWR, 0200)
+	suite.Require().NoError(err)
+	defer cached.Close()
+	suite.Require().NoError(os.WriteFile(filepath.Join(suite.store.dir, "reused"), []byte("new"), 0200))
+
+	attempts := 0
+	upload, finishUpload, err := suite.store.openForUploadWith("reused", cached, func(path string) (*os.File, error) {
+		attempts++
+		return nil, &os.PathError{Op: "open", Path: path, Err: syscall.EACCES}
+	})
+	suite.ErrorIs(err, syscall.EACCES)
+	suite.Nil(upload)
+	suite.Nil(finishUpload)
+	suite.Equal(1, attempts, "the upload must not retry after changing the mode of another file")
+	for _, name := range []string{"renamed", "reused"} {
+		info, err := os.Stat(filepath.Join(suite.store.dir, name))
+		suite.Require().NoError(err)
+		suite.Equal(fs.FileMode(0200), info.Mode().Perm(), name)
+	}
+}
+
 func (suite *localStoreTestSuite) TestWalkPassesObjectNames() {
 	for _, name := range []string{"dir/x", "dir/sub/y"} {
 		f, err := suite.store.createFile(name, os.O_RDWR|os.O_CREATE, 0644)

@@ -2740,82 +2740,88 @@ func (suite *fileCacheTestSuite) TestTruncateFileCase2() {
 	// suite.assert.True(os.IsNotExist(err))
 }
 
-func (suite *fileCacheTestSuite) TestChmodWaitsForUploadModeRestore() {
-	for _, tc := range []struct {
-		name    string
-		openErr error
-	}{
-		{name: "success"},
-		{name: "reopen-failure", openErr: syscall.EACCES},
-	} {
-		suite.Run(tc.name, func() {
-			mockCtrl := gomock.NewController(suite.T())
-			defer mockCtrl.Finish()
-			fc, mockComponent, cachePath, cleanup := suite.setupMockFileCacheForFlush(mockCtrl)
-			defer cleanup()
+// Chmod must not wait for an upload of the same file, which can take minutes for a large file.
+func (suite *fileCacheTestSuite) TestChmodDuringUpload() {
+	mockCtrl := gomock.NewController(suite.T())
+	defer mockCtrl.Finish()
+	fc, mockComponent, _, cleanup := suite.setupMockFileCacheForFlush(mockCtrl)
+	defer cleanup()
 
-			const name = "upload"
-			path := filepath.Join(cachePath, name)
-			suite.Require().NoError(os.WriteFile(path, []byte("data"), 0202))
-			suite.Require().NoError(os.Chmod(path, 0202))
-			cached, err := fc.local.openFile(name, os.O_WRONLY, 0)
-			suite.Require().NoError(err)
-			defer cached.Close()
-			opts := internal.ChmodOptions{Name: name, Mode: 0000}
-			mockComponent.EXPECT().Chmod(opts).Return(nil)
+	const name = "uploading"
+	handle := suite.createFileForFlush(fc, name)
+	uploading, finish := make(chan struct{}), make(chan struct{})
+	var finishOnce sync.Once
+	release := func() { finishOnce.Do(func() { close(finish) }) }
+	defer release()
+	mockComponent.EXPECT().CopyFromFile(gomock.Any()).DoAndReturn(func(internal.CopyFromFileOptions) error {
+		close(uploading)
+		<-finish
+		return nil
+	})
+	opts := internal.ChmodOptions{Name: name, Mode: 0600}
+	mockComponent.EXPECT().Chmod(opts).Return(nil)
 
-			// FlushFile holds this lock through both the fallback and upload cleanup.
-			flock := fc.fileLocks.Get(name)
-			flock.Lock()
-			var unlockOnce sync.Once
-			unlock := func() { unlockOnce.Do(flock.Unlock) }
-			defer unlock()
-
-			chmodStarted := make(chan struct{})
-			chmodDone := make(chan error, 1)
-			attempts := 0
-			f, finishUpload, err := fc.local.openForUploadWith(name, cached, func(path string) (*os.File, error) {
-				attempts++
-				if attempts == 1 {
-					return nil, &os.PathError{Op: "open", Path: path, Err: syscall.EACCES}
-				}
-				info, err := os.Stat(path)
-				suite.Require().NoError(err)
-				suite.Equal(fs.FileMode(0646), info.Mode().Perm())
-
-				go func() {
-					close(chmodStarted)
-					chmodDone <- fc.Chmod(opts)
-				}()
-				<-chmodStarted
-				suite.Never(func() bool {
-					return len(chmodDone) > 0
-				}, 100*time.Millisecond, time.Millisecond, "chmod must wait for upload mode restoration")
-
-				if tc.openErr != nil {
-					return nil, &os.PathError{Op: "open", Path: path, Err: tc.openErr}
-				}
-				return os.Open(path)
-			})
-			if tc.openErr != nil {
-				suite.ErrorIs(err, tc.openErr)
-				suite.Nil(f)
-				suite.Nil(finishUpload)
-			} else {
-				suite.Require().NoError(err)
-				suite.NoError(finishUpload())
-			}
-			unlock()
-
-			suite.Require().Eventually(func() bool {
-				return len(chmodDone) > 0
-			}, 5*time.Second, time.Millisecond)
-			suite.NoError(<-chmodDone)
-			info, err := os.Stat(path)
-			suite.Require().NoError(err)
-			suite.Zero(info.Mode().Perm(), "upload cleanup must not undo the requested chmod")
-		})
+	flushed := flushAsync(fc, handle)
+	select {
+	case <-uploading:
+	case <-time.After(5 * time.Second):
+		suite.FailNow("FlushFile did not start uploading")
 	}
+	chmodDone := make(chan error, 1)
+	go func() { chmodDone <- fc.Chmod(opts) }()
+	var err error
+	select {
+	case err = <-chmodDone:
+	case <-time.After(5 * time.Second):
+		suite.Fail("chmod waited for the upload of the same file")
+		release()
+		err = <-chmodDone
+	}
+	suite.NoError(err)
+
+	release()
+	suite.NoError(<-flushed)
+	suite.NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: handle}))
+}
+
+// While chmod of a new file waits for storage, listing its directory must still show the file.
+func (suite *fileCacheTestSuite) TestStreamDirDuringChmod() {
+	mockCtrl := gomock.NewController(suite.T())
+	defer mockCtrl.Finish()
+	fc, mockComponent, cachePath, cleanup := suite.setupMockFileCacheForFlush(mockCtrl)
+	defer cleanup()
+
+	const name = "dir/new"
+	suite.Require().NoError(os.Mkdir(filepath.Join(cachePath, "dir"), 0755))
+	suite.Require().NoError(os.WriteFile(filepath.Join(cachePath, name), []byte("data"), 0644))
+	chmodStarted, finish := make(chan struct{}), make(chan struct{})
+	var finishOnce sync.Once
+	release := func() { finishOnce.Do(func() { close(finish) }) }
+	defer release()
+	opts := internal.ChmodOptions{Name: name, Mode: 0600}
+	mockComponent.EXPECT().Chmod(opts).DoAndReturn(func(internal.ChmodOptions) error {
+		close(chmodStarted)
+		<-finish
+		return syscall.ENOENT // the new file isn't in storage yet
+	})
+	mockComponent.EXPECT().StreamDir(internal.StreamDirOptions{Name: "dir"}).Return(nil, "", nil)
+	mockComponent.EXPECT().GetAttr(internal.GetAttrOptions{Name: name}).Return(nil, syscall.ENOENT)
+
+	chmodDone := make(chan error, 1)
+	go func() { chmodDone <- fc.Chmod(opts) }()
+	select {
+	case <-chmodStarted:
+	case <-time.After(5 * time.Second):
+		suite.FailNow("Chmod did not reach storage")
+	}
+
+	attrs, _, err := fc.StreamDir(internal.StreamDirOptions{Name: "dir"})
+	suite.NoError(err)
+	suite.Require().Len(attrs, 1, "the listing must include the new file")
+	suite.Equal(name, attrs[0].Path)
+
+	release()
+	suite.NoError(<-chmodDone)
 }
 
 func (suite *fileCacheTestSuite) TestChmodNotInCache() {
