@@ -68,6 +68,7 @@ func (suite *fileCacheTestSuite) SetupTest() {
 		panic("Unable to set silent logger as default.")
 	}
 	base := suite.T().TempDir()
+	suite.Require().NoError(os.Chmod(base, 0700))
 	suite.cache_path = filepath.Join(base, "file_cache")
 	suite.fake_storage_path = filepath.Join(base, "fake_storage")
 	defaultConfig := fmt.Sprintf("file_cache:\n  path: %s\n  offload-io: true\n  timeout-sec: 0\n\nloopbackfs:\n  path: %s", suite.cache_path, suite.fake_storage_path)
@@ -175,13 +176,18 @@ func (suite *fileCacheTestSuite) TestConfig() {
 	suite.assert.Equal(int(suite.fileCache.cacheTimeout), cacheTimeout)
 }
 
-func TestIsLocalDirEmptyRejectsFIFO(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "cache")
+func TestCacheRootRejectsFIFO(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.Chmod(dir, 0700))
+	path := filepath.Join(dir, "cache")
 	require.NoError(t, syscall.Mkfifo(path, 0600))
 
 	done := make(chan error, 1)
 	go func() {
-		_, err := isLocalDirEmpty(path)
+		root, err := common.OpenCacheRoot(path, false)
+		if err == nil {
+			_ = root.Close()
+		}
 		done <- err
 	}()
 	select {
@@ -214,6 +220,7 @@ func (suite *fileCacheTestSuite) TestStartupLogging() {
 		suite.Run(tc.name, func() {
 			t := suite.T()
 			cachePath := t.TempDir()
+			require.NoError(t, os.Chmod(cachePath, 0700))
 			if tc.populated {
 				require.NoError(t, os.WriteFile(filepath.Join(cachePath, "cached"), nil, 0600))
 			}
@@ -1520,6 +1527,7 @@ func (suite *fileCacheTestSuite) setupMockFileCacheForFlush(mockCtrl *gomock.Con
 	mockComponent := internal.NewMockComponent(mockCtrl)
 
 	cachePath := filepath.Join(suite.T().TempDir(), "file_cache")
+	suite.Require().NoError(os.Chmod(filepath.Dir(cachePath), 0700))
 	cfg := fmt.Sprintf("file_cache:\n  path: %s\n  offload-io: true\n  timeout-sec: 0", cachePath)
 
 	// Overwrite global config to configure the independent FileCache, then immediately
@@ -3036,34 +3044,66 @@ func (suite *fileCacheTestSuite) TestZZMountPathConflict() {
 }
 
 func (suite *fileCacheTestSuite) TestCachePathSymlink() {
-	defer suite.cleanupTest()
-	// Setup
-	suite.cleanupTest()
-	err := os.Mkdir(suite.cache_path, 0777)
-	defer os.RemoveAll(suite.cache_path)
-	suite.assert.NoError(err)
-	symlinkPath := suite.cache_path + ".lnk"
-	err = os.Symlink(suite.cache_path, symlinkPath)
-	defer os.Remove(symlinkPath)
-	suite.assert.NoError(err)
-	configuration := fmt.Sprintf("file_cache:\n  path: %s\n  offload-io: true\n\nloopbackfs:\n  path: %s",
-		symlinkPath, suite.fake_storage_path)
-	suite.setupTestHelper(configuration)
+	link := suite.cache_path + ".lnk"
+	suite.Require().NoError(os.Symlink(suite.cache_path, link))
+	for _, path := range []string{link, filepath.Join(link, "nested")} {
+		cfg := fmt.Sprintf("file_cache:\n  path: %s", path)
+		suite.Require().NoError(config.ReadConfigFromReader(strings.NewReader(cfg)))
+		fc := NewFileCacheComponent()
+		suite.Error(fc.Configure(true))
+	}
+}
 
-	file := "file39"
-	handle, _ := suite.fileCache.CreateFile(internal.CreateFileOptions{Name: file, Mode: 0777})
-	testData := "test data"
-	data := []byte(testData)
-	_, err = suite.fileCache.WriteFile(&internal.WriteFileOptions{Handle: handle, Offset: 0, Data: data})
-	suite.assert.NoError(err)
-	err = suite.fileCache.FlushFile(internal.FlushFileOptions{Handle: handle})
-	suite.assert.NoError(err)
+func (suite *fileCacheTestSuite) TestLateReleaseClosesHandleAfterCleanup() {
+	fc := suite.fileCache
+	const name = "pending"
+	h, err := fc.CreateFile(internal.CreateFileOptions{Name: name, Mode: 0600})
+	suite.Require().NoError(err)
+	suite.fileCache = nil
+	suite.Require().NoError(fc.Stop())
+	suite.ErrorIs(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: h}), syscall.EIO)
+	_, err = h.GetFileObject().Stat()
+	suite.ErrorIs(err, os.ErrClosed)
+	_, err = os.Stat(filepath.Join(suite.cache_path, name))
+	suite.ErrorIs(err, os.ErrNotExist)
+}
 
-	handle, _ = suite.fileCache.OpenFile(internal.OpenFileOptions{Name: file, Mode: 0777})
+func (suite *fileCacheTestSuite) TestStopDrainsReleaseUpload() {
+	fc, mock, _, cleanup := suite.setupMockFileCacheForFlush(gomock.NewController(suite.T()))
+	defer cleanup()
+	h, err := fc.CreateFile(internal.CreateFileOptions{Name: "upload", Mode: common.DefaultFilePermissionBits})
+	suite.Require().NoError(err)
+	entered, permit := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(permit) })
+	defer unblock()
+	mock.EXPECT().CopyFromFile(gomock.Any()).DoAndReturn(func(opts internal.CopyFromFileOptions) error {
+		close(entered)
+		<-permit
+		_, err := opts.File.Stat()
+		return err
+	})
+	released := make(chan error, 1)
+	go func() { released <- fc.ReleaseFile(internal.ReleaseFileOptions{Handle: h}) }()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		suite.FailNow("release did not start uploading")
+	}
 
-	d, err := suite.fileCache.ReadFile(internal.ReadFileOptions{Handle: handle})
-	suite.assert.NoError(err)
-	suite.assert.Equal(data, d)
+	stopped := make(chan error, 1)
+	go func() { stopped <- fc.Stop() }()
+	suite.Require().Eventually(func() bool {
+		fc.workMu.Lock()
+		defer fc.workMu.Unlock()
+		return fc.stopping
+	}, 5*time.Second, time.Millisecond)
+	_, err = fc.local.root.Stat(".")
+	suite.NoError(err, "the admitted release still needs the cache root")
+	unblock()
+	suite.NoError(<-released)
+	suite.NoError(<-stopped)
+	_, err = fc.local.root.Stat(".")
+	suite.ErrorIs(err, os.ErrClosed)
 }
 
 func (suite *fileCacheTestSuite) TestZZOffloadIO() {
@@ -3331,16 +3371,16 @@ func (suite *fileCacheTestSuite) TestDeleteDirectory() {
 }
 
 func (suite *fileCacheTestSuite) createLocalDirectoryStructure() {
-	err := os.MkdirAll(filepath.Join(suite.cache_path, "a", "b", "c", "d"), 0777)
+	err := os.MkdirAll(filepath.Join(suite.cache_path, "a", "b", "c", "d"), 0700)
 	suite.assert.NoError(err)
 
-	err = os.MkdirAll(filepath.Join(suite.cache_path, "a", "b", "e", "f"), 0777)
+	err = os.MkdirAll(filepath.Join(suite.cache_path, "a", "b", "e", "f"), 0700)
 	suite.assert.NoError(err)
 
-	err = os.MkdirAll(filepath.Join(suite.cache_path, "a", "b", "e", "g"), 0777)
+	err = os.MkdirAll(filepath.Join(suite.cache_path, "a", "b", "e", "g"), 0700)
 	suite.assert.NoError(err)
 
-	err = os.MkdirAll(filepath.Join(suite.cache_path, "h", "l", "m", "n"), 0777)
+	err = os.MkdirAll(filepath.Join(suite.cache_path, "h", "l", "m", "n"), 0700)
 	suite.assert.NoError(err)
 }
 
@@ -3376,6 +3416,7 @@ func (suite *fileCacheTestSuite) TestOpenFileDownloadFailure() {
 	suite.cleanupTest()
 
 	cachePath := filepath.Join(suite.T().TempDir(), "file_cache")
+	suite.Require().NoError(os.Chmod(filepath.Dir(cachePath), 0700))
 	defaultConfig := fmt.Sprintf("file_cache:\n  path: %s\n  offload-io: true\n  timeout-sec: 0", cachePath)
 
 	err := config.ReadConfigFromReader(strings.NewReader(defaultConfig))

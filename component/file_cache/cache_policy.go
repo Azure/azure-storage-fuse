@@ -46,7 +46,7 @@ type cachePolicy interface {
 }
 
 // getUsagePercentage returns the current cache usage as a percentage of maxSizeMB.
-func getUsagePercentage(path string, maxSizeMB float64, statsFn func(op, key string, val any)) float64 {
+func getUsagePercentage(usage func() (float64, error), maxSizeMB float64, statsFn func(op, key string, val any)) float64 {
 	if maxSizeMB <= 0 {
 		// This should not happen as we validate config during startup. But log and return 0 to avoid division by zero
 		// Even if the user doesn't set max size, it will be set to the default value
@@ -55,9 +55,9 @@ func getUsagePercentage(path string, maxSizeMB float64, statsFn func(op, key str
 	}
 
 	// We need to compute % usage of temp directory against configured limit
-	curSize, err := common.GetUsage(path)
+	curSize, err := usage()
 	if err != nil {
-		log.Err("cachePolicy::getUsagePercentage : failed to get directory usage for %s [%v]", path, err)
+		log.Err("cachePolicy::getUsagePercentage : failed to get cache directory usage [%v]", err)
 	}
 
 	usagePercent := (curSize / maxSizeMB) * 100
