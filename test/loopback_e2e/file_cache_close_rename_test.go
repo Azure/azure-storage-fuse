@@ -125,6 +125,40 @@ func TestFileCacheListsSubdirectory(t *testing.T) {
 	}
 }
 
+// TestFuseDeviceIsCloseOnExec checks that programs blobfuse2 starts, such as du, do not inherit the FUSE device. While
+// a program holds it, the mount hangs after blobfuse2 exits instead of failing.
+func TestFuseDeviceIsCloseOnExec(t *testing.T) {
+	m := mountLoopback(t, true)
+	// Wait for the mount to serve requests: blobfuse2 sets the flag when it handles the first one, INIT.
+	if _, err := os.Stat(m.dir); err != nil {
+		t.Fatal(err)
+	}
+
+	proc := fmt.Sprintf("/proc/%d", m.cmd.Process.Pid)
+	fds, err := os.ReadDir(proc + "/fd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	devices := 0
+	for _, fd := range fds {
+		if target, _ := os.Readlink(proc + "/fd/" + fd.Name()); target != "/dev/fuse" {
+			continue
+		}
+		devices++
+		var pos, flags uint64
+		info := readOutput(proc + "/fdinfo/" + fd.Name())
+		if _, err := fmt.Sscanf(info, "pos: %d\nflags: %o", &pos, &flags); err != nil {
+			t.Fatalf("parsing flags of /dev/fuse descriptor %s: %v\n%s", fd.Name(), err, info)
+		}
+		if flags&syscall.O_CLOEXEC == 0 {
+			t.Errorf("/dev/fuse descriptor %s of blobfuse2 is not close-on-exec", fd.Name())
+		}
+	}
+	if devices == 0 {
+		t.Fatal("blobfuse2 has no /dev/fuse descriptor")
+	}
+}
+
 func TestReadOnlyMountRefreshesFileSize(t *testing.T) {
 	m := mountLoopback(t, false, "--read-only")
 	backendPath := filepath.Join(m.storage, "data")
