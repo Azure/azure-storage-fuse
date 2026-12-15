@@ -160,6 +160,17 @@ func (fc *FileCache) RenameFile(options internal.RenameFileOptions) error {
 	srcEntry.localStale.Store(true)
 	dstEntry.localStale.Store(true)
 
+	// The caller usually got SrcAttr from GetAttr, which reports a local copy's size and time. They aren't storage's
+	// while the copy has changes that aren't uploaded, or whose upload failed, and the next component can keep SrcAttr
+	// as the destination's attributes, as attr_cache does. So pass a copy of storage's attributes, or none, which makes
+	// attr_cache look the destination up again. Look them up even without a local copy, which eviction can have
+	// deleted after the caller's GetAttr. The source's lock keeps its uploads from running meanwhile.
+	options.SrcAttr = nil
+	if attr, err := fc.NextComponent().GetAttr(internal.GetAttrOptions{Name: options.Src}); err == nil {
+		copied := *attr // the next component can change SrcAttr, and keep the attributes that it returns
+		options.SrcAttr = &copied
+	}
+
 	err := fc.NextComponent().RenameFile(options)
 	_, err = fc.validateStorageError(options.Src, err, "RenameFile", false)
 	if err != nil {

@@ -4028,6 +4028,43 @@ func (suite *fileCacheTestSuite) TestLocalAttributesDontChangeStorageAttributes(
 	suite.EqualValues(3, stored.Size, "the attributes that storage returned must not change")
 }
 
+// GetAttr reports a cached file's local size and time, which aren't storage's while the local copy has changes that
+// aren't uploaded, or whose upload failed. RenameFile passes storage's attributes down as SrcAttr instead, because the
+// next component can keep SrcAttr as the destination's attributes, as attr_cache does. It does so also when eviction
+// deleted the local copy after GetAttr.
+func (suite *fileCacheTestSuite) TestRenameFilePassesStorageAttributes() {
+	for _, evicted := range []bool{false, true} {
+		suite.Run(fmt.Sprintf("evicted=%t", evicted), func() {
+			mockCtrl := gomock.NewController(suite.T())
+			defer mockCtrl.Finish()
+			fc, mockComponent, cachePath, cleanup := suite.setupMockFileCacheForFlush(mockCtrl)
+			defer cleanup()
+
+			// Storage has 8 bytes of "src", and its local copy was shortened to 3, whose upload failed.
+			localPath := filepath.Join(cachePath, "src")
+			suite.Require().NoError(os.WriteFile(localPath, []byte("ori"), 0644))
+			stored := &internal.ObjAttr{Path: "src", Name: "src", Size: 8, Mode: 0644}
+			mockComponent.EXPECT().GetAttr(internal.GetAttrOptions{Name: "src"}).Return(stored, nil).AnyTimes()
+			srcAttr, err := fc.GetAttr(internal.GetAttrOptions{Name: "src"}) // as libfuse does before it renames a file
+			suite.Require().NoError(err)
+			suite.Require().EqualValues(3, srcAttr.Size)
+			if evicted {
+				suite.Require().NoError(os.Remove(localPath))
+			}
+
+			var passed *internal.ObjAttr
+			mockComponent.EXPECT().RenameFile(gomock.Any()).DoAndReturn(func(o internal.RenameFileOptions) error {
+				passed = o.SrcAttr
+				return nil
+			})
+			suite.Require().NoError(fc.RenameFile(internal.RenameFileOptions{Src: "src", Dst: "dst", SrcAttr: srcAttr}))
+			suite.Require().NotNil(passed)
+			suite.EqualValues(8, passed.Size, "RenameFile must pass storage's size, not the local copy's")
+			suite.NotSame(stored, passed, "storage changes SrcAttr, so it must not be the attributes that the next component keeps")
+		})
+	}
+}
+
 // DeleteFile, RenameFile and TruncateFile change a file in storage before they change its local copy to match. Until
 // they're done, the local copy is stale, so that GetAttr, ReadDir and StreamDir don't use it.
 func (suite *fileCacheTestSuite) TestLocalCopyStaleWhileStorageChanges() {
@@ -4049,6 +4086,8 @@ func (suite *fileCacheTestSuite) TestLocalCopyStaleWhileStorageChanges() {
 			op:    "RenameFile",
 			stale: []string{"file", "renamed"},
 			block: func(m *internal.MockComponent, wait func() error) {
+				// RenameFile looks the source up in storage before it renames it.
+				m.EXPECT().GetAttr(gomock.Any()).Return(&internal.ObjAttr{Path: "file", Name: "file", Size: 4}, nil).AnyTimes()
 				m.EXPECT().RenameFile(gomock.Any()).DoAndReturn(func(internal.RenameFileOptions) error { return wait() })
 			},
 			run: func(fc *FileCache) error {
