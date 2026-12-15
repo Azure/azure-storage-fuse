@@ -326,6 +326,13 @@ func (fc *FileCache) Chmod(options internal.ChmodOptions) error {
 
 	// Update the file in storage
 	err := fc.NextComponent().Chmod(options)
+	if options.Name == "" {
+		// The mount root is not the private cache directory.
+		if err != nil {
+			log.Err("FileCache::Chmod : failed to change mode of mount root in storage [%s]", err.Error())
+		}
+		return err
+	}
 	deferred, err := fc.validateStorageError(options.Name, err, "Chmod", true)
 	if err != nil {
 		log.Err("FileCache::Chmod : %s failed to change mode [%s]", options.Name, err.Error())
