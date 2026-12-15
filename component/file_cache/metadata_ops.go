@@ -66,7 +66,7 @@ func (fc *FileCache) DeleteFile(options internal.DeleteFileOptions) error {
 		return err
 	}
 
-	err = fc.local.deleteFile(options.Name)
+	err = fc.files.deleteLocalCopy(entry, fc.local)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		log.Err("FileCache::DeleteFile : failed to delete local file %s [%s]", options.Name, err.Error())
 	}
@@ -172,15 +172,23 @@ func (fc *FileCache) RenameFile(options internal.RenameFileOptions) error {
 		// If there was a problem in local rename then delete the destination file
 		// it might happen that dest file was already there and local rename failed
 		// so deleting local dest file ensures next open of that will get the updated file from container
-		err = fc.local.deleteFile(options.Dst)
+		err = fc.files.deleteLocalCopy(dstEntry, fc.local)
 		if err != nil && !errors.Is(err, fs.ErrNotExist) {
 			log.Err("FileCache::RenameFile : failed to delete local file %s [%s]", options.Dst, err.Error())
 		}
 
 		fc.policy.CachePurge(options.Dst)
+	} else {
+		// The local copy has the new name now, and so does what file_cache knows about it: when it was downloaded, and
+		// that storage doesn't have its mode yet. A pending chmod of the destination stays, because a Chmod of the
+		// destination can record one for the renamed copy before this runs.
+		dstEntry.downloadTime = srcEntry.downloadTime
+		if srcEntry.chmodPending.Load() {
+			dstEntry.chmodPending.Store(true)
+		}
 	}
 
-	err = fc.local.deleteFile(options.Src)
+	err = fc.files.deleteLocalCopy(srcEntry, fc.local)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		log.Err("FileCache::RenameFile : failed to delete local file %s [%s]", options.Src, err.Error())
 	}
@@ -281,7 +289,7 @@ func (fc *FileCache) Chmod(options internal.ChmodOptions) error {
 		return err
 	}
 	if deferred {
-		fc.files.setChmodPending(options.Name)
+		fc.files.setChmodPending(options.Name, fc.local)
 	}
 
 	// Update the mode of the file in the local cache

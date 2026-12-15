@@ -1575,6 +1575,13 @@ func chmodPending(fc *FileCache, name string) bool {
 	return ok && v.(*fileEntry).chmodPending.Load()
 }
 
+// downloadTime returns when fc downloaded the named file's local copy, or zero.
+func downloadTime(fc *FileCache, name string) time.Time {
+	entry := fc.files.lock(name)
+	defer fc.files.unlock(entry)
+	return entry.downloadTime
+}
+
 // TestFlushFileConcurrent verifies that concurrent FlushFile calls for the same file
 // are serialized by the per-file lock.
 //
@@ -3602,6 +3609,208 @@ func (suite *fileCacheTestSuite) TestChmodPropagatesStorageIOError() {
 		suite.Require().NoError(statErr)
 		suite.assert.Equal(os.FileMode(0644), info.Mode().Perm(), "%s must not mutate local permissions when storage chmod fails", tc.name)
 	}
+}
+
+// file_cache must not keep state for files that are no longer open or cached.
+func (suite *fileCacheTestSuite) TestFileTableForgetsFilesThatLeaveTheCache() {
+	defer suite.cleanupTest()
+	fc := suite.fileCache
+
+	for i := 0; i < 10; i++ {
+		downloaded := fmt.Sprintf("downloaded%d", i)
+		suite.Require().NoError(os.WriteFile(filepath.Join(suite.fake_storage_path, downloaded), []byte("data"), 0644))
+		h, err := fc.OpenFile(internal.OpenFileOptions{Name: downloaded, Flags: os.O_RDONLY, Mode: 0644})
+		suite.Require().NoError(err)
+		suite.Require().NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: h}))
+
+		created := fmt.Sprintf("created%d", i)
+		h, err = fc.CreateFile(internal.CreateFileOptions{Name: created, Mode: 0644})
+		suite.Require().NoError(err)
+		suite.Require().NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: h}))
+		suite.Require().NoError(fc.RenameFile(internal.RenameFileOptions{Src: created, Dst: created + ".renamed"}))
+		suite.Require().NoError(fc.DeleteFile(internal.DeleteFileOptions{Name: created + ".renamed"}))
+	}
+
+	// With timeout-sec 0, closing a file evicts it in the background. While the purge worker deletes a file it holds
+	// the file's entry, so the table is empty only once the worker is done.
+	suite.EventuallyWithT(func(c *assert.CollectT) {
+		assert.Zero(c, tableSize(fc.files), "entries left")
+	}, 5*time.Second, 10*time.Millisecond)
+}
+
+// A pending chmod belongs to the file: DeleteFile drops it and RenameFile moves it to the new name.
+func (suite *fileCacheTestSuite) TestPendingChmodFollowsFile() {
+	defer suite.cleanupTest()
+	suite.cleanupTest()
+	cfg := fmt.Sprintf("file_cache:\n  path: %s\n  offload-io: true\n  create-empty-file: true\n  timeout-sec: 120\n\nloopbackfs:\n  path: %s",
+		suite.cache_path, suite.fake_storage_path)
+	suite.setupTestHelper(cfg)
+	fc := suite.fileCache
+
+	// The handles aren't dirty with create-empty-file, so closing them doesn't upload or set the mode in storage.
+	for _, name := range []string{"deleted", "renamed"} {
+		h, err := fc.CreateFile(internal.CreateFileOptions{Name: name, Mode: 0600})
+		suite.Require().NoError(err)
+		suite.Require().NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: h}))
+		suite.Require().True(chmodPending(fc, name), name)
+	}
+
+	suite.Require().NoError(fc.DeleteFile(internal.DeleteFileOptions{Name: "deleted"}))
+	suite.False(chmodPending(fc, "deleted"))
+
+	suite.Require().NoError(fc.RenameFile(internal.RenameFileOptions{Src: "renamed", Dst: "renamed.new"}))
+	suite.False(chmodPending(fc, "renamed"))
+	suite.True(chmodPending(fc, "renamed.new"))
+}
+
+// With create-empty-file, closing a created file that wasn't written doesn't upload it, so its mode doesn't reach
+// storage. Evicting the local copy must forget that mode with the copy, and the file's entry with it.
+func (suite *fileCacheTestSuite) TestEvictionForgetsPendingChmod() {
+	defer suite.cleanupTest()
+	suite.cleanupTest()
+	cfg := fmt.Sprintf("file_cache:\n  path: %s\n  offload-io: true\n  create-empty-file: true\n  timeout-sec: 0\n\nloopbackfs:\n  path: %s",
+		suite.cache_path, suite.fake_storage_path)
+	suite.setupTestHelper(cfg)
+	fc := suite.fileCache
+
+	for i := 0; i < 10; i++ {
+		h, err := fc.CreateFile(internal.CreateFileOptions{Name: fmt.Sprintf("touched%d", i), Mode: 0600})
+		suite.Require().NoError(err)
+		suite.Require().NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: h}))
+	}
+
+	// With timeout-sec 0, closing a file evicts it in the background.
+	suite.EventuallyWithT(func(c *assert.CollectT) {
+		assert.Zero(c, tableSize(fc.files), "entries left")
+	}, 5*time.Second, 10*time.Millisecond)
+}
+
+// With refresh-sec, opening a file that another handle is writing must not download it again: that would replace
+// the local copy, and lose what the handle wrote. A file created with create-empty-file has no download time and an
+// empty blob in storage, also when it reuses the name of a file that was downloaded and renamed.
+func (suite *fileCacheTestSuite) TestRefreshSkipsFileWithOpenHandles() {
+	defer suite.cleanupTest()
+	suite.cleanupTest()
+	cfg := fmt.Sprintf("file_cache:\n  path: %s\n  offload-io: true\n  create-empty-file: true\n  timeout-sec: 3600\n  refresh-sec: 3600\n\nloopbackfs:\n  path: %s",
+		suite.cache_path, suite.fake_storage_path)
+	suite.setupTestHelper(cfg)
+	fc := suite.fileCache
+
+	suite.Require().NoError(os.WriteFile(filepath.Join(suite.fake_storage_path, "reused"), []byte("old"), 0644))
+	h, err := fc.OpenFile(internal.OpenFileOptions{Name: "reused", Flags: os.O_RDONLY, Mode: 0644})
+	suite.Require().NoError(err)
+	suite.Require().NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: h}))
+	suite.Require().NoError(fc.RenameFile(internal.RenameFileOptions{Src: "reused", Dst: "moved"}))
+
+	data := []byte("not uploaded yet")
+	for _, name := range []string{"reused", "new"} {
+		writer, err := fc.CreateFile(internal.CreateFileOptions{Name: name, Mode: 0644})
+		suite.Require().NoError(err)
+		_, err = fc.WriteFile(&internal.WriteFileOptions{Handle: writer, Offset: 0, Data: data})
+		suite.Require().NoError(err)
+
+		reader, err := fc.OpenFile(internal.OpenFileOptions{Name: name, Flags: os.O_RDONLY, Mode: 0644})
+		suite.Require().NoError(err)
+		local, err := os.ReadFile(filepath.Join(suite.cache_path, name))
+		suite.Require().NoError(err)
+		suite.Equal(data, local, "%s: the local copy must keep what the open handle wrote", name)
+
+		suite.Require().NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: reader}))
+		suite.Require().NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: writer}))
+	}
+}
+
+// Opening a file that already has open handles doesn't refresh it, so it mustn't ask storage for the file's
+// attributes either: the answer would be ignored, and an error such as EACCES would fail the open.
+func (suite *fileCacheTestSuite) TestRefreshSkipsStorageForFileWithOpenHandles() {
+	mockCtrl := gomock.NewController(suite.T())
+	defer mockCtrl.Finish()
+	fc, _, cachePath, cleanup := suite.setupMockFileCacheForFlush(mockCtrl)
+	defer cleanup()
+	fc.refreshSec = 3600
+
+	// The mock expects no GetAttr, so gomock fails the test if OpenFile asks storage.
+	const name = "file"
+	suite.Require().NoError(os.WriteFile(filepath.Join(cachePath, name), []byte("data"), 0644))
+	addOpenHandle(fc, name)
+	h, err := fc.OpenFile(internal.OpenFileOptions{Name: name, Flags: os.O_RDONLY, Mode: 0644})
+	suite.Require().NoError(err)
+	suite.Require().NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: h}))
+}
+
+// When a download fails, OpenFile deletes the partial local copy with deleteLocalCopy, so that a pending chmod that a
+// Chmod recorded for the copy meanwhile goes away with it, instead of keeping the file's entry.
+func (suite *fileCacheTestSuite) TestFailedDownloadForgetsPendingChmod() {
+	mockCtrl := gomock.NewController(suite.T())
+	defer mockCtrl.Finish()
+	fc, mockComponent, _, cleanup := suite.setupMockFileCacheForFlush(mockCtrl)
+	defer cleanup()
+
+	const name = "file"
+	mockComponent.EXPECT().GetAttr(internal.GetAttrOptions{Name: name}).
+		Return(&internal.ObjAttr{Path: name, Name: name, Size: 8, Mode: 0644}, nil).AnyTimes()
+	mockComponent.EXPECT().CopyToFile(gomock.Any()).DoAndReturn(func(internal.CopyToFileOptions) error {
+		fc.files.setChmodPending(name, fc.local) // as a Chmod of the file during the download does
+		return syscall.EIO
+	})
+
+	_, err := fc.OpenFile(internal.OpenFileOptions{Name: name, Flags: os.O_RDONLY, Mode: 0644})
+	suite.Require().ErrorIs(err, syscall.EIO)
+	suite.Zero(tableSize(fc.files), "a failed download must leave no entry behind")
+}
+
+// When DeleteFile can't delete the local copy, the copy keeps its pending chmod: a handle that is still open uploads
+// the copy to storage again when it's flushed, and storage has to get its mode then.
+func (suite *fileCacheTestSuite) TestDeleteFileKeepsPendingChmodOfRemainingCopy() {
+	defer suite.cleanupTest()
+	suite.cleanupTest()
+	cfg := fmt.Sprintf("file_cache:\n  path: %s\n  offload-io: true\n  create-empty-file: true\n  timeout-sec: 120\n\nloopbackfs:\n  path: %s",
+		suite.cache_path, suite.fake_storage_path)
+	suite.setupTestHelper(cfg)
+	fc := suite.fileCache
+
+	h, err := fc.CreateFile(internal.CreateFileOptions{Name: "kept", Mode: 0600})
+	suite.Require().NoError(err)
+	defer func() { suite.NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: h})) }()
+	suite.Require().True(chmodPending(fc, "kept"))
+
+	// Files can't be deleted from a directory without write permission, unless the process overrides permissions.
+	suite.Require().NoError(os.Chmod(suite.cache_path, 0555))
+	defer func() { suite.NoError(os.Chmod(suite.cache_path, 0755)) }()
+	if probe, err := os.Create(filepath.Join(suite.cache_path, "probe")); err == nil {
+		_ = probe.Close()
+		suite.T().Skip("the process can write to a directory without write permission")
+	}
+
+	suite.Require().NoError(fc.DeleteFile(internal.DeleteFileOptions{Name: "kept"}))
+	suite.FileExists(filepath.Join(suite.cache_path, "kept"))
+	suite.True(chmodPending(fc, "kept"), "the local copy is still there, and so is its pending chmod")
+}
+
+// RenameFile moves what file_cache knows about the local copy along with it: when it was downloaded, which refresh-sec
+// needs, and a pending chmod. A pending chmod of the destination stays, because a Chmod of the destination can record
+// one for the renamed copy before RenameFile moves the source's state.
+func (suite *fileCacheTestSuite) TestRenameFileMovesLocalCopyState() {
+	defer suite.cleanupTest()
+	suite.cleanupTest()
+	cfg := fmt.Sprintf("file_cache:\n  path: %s\n  offload-io: true\n  timeout-sec: 120\n  refresh-sec: 3600\n\nloopbackfs:\n  path: %s",
+		suite.cache_path, suite.fake_storage_path)
+	suite.setupTestHelper(cfg)
+	fc := suite.fileCache
+
+	suite.Require().NoError(os.WriteFile(filepath.Join(suite.fake_storage_path, "src"), []byte("data"), 0644))
+	h, err := fc.OpenFile(internal.OpenFileOptions{Name: "src", Flags: os.O_RDONLY, Mode: 0644})
+	suite.Require().NoError(err)
+	suite.Require().NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: h}))
+	downloaded := downloadTime(fc, "src")
+	suite.Require().False(downloaded.IsZero())
+
+	suite.Require().NoError(os.WriteFile(filepath.Join(suite.cache_path, "dst"), nil, 0600))
+	fc.files.setChmodPending("dst", fc.local)
+
+	suite.Require().NoError(fc.RenameFile(internal.RenameFileOptions{Src: "src", Dst: "dst"}))
+	suite.Equal(downloaded, downloadTime(fc, "dst"))
+	suite.True(chmodPending(fc, "dst"))
 }
 
 // In order for 'go test' to run this suite, we need to create

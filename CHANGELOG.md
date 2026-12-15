@@ -27,6 +27,8 @@ This release includes all changes of [2.5.7-preview.1](https://github.com/Azure/
 - With `file_cache`, a failed local cache deletion no longer changes the file's permissions to `0666` or replaces the original removal error with a chmod error. ([PR #2548](https://github.com/Azure/azure-storage-fuse/pull/2548))
 - Restore `file_cache`'s temporary upload permissions through its cached-file descriptor even when the parent directory becomes inaccessible, and return restoration errors instead of reporting a successful flush. ([PR #2548](https://github.com/Azure/azure-storage-fuse/pull/2548))
 - With the libfuse 2 build (`fuse2` packages), programs that blobfuse2 started, such as `du` for the file cache usage, kept the mount connected. If blobfuse2 exited while one of them ran, file operations on the mount hung instead of failing with `Transport endpoint is not connected`. ([PR #2559](https://github.com/Azure/azure-storage-fuse/pull/2559))
+- With `file_cache`, blobfuse2 kept about 240 bytes of memory, until unmount, for every file that it opened, created, renamed, deleted or evicted: about 2.4 GB for a mount that went through 10 million files. ([PR #2555](https://github.com/Azure/azure-storage-fuse/pull/2555))
+- With `file_cache` and `refresh-sec`, opening a file that another handle was writing could download the file from storage again and replace the local copy, losing what the handle had written but not yet uploaded. This could happen once `refresh-sec` had passed since the file was downloaded, and right away for a file created with `create-empty-file`. Like `timeout-sec`, `refresh-sec` now applies to a file only while it has no open handles. ([PR #2555](https://github.com/Azure/azure-storage-fuse/pull/2555))
 
 **Other Changes**
 

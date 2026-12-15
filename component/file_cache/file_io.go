@@ -126,17 +126,21 @@ func (fc *FileCache) isDownloadRequired(name string, entry *fileEntry) (bool, bo
 		downloadRequired = false
 	}
 
+	// A file with open handles isn't downloaded again, see above: that would replace the local copy that the handles
+	// use, and lose what they wrote. So refresh-sec doesn't apply to it either.
+	refreshDue := fc.refreshSec != 0 && entry.handles == 0 &&
+		time.Since(entry.downloadTime).Seconds() > float64(fc.refreshSec)
+
 	err = nil // reset err variable
 	var attr *internal.ObjAttr
-	if downloadRequired ||
-		(fc.refreshSec != 0 && time.Since(entry.downloadTime).Seconds() > float64(fc.refreshSec)) {
+	if downloadRequired || refreshDue {
 		attr, err = fc.NextComponent().GetAttr(internal.GetAttrOptions{Name: name})
 		if err != nil {
 			log.Err("FileCache::isDownloadRequired : Failed to get attr of %s [%s]", name, err.Error())
 		}
 	}
 
-	if fc.refreshSec != 0 && !downloadRequired && attr != nil && stat != nil {
+	if refreshDue && !downloadRequired && attr != nil && stat != nil {
 		// We decided that based on lmt of file file-cache-timeout has not expired
 		// However, user has configured refresh time then check time has elapsed since last download time of file or not
 		// If so, compare the lmt of file in local cache and once in container and redownload only if lmt of container is latest.
@@ -190,7 +194,7 @@ func (fc *FileCache) OpenFile(options internal.OpenFileOptions) (*handlemap.Hand
 		if fileExists {
 			log.Debug("FileCache::OpenFile : Delete cached file %s", options.Name)
 
-			err := fc.local.deleteFile(options.Name)
+			err := fc.files.deleteLocalCopy(entry, fc.local)
 			if err != nil && !errors.Is(err, fs.ErrNotExist) {
 				log.Err("FileCache::OpenFile : Failed to delete old file %s", options.Name)
 			}
@@ -215,7 +219,7 @@ func (fc *FileCache) OpenFile(options internal.OpenFileOptions) (*handlemap.Hand
 				} else if (currSize + float64(fileSize)) > fc.diskHighWaterMark {
 					log.Err("FileCache::OpenFile : cache size limit reached [%f] failed to open %s", currSize, options.Name)
 					_ = f.Close()
-					if err := fc.local.remove(options.Name); err != nil {
+					if err := fc.files.deleteLocalCopy(entry, fc.local); err != nil {
 						log.Err("FileCache::OpenFile : Failed to remove file %s [%s]", options.Name, err.Error())
 					}
 					return nil, syscall.ENOSPC
@@ -233,7 +237,7 @@ func (fc *FileCache) OpenFile(options internal.OpenFileOptions) (*handlemap.Hand
 				// File was created locally and now download has failed so we need to delete it back from local cache
 				log.Err("FileCache::OpenFile : error downloading file from storage %s [%s]", options.Name, err.Error())
 				_ = f.Close()
-				if err2 := fc.local.remove(options.Name); err2 != nil {
+				if err2 := fc.files.deleteLocalCopy(entry, fc.local); err2 != nil {
 					log.Err("FileCache::OpenFile : Failed to remove file %s [%s]", options.Name, err2.Error())
 				}
 				return nil, err
@@ -347,7 +351,7 @@ func (fc *FileCache) ReleaseFile(options internal.ReleaseFileOptions) error {
 		// Another handle may still use this path, possibly for a new file created after a rename.
 		// In that case, leave deletion to the cache policy, which skips files with open handles.
 		if entry.handles == 0 {
-			err = fc.local.deleteFile(options.Handle.Path)
+			err = fc.files.deleteLocalCopy(entry, fc.local)
 			if err != nil && !errors.Is(err, fs.ErrNotExist) {
 				log.Err("FileCache::releaseFileInternal : failed to delete local file %s [%s]", options.Handle.Path, err.Error())
 			}
