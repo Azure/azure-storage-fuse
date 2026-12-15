@@ -477,6 +477,7 @@ func (suite *utilTestSuite) TestExpandCachePathWithEmptyVariable() {
 	suite.T().Setenv("BLOBFUSE_EMPTY", "")
 	suite.T().Setenv("BLOBFUSE_DOT", ".")
 	base := suite.T().TempDir()
+	suite.T().Setenv("BLOBFUSE_PARENT", base+"/")
 	for _, tc := range []struct {
 		name string
 		path string
@@ -484,6 +485,8 @@ func (suite *utilTestSuite) TestExpandCachePathWithEmptyVariable() {
 	}{
 		{"optional directory", base + "/${BLOBFUSE_EMPTY}/cache", filepath.Join(base, "cache")},
 		{"optional suffix", base + "/cache-$BLOBFUSE_EMPTY", filepath.Join(base, "cache-")},
+		{"expanded parent and fixed leaf", "${BLOBFUSE_PARENT}${BLOBFUSE_EMPTY}cache", filepath.Join(base, "cache")},
+		{"expanded parent and missing leaf", "${BLOBFUSE_PARENT}${BLOBFUSE_EMPTY}", ""},
 		{"missing leaf", base + "/${BLOBFUSE_EMPTY}/", ""},
 		{"missing leaf before dot", base + "/${BLOBFUSE_EMPTY}/.", ""},
 		{"missing leaf before expanded dot", base + "/${BLOBFUSE_EMPTY}/$BLOBFUSE_DOT", ""},
