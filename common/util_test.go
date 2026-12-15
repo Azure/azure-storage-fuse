@@ -454,6 +454,53 @@ func (suite *utilTestSuite) TestDirectoryCleanup() {
 
 }
 
+func (suite *utilTestSuite) TestExpandCachePathRejectsMalformedReferences() {
+	base := suite.T().TempDir()
+	for _, tc := range []struct {
+		name string
+		path string
+	}{
+		{"empty", base + "/${}"},
+		{"unterminated", base + "/${"},
+		{"unterminated with name", base + "/${CACHE_SUBDIR"},
+		{"empty before another component", base + "/${}/cache"},
+	} {
+		suite.Run(tc.name, func() {
+			path, err := ExpandCachePath(tc.path)
+			suite.ErrorIs(err, fs.ErrInvalid)
+			suite.Empty(path)
+		})
+	}
+}
+
+func (suite *utilTestSuite) TestExpandCachePathWithEmptyVariable() {
+	suite.T().Setenv("BLOBFUSE_EMPTY", "")
+	suite.T().Setenv("BLOBFUSE_DOT", ".")
+	base := suite.T().TempDir()
+	for _, tc := range []struct {
+		name string
+		path string
+		want string
+	}{
+		{"optional directory", base + "/${BLOBFUSE_EMPTY}/cache", filepath.Join(base, "cache")},
+		{"optional suffix", base + "/cache-$BLOBFUSE_EMPTY", filepath.Join(base, "cache-")},
+		{"missing leaf", base + "/${BLOBFUSE_EMPTY}/", ""},
+		{"missing leaf before dot", base + "/${BLOBFUSE_EMPTY}/.", ""},
+		{"missing leaf before expanded dot", base + "/${BLOBFUSE_EMPTY}/$BLOBFUSE_DOT", ""},
+		{"loss of relative anchor", "${BLOBFUSE_EMPTY}/cache", ""},
+	} {
+		suite.Run(tc.name, func() {
+			path, err := ExpandCachePath(tc.path)
+			if tc.want == "" {
+				suite.ErrorIs(err, fs.ErrInvalid)
+			} else {
+				suite.Require().NoError(err)
+			}
+			suite.Equal(tc.want, path)
+		})
+	}
+}
+
 func (suite *utilTestSuite) TestOpenCacheRootPermissions() {
 	for _, tc := range []struct {
 		name        string
