@@ -4,8 +4,10 @@
 package common
 
 import (
+	"encoding/base64"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -66,6 +68,17 @@ func (suite *typesTestSuite) TestFindBlocksToModify() {
 	suite.assert.Equal(int64(0), size)
 	suite.assert.True(largerThanFile)
 	suite.assert.True(appendOnly)
+}
+
+func (suite *typesTestSuite) TestGetBlockIDLengths() {
+	for _, length := range []int{1, 6, 7, 8, 9, 16, 64} {
+		suite.Run(strconv.Itoa(length), func() {
+			id := GetBlockID(int64(length))
+			decoded, err := base64.StdEncoding.DecodeString(id)
+			suite.Require().NoError(err)
+			suite.assert.Len(decoded, length)
+		})
+	}
 }
 
 func (suite *typesTestSuite) TestDefaultWorkDir() {

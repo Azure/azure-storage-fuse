@@ -392,6 +392,28 @@ func TestCreateNewBlocksTruncatePartialLastBlock(t *testing.T) {
 	assert.Equal(t, []byte("89\x00\x00"), blockList.BlockList[1].Data)
 }
 
+func TestCreateNewBlocksTruncateShortBlockID(t *testing.T) {
+	_, bb, _ := newFakeBlobStorage(t, []byte("0123456789"))
+	blockList := &common.BlockOffsetList{
+		BlockIdLength: 6,
+		BlockList: []*common.Block{
+			{StartIndex: 0, EndIndex: 8, Id: "MDAwMDAw"},
+			{StartIndex: 8, EndIndex: 10, Id: "MDAwMDAx"},
+		},
+	}
+
+	err := bb.createNewBlocksTruncate(blockList, &internal.TruncateFileOptions{Name: "f", OldSize: 10, NewSize: 20, BlockSize: 8})
+	require.NoError(t, err)
+	require.Len(t, blockList.BlockList, 3)
+	assert.Equal(t, []byte("89\x00\x00\x00\x00\x00\x00"), blockList.BlockList[1].Data)
+	assert.EqualValues(t, 20, blockList.BlockList[2].EndIndex)
+	for _, block := range blockList.BlockList {
+		id, err := base64.StdEncoding.DecodeString(block.Id)
+		require.NoError(t, err)
+		assert.Len(t, id, 6)
+	}
+}
+
 func TestCreateNewBlocksTruncateBlobShrunk(t *testing.T) {
 	// The blob lost its last byte after the block list was fetched, so the existing data of the last block is short
 	_, bb, _ := newFakeBlobStorage(t, []byte("012345678"))
