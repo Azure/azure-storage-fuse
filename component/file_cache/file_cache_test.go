@@ -4065,6 +4065,30 @@ func (suite *fileCacheTestSuite) TestRenameFilePassesStorageAttributes() {
 	}
 }
 
+// While a new file uploads, attr_cache can report that the file doesn't exist after storage has committed it and
+// lists it. StreamDir must not add the local copy of a file that storage listed in the same page.
+func (suite *fileCacheTestSuite) TestStreamDirListsCommittedFileOnce() {
+	mockCtrl := gomock.NewController(suite.T())
+	defer mockCtrl.Finish()
+	fc, mockComponent, cachePath, cleanup := suite.setupMockFileCacheForFlush(mockCtrl)
+	defer cleanup()
+
+	for _, name := range []string{"committed", "local-only"} {
+		suite.Require().NoError(os.WriteFile(filepath.Join(cachePath, name), []byte("data"), 0644))
+	}
+	mockComponent.EXPECT().StreamDir(internal.StreamDirOptions{Name: ""}).
+		Return([]*internal.ObjAttr{{Path: "committed", Name: "committed", Size: 4}}, "", nil)
+	mockComponent.EXPECT().GetAttr(gomock.Any()).Return(nil, syscall.ENOENT).AnyTimes()
+
+	attrs, _, err := fc.StreamDir(internal.StreamDirOptions{Name: ""})
+	suite.Require().NoError(err)
+	var listed []string
+	for _, a := range attrs {
+		listed = append(listed, a.Path)
+	}
+	suite.ElementsMatch([]string{"committed", "local-only"}, listed)
+}
+
 // DeleteFile, RenameFile and TruncateFile change a file in storage before they change its local copy to match. Until
 // they're done, the local copy is stale, so that GetAttr, ReadDir and StreamDir don't use it.
 func (suite *fileCacheTestSuite) TestLocalCopyStaleWhileStorageChanges() {

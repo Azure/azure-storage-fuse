@@ -187,6 +187,9 @@ func (fc *FileCache) StreamDir(options internal.StreamDirOptions) ([]*internal.O
 		dirents, readErr := fc.local.readDir(options.Name)
 
 		if readErr == nil {
+			// The files that storage listed in this page. GetAttr can't tell about these: while a new file uploads,
+			// attr_cache can report that it doesn't exist after storage has already committed and listed it.
+			var listed map[string]struct{}
 			// Enumerate over the results from the local cache and add to attrs
 			for _, entry := range dirents {
 				entryPath := filepath.Join(options.Name, entry.Name())
@@ -194,6 +197,15 @@ func (fc *FileCache) StreamDir(options internal.StreamDirOptions) ([]*internal.O
 				info, statErr := fc.local.stat(entryPath) // Grab local cache attributes
 				// Use the local file unless an operation is downloading, changing or deleting it to match storage
 				if statErr == nil && !info.IsDir() && !fc.files.localStale(entryPath) {
+					if listed == nil {
+						listed = make(map[string]struct{}, len(attrs))
+						for _, attr := range attrs {
+							listed[attr.Path] = struct{}{}
+						}
+					}
+					if _, ok := listed[entryPath]; ok {
+						continue
+					}
 					// This is an overhead for streamdir for now
 					// As list is paginated we have no way to know whether this particular item exists both in local cache
 					// and container or not. So we rely on getAttr to tell if entry was cached then it exists in storage too
