@@ -5,6 +5,7 @@ package file_cache
 
 import (
 	"errors"
+	"fmt"
 	"io/fs"
 	"syscall"
 
@@ -108,7 +109,10 @@ func (fc *FileCache) GetAttr(options internal.GetAttrOptions) (*internal.ObjAttr
 
 	// To cover cases 2 and 3, grab the attributes from the local cache
 	info, err := fc.local.lstat(options.Name)
-	// All directory operations are guaranteed to be synced with storage so they cannot be in a case 2 or 3 state.
+	// A moved directory may still have local descendants with unuploaded data.
+	if !exists && err == nil && info.IsDir() && fc.hasRetainedDescendant(options.Name) {
+		return newObjAttr(options.Name, info), nil
+	}
 	if err == nil && !info.IsDir() {
 		if exists { // Case 3 (file in storage and in local cache) so update the relevant attributes
 			// Use the local copy's size and time unless an operation is downloading, changing or deleting it to match
@@ -153,8 +157,20 @@ func (fc *FileCache) RenameFile(options internal.RenameFileOptions) error {
 	srcEntry := fc.files.lock(options.Src)
 	defer fc.files.unlock(srcEntry)
 
+	retained := srcEntry.failedUpload.Load()
+	if retained && srcEntry.handles > 0 {
+		log.Err("FileCache::RenameFile : %s with unuploaded data is open", options.Src)
+		return fmt.Errorf("%s with unuploaded data is open: %w", options.Src, syscall.EBUSY)
+	}
+
 	dstEntry := fc.files.lock(options.Dst)
-	defer fc.files.unlock(dstEntry)
+	invalidateDst := false
+	defer func() {
+		fc.files.unlock(dstEntry)
+		if invalidateDst {
+			fc.policy.CachePurgeNow(options.Dst)
+		}
+	}()
 
 	// Storage renames the file before the local copies are renamed or deleted.
 	srcEntry.localStale.Store(true)
@@ -175,7 +191,20 @@ func (fc *FileCache) RenameFile(options internal.RenameFileOptions) error {
 	_, err = fc.validateStorageError(options.Src, err, "RenameFile", false)
 	if err != nil {
 		log.Err("FileCache::RenameFile : %s failed to rename file [%s]", options.Src, err.Error())
+		if errors.Is(err, syscall.EBUSY) {
+			// Only the local precheck can guarantee that storage was not called.
+			return fmt.Errorf("storage rename %s to %s returned %v: %w", options.Src, options.Dst, err, syscall.EIO)
+		}
 		return err
+	}
+
+	if retained {
+		if err := fc.relocateRetainedFile(srcEntry, dstEntry); err != nil {
+			invalidateDst = true
+			log.Err("FileCache::RenameFile : failed to move unuploaded file %s to %s [%s]", options.Src, options.Dst, err.Error())
+			return fmt.Errorf("cannot move unuploaded cache file %s to %s: %v: %w", options.Src, options.Dst, err, syscall.EIO)
+		}
+		return nil
 	}
 
 	// in case of git clone multiple rename requests come for which destination files already exist in system
@@ -198,6 +227,7 @@ func (fc *FileCache) RenameFile(options internal.RenameFileOptions) error {
 
 		fc.policy.CachePurge(options.Dst)
 	} else {
+		dstEntry.failedUpload.Store(false)
 		// The local copy has the new name now, and so does what file_cache knows about it: when it was downloaded, and
 		// that storage doesn't have its mode yet. A pending chmod of the destination stays, because a Chmod of the
 		// destination can record one for the renamed copy before this runs.
@@ -222,6 +252,17 @@ func (fc *FileCache) RenameFile(options internal.RenameFileOptions) error {
 		fc.policy.CacheValid(options.Dst)
 	}
 
+	return nil
+}
+
+// relocateRetainedFile moves the only copy of unuploaded edits with both path locks held.
+func (fc *FileCache) relocateRetainedFile(src, dst *fileEntry) error {
+	if err := fc.files.moveRetainedCopy(src, dst, fc.local); err != nil {
+		return err
+	}
+
+	fc.policy.CachePurge(src.name)
+	fc.policy.CacheValid(dst.name)
 	return nil
 }
 

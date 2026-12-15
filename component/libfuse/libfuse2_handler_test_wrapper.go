@@ -998,6 +998,21 @@ func testRenameDirEnametoolong(suite *libfuseTestSuite) {
 	suite.assert.Equal(C.int(-C.ENAMETOOLONG), err)
 }
 
+func testRenameFileBusy(suite *libfuseTestSuite) {
+	defer suite.cleanupTest()
+	srcPath, dstPath := C.CString("/src"), C.CString("/dst")
+	defer C.free(unsafe.Pointer(srcPath))
+	defer C.free(unsafe.Pointer(dstPath))
+
+	srcAttr := &internal.ObjAttr{Name: "src"}
+	suite.mock.EXPECT().GetAttr(internal.GetAttrOptions{Name: "src"}).Return(srcAttr, nil)
+	suite.mock.EXPECT().GetAttr(internal.GetAttrOptions{Name: "dst"}).Return(nil, syscall.ENOENT)
+	suite.mock.EXPECT().RenameFile(internal.RenameFileOptions{Src: "src", Dst: "dst", SrcAttr: srcAttr}).
+		Return(fmt.Errorf("source still open: %w", syscall.EBUSY))
+
+	suite.assert.Equal(C.int(-C.EBUSY), libfuse2_rename(srcPath, dstPath))
+}
+
 func testRenameInvalidPath(suite *libfuseTestSuite) {
 	defer suite.cleanupTest()
 	valid := C.CString("/file")
