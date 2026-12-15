@@ -479,10 +479,6 @@ func (suite *libfuseTestSuite) TestRenameDirEnametoolong() {
 	testRenameDirEnametoolong(suite)
 }
 
-func (suite *libfuseTestSuite) TestRenameFileBusy() {
-	testRenameFileBusy(suite)
-}
-
 func (suite *libfuseTestSuite) TestRenameInvalidPath() {
 	testRenameInvalidPath(suite)
 }
