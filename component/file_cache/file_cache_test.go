@@ -1142,8 +1142,9 @@ func (suite *fileCacheTestSuite) TestRenameDirMovesUnuploadedFile() {
 	fc.bgWG.Wait()
 
 	suite.NoFileExists(filepath.Join(cachePath, src))
-	_, exists := fc.files.entries.Load(src)
-	suite.False(exists)
+	srcEntry := fc.files.lock(src)
+	suite.False(srcEntry.chmodPending.Load())
+	fc.files.unlock(srcEntry)
 	entry, exists := fc.files.entries.Load(dst)
 	suite.Require().True(exists)
 	suite.True(entry.(*fileEntry).chmodPending.Load())

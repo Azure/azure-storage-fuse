@@ -182,9 +182,8 @@ func (t *fileTable) rangeFailedUploads(visit func(name string) bool) {
 }
 
 // deleteLocalCopy deletes the file's local copy with local.deleteFile and, once the copy is gone, forgets what
-// file_cache knew about it: when it was downloaded, and that storage doesn't have its mode yet. It marks the copy
-// stale first, so that GetAttr, ReadDir and StreamDir don't use a copy that is being deleted. The caller must hold
-// the entry's lock.
+// file_cache knew about it, including pending permissions and failed uploads. It marks the copy stale first, so
+// that GetAttr, ReadDir and StreamDir don't use a copy that is being deleted. The caller holds the entry's lock.
 func (t *fileTable) deleteLocalCopy(e *fileEntry, local *localStore) error {
 	e.localStale.Store(true)
 	e.copyMu.Lock()
