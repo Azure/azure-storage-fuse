@@ -1719,7 +1719,14 @@ func (bb *BlockBlob) Write(options *internal.WriteFileOptions) error {
 	// case 1: file consists of no blocks (small file)
 	if fileOffsets.HasNoBlocks() {
 		// get all the data
-		oldData, _ := bb.ReadBuffer(name, 0, 0)
+		oldData, err := bb.ReadBuffer(name, 0, 0)
+		if err != nil {
+			if !errors.Is(err, syscall.ENOENT) {
+				log.Err("BlockBlob::Write : Failed to read existing blob %s [%s]", name, err.Error())
+				return err
+			}
+			oldData = nil
+		}
 		// update the data with the new data
 		// if we're only overwriting existing data
 		if int64(len(oldData)) >= offset+length {
@@ -1727,13 +1734,13 @@ func (bb *BlockBlob) Write(options *internal.WriteFileOptions) error {
 			dataBuffer = &oldData
 			// else appending and/or overwriting
 		} else {
-			// if the file is not empty then we need to combine the data
-			if len(oldData) > 0 {
+			// if the file is not empty or writing at a non-zero offset then we need to combine/pad the data
+			if len(oldData) > 0 || offset > 0 {
 				// new data buffer with the size of old and new data
 				newDataBuffer := make([]byte, offset+length)
 				// copy the old data into it
 				// TODO: better way to do this?
-				if offset != 0 {
+				if offset != 0 && len(oldData) > 0 {
 					copy(newDataBuffer, oldData)
 					oldData = nil
 				}
