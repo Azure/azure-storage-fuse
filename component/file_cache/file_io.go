@@ -27,9 +27,8 @@ func (fc *FileCache) CreateFile(options internal.CreateFileOptions) (*handlemap.
 		return nil, err
 	}
 
-	flock := fc.fileLocks.Get(options.Name)
-	flock.Lock()
-	defer flock.Unlock()
+	entry := fc.files.lock(options.Name)
+	defer fc.files.unlock(entry)
 
 	// createEmptyFile was added to optionally support immutable containers. If customers do not care about immutability they can set this to true.
 	if fc.createEmptyFile {
@@ -54,11 +53,10 @@ func (fc *FileCache) CreateFile(options internal.CreateFileOptions) (*handlemap.
 	}
 	// The user might change permissions WHILE creating the file therefore we need to account for that
 	if options.Mode != common.DefaultFilePermissionBits {
-		fc.missedChmodList.LoadOrStore(options.Name, true)
+		entry.chmodPending.Store(true)
 	}
 
-	// Increment the handle count in this lock item as there is one handle open for this now
-	flock.Inc()
+	entry.handles++
 
 	handle := handlemap.NewHandle(options.Name)
 	handle.UnixFD = uint64(f.Fd())
@@ -79,7 +77,7 @@ func (fc *FileCache) CreateFile(options internal.CreateFileOptions) (*handlemap.
 }
 
 // isDownloadRequired reports whether the file needs to be downloaded to local cache.
-func (fc *FileCache) isDownloadRequired(name string, flock *common.LockMapItem) (bool, bool, *internal.ObjAttr, error) {
+func (fc *FileCache) isDownloadRequired(name string, entry *fileEntry) (bool, bool, *internal.ObjAttr, error) {
 	fileExists := false
 	downloadRequired := false
 	lmt := time.Time{}
@@ -121,7 +119,7 @@ func (fc *FileCache) isDownloadRequired(name string, flock *common.LockMapItem) 
 		downloadRequired = true
 	}
 
-	if fileExists && flock.Count() > 0 {
+	if fileExists && entry.handles > 0 {
 		// file exists in local cache and there is already a handle open for it
 		// In this case we cannot redownload the file from container
 		log.Info("FileCache::isDownloadRequired : Need to re-download %s, but skipping as handle is already open", name)
@@ -131,7 +129,7 @@ func (fc *FileCache) isDownloadRequired(name string, flock *common.LockMapItem) 
 	err = nil // reset err variable
 	var attr *internal.ObjAttr
 	if downloadRequired ||
-		(fc.refreshSec != 0 && time.Since(flock.DownloadTime()).Seconds() > float64(fc.refreshSec)) {
+		(fc.refreshSec != 0 && time.Since(entry.downloadTime).Seconds() > float64(fc.refreshSec)) {
 		attr, err = fc.NextComponent().GetAttr(internal.GetAttrOptions{Name: name})
 		if err != nil {
 			log.Err("FileCache::isDownloadRequired : Failed to get attr of %s [%s]", name, err.Error())
@@ -149,7 +147,7 @@ func (fc *FileCache) isDownloadRequired(name string, flock *common.LockMapItem) 
 			downloadRequired = true
 
 			// As we have decided to continue using old file, we reset the timer to check again after refresh time interval
-			flock.SetDownloadTime()
+			entry.downloadTime = time.Now()
 		} else {
 			log.Info("FileCache::isDownloadRequired : File in container is not latest, skip redownload %s [A-%v : L-%v]", name, attr.Mtime, lmt)
 		}
@@ -170,12 +168,11 @@ func (fc *FileCache) OpenFile(options internal.OpenFileOptions) (*handlemap.Hand
 
 	var f *os.File
 
-	flock := fc.fileLocks.Get(options.Name)
-	flock.Lock()
-	defer flock.Unlock()
+	entry := fc.files.lock(options.Name)
+	defer fc.files.unlock(entry)
 
 	fc.policy.CacheValid(options.Name)
-	downloadRequired, fileExists, attr, err := fc.isDownloadRequired(options.Name, flock)
+	downloadRequired, fileExists, attr, err := fc.isDownloadRequired(options.Name, entry)
 
 	// return err in case of authorization permission mismatch
 	if errors.Is(err, syscall.EACCES) {
@@ -244,7 +241,7 @@ func (fc *FileCache) OpenFile(options internal.OpenFileOptions) (*handlemap.Hand
 		}
 
 		// Update the last download time of this file
-		flock.SetDownloadTime()
+		entry.downloadTime = time.Now()
 
 		log.Debug("FileCache::OpenFile : Download of %s is complete", options.Name)
 		_ = f.Close()
@@ -283,8 +280,7 @@ func (fc *FileCache) OpenFile(options internal.OpenFileOptions) (*handlemap.Hand
 		return nil, err
 	}
 
-	// Increment the handle count in this lock item as there is one handle open for this now
-	flock.Inc()
+	entry.handles++
 
 	handle := handlemap.NewHandle(options.Name)
 	if options.Flags&os.O_TRUNC != 0 {
@@ -323,9 +319,8 @@ func (fc *FileCache) ReleaseFile(options internal.ReleaseFileOptions) error {
 	// Take lock and decrement the handle count for this file.
 	// We need to take lock here to make sure that cache policy does not delete
 	// the file while we are in the middle of closing it and updating handle count.
-	flock := fc.fileLocks.Get(options.Handle.Path)
-	flock.Lock()
-	defer flock.Unlock()
+	entry := fc.files.lock(options.Handle.Path)
+	defer fc.files.unlock(entry)
 
 	f := options.Handle.GetFileObject()
 	if f == nil {
@@ -338,7 +333,7 @@ func (fc *FileCache) ReleaseFile(options internal.ReleaseFileOptions) error {
 		log.Err("FileCache::releaseFileInternal : error closing file %s(%d) [%s]", options.Handle.Path, int(f.Fd()), closeErr.Error())
 	}
 
-	flock.Dec()
+	entry.handles--
 
 	if err != nil {
 		// upload failed, so don't invalidate the local file
@@ -351,7 +346,7 @@ func (fc *FileCache) ReleaseFile(options internal.ReleaseFileOptions) error {
 
 		// Another handle may still use this path, possibly for a new file created after a rename.
 		// In that case, leave deletion to the cache policy, which skips files with open handles.
-		if flock.Count() == 0 {
+		if entry.handles == 0 {
 			err = fc.local.deleteFile(options.Handle.Path)
 			if err != nil && !errors.Is(err, fs.ErrNotExist) {
 				log.Err("FileCache::releaseFileInternal : failed to delete local file %s [%s]", options.Handle.Path, err.Error())
@@ -513,9 +508,8 @@ func (fc *FileCache) FlushFile(options internal.FlushFileOptions) error {
 	// Acquire per-file lock to serialize concurrent upload operations for the same file.
 	// Multiple libfuse_flush calls (from dup'd fds) can arrive in parallel and each would
 	// attempt PutBlock + PutBlockList, causing InvalidBlockList errors on the storage side.
-	flock := fc.fileLocks.Get(options.Handle.Path)
-	flock.Lock()
-	defer flock.Unlock()
+	entry := fc.files.lock(options.Handle.Path)
+	defer fc.files.unlock(entry)
 
 	// Re-check Dirty() after acquiring the lock.
 	// Another goroutine that held the lock before us may have already uploaded the file
@@ -592,7 +586,7 @@ func (fc *FileCache) FlushFile(options internal.FlushFileOptions) error {
 
 	// If chmod was done on the file before it was uploaded to container then setting up mode would have been missed
 	// Such file names are added to this map and here post upload we try to set the mode correctly
-	if _, found := fc.missedChmodList.LoadAndDelete(options.Handle.Path); found {
+	if entry.chmodPending.Swap(false) {
 		// When chmod on container was missed, local file was updated with correct mode
 		// Here take the mode from local cache and update the container accordingly
 		if info, err := fc.local.lstat(options.Handle.Path); err == nil {
