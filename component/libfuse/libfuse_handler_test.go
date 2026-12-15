@@ -367,6 +367,10 @@ func (suite *libfuseTestSuite) TestFlushNativeDirty() {
 	testFlushNativeDirty(suite)
 }
 
+func (suite *libfuseTestSuite) TestFlushCleanHandle() {
+	testFlushCleanHandle(suite)
+}
+
 func (suite *libfuseTestSuite) TestFlushNativeWriteDuringUpload() {
 	testFlushNativeWriteDuringUpload(suite)
 }

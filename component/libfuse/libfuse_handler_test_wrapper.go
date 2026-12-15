@@ -504,8 +504,31 @@ func newNativeFileObject(suite *libfuseTestSuite, name string) (*handlemap.Handl
 	return handle, C.get_native_file_object(fi), fi
 }
 
-// testFlushNativeDirty : flush uploads a file changed by native writes, retries a failed upload, and does not upload
-// the file again once it is uploaded
+func testFlushCleanHandle(suite *libfuseTestSuite) {
+	defer suite.cleanupTest()
+	path := C.CString("/path")
+	defer C.free(unsafe.Pointer(path))
+	handle, _, fi := newNativeFileObject(suite, "path")
+	defer C.release_native_file_object(fi)
+
+	for _, test := range []struct {
+		err error
+		ret C.int
+	}{
+		{nil, 0},
+		{syscall.EIO, -C.EIO},
+		{fmt.Errorf("persistence denied: %w", syscall.EACCES), -C.EACCES},
+		{syscall.ENOENT, -C.ENOENT},
+		{nil, 0},
+	} {
+		suite.Require().False(handle.Dirty())
+		suite.mock.EXPECT().FlushFile(internal.FlushFileOptions{Handle: handle}).Return(test.err)
+		suite.assert.Equal(test.ret, libfuse_flush(path, fi))
+		suite.assert.False(handle.Dirty())
+	}
+}
+
+// testFlushNativeDirty checks native dirty-mark handover and retry after a failed upload.
 func testFlushNativeDirty(suite *libfuseTestSuite) {
 	defer suite.cleanupTest()
 	path := C.CString("/path")
@@ -519,6 +542,7 @@ func testFlushNativeDirty(suite *libfuseTestSuite) {
 		return nil
 	}
 
+	suite.mock.EXPECT().FlushFile(options).Return(nil)
 	suite.assert.Equal(C.int(0), libfuse_flush(path, fi))
 
 	fobj.dirty = 1
@@ -528,6 +552,7 @@ func testFlushNativeDirty(suite *libfuseTestSuite) {
 	suite.mock.EXPECT().FlushFile(options).DoAndReturn(upload)
 	suite.assert.Equal(C.int(0), libfuse_flush(path, fi))
 
+	suite.mock.EXPECT().FlushFile(options).Return(nil)
 	suite.assert.Equal(C.int(0), libfuse_flush(path, fi))
 }
 
@@ -594,7 +619,11 @@ func testFsyncNativeWrite(suite *libfuseTestSuite) {
 		})
 	suite.assert.Equal(C.int(0), libfuse_fsync(path, C.int(0), fi))
 
-	// Nothing changed since the sync, so closing the file uploads nothing
+	suite.mock.EXPECT().FlushFile(internal.FlushFileOptions{Handle: handle}).DoAndReturn(
+		func(options internal.FlushFileOptions) error {
+			suite.assert.False(options.Handle.Dirty(), "close must not mark already synced data dirty")
+			return nil
+		})
 	suite.assert.Equal(C.int(0), libfuse_flush(path, fi))
 	suite.mock.EXPECT().ReleaseFile(internal.ReleaseFileOptions{Handle: handle}).DoAndReturn(
 		func(options internal.ReleaseFileOptions) error {
