@@ -747,6 +747,14 @@ func (suite *mountTestSuite) TestCleanupOnStartRejectsMissingPathVariable() {
 
 	t.Setenv(key, "")
 	require.ErrorContains(t, cleanupCachePath("file_cache", true), key)
+
+	const parentKey = "BLOBFUSE_TEST_CACHE_PARENT"
+	t.Setenv(parentKey, dir+"/")
+	config.Set("file_cache.path", "${"+parentKey+"}${"+key+"}")
+	require.ErrorContains(t, cleanupCachePath("file_cache", true), key)
+	assert.FileExists(t, protected)
+
+	config.Set("file_cache.path", dir+"/${"+key+"}/")
 	require.NoError(t, os.Unsetenv(key))
 	require.ErrorContains(t, cleanupCachePath("file_cache", true), key)
 

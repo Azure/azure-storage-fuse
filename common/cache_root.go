@@ -26,70 +26,69 @@ func ExpandCachePath(path string) (string, error) {
 		}
 		path = home + path[1:]
 	}
-	// Split on literal separators only; os.Expand consumes braced references
-	// as a unit and silently discards them when empty or unterminated.
-	var parts []string
-	start := 0
-	for i := 0; i < len(path); i++ {
-		switch path[i] {
-		case '/':
-			parts = append(parts, path[start:i])
-			start = i + 1
+	// NUL cannot occur in an environment value or a valid path, so it can
+	// mark empty substitutions until we've checked the expanded boundaries.
+	const empty = "\x00"
+	if strings.Contains(path, empty) {
+		return "", fmt.Errorf("cache path contains NUL: %w", fs.ErrInvalid)
+	}
+	// os.Expand silently discards empty or unterminated braced references.
+	for i := 0; i+1 < len(path); i++ {
+		if path[i] != '$' {
+			continue
+		}
+		switch path[i+1] {
+		case '{':
+			end := strings.IndexByte(path[i+2:], '}')
+			if end <= 0 {
+				return "", fmt.Errorf("cache path contains an empty or unterminated environment reference: %w", fs.ErrInvalid)
+			}
+			i += end + 2
 		case '$':
-			if i+1 == len(path) {
-				continue
-			}
-			switch path[i+1] {
-			case '{':
-				end := strings.IndexByte(path[i+2:], '}')
-				if end <= 0 {
-					return "", fmt.Errorf("cache path contains an empty or unterminated environment reference: %w", fs.ErrInvalid)
+			i++
+		}
+	}
+	var unset string
+	var emptyKeys []string
+	expanded := os.Expand(path, func(key string) string {
+		if azureSpecialContainers[key] {
+			return "$" + key
+		}
+		value, ok := os.LookupEnv(key)
+		if !ok && unset == "" {
+			unset = key
+		}
+		if ok && value == "" {
+			emptyKeys = append(emptyKeys, key)
+			return empty
+		}
+		return value
+	})
+	if unset != "" {
+		return "", fmt.Errorf("cache path environment variable %q is unset: %w", unset, fs.ErrInvalid)
+	}
+	path = strings.ReplaceAll(expanded, empty, "")
+	if len(emptyKeys) != 0 {
+		if !filepath.IsAbs(expanded) && filepath.IsAbs(path) {
+			return "", fmt.Errorf("empty cache path environment variable %q would make a relative path absolute: %w", emptyKeys[0], fs.ErrInvalid)
+		}
+		var emptyLeaf string
+		for part := range strings.SplitSeq(expanded, "/") {
+			count := strings.Count(part, empty)
+			switch strings.ReplaceAll(part, empty, "") {
+			case "", ".":
+				if count != 0 {
+					emptyLeaf = emptyKeys[0]
 				}
-				i += end + 2
-			case '$':
-				i++
+			default:
+				emptyLeaf = ""
 			}
+			emptyKeys = emptyKeys[count:]
+		}
+		if emptyLeaf != "" {
+			return "", fmt.Errorf("empty cache path environment variable %q would remove the cache directory name: %w", emptyLeaf, fs.ErrInvalid)
 		}
 	}
-	parts = append(parts, path[start:])
-	var emptyLeaf string
-	for i, part := range parts {
-		var unset, empty string
-		parts[i] = os.Expand(part, func(key string) string {
-			if azureSpecialContainers[key] {
-				return "$" + key
-			}
-			value, ok := os.LookupEnv(key)
-			if !ok {
-				if unset == "" {
-					unset = key
-				}
-			} else if value == "" && empty == "" {
-				empty = key
-			}
-			return value
-		})
-		if unset != "" {
-			return "", fmt.Errorf("cache path environment variable %q is unset: %w", unset, fs.ErrInvalid)
-		}
-		if i == 0 && len(parts) > 1 && parts[i] == "" && empty != "" {
-			return "", fmt.Errorf("empty cache path environment variable %q would make a relative path absolute: %w", empty, fs.ErrInvalid)
-		}
-		// An empty substitution is safe only if this or a later component
-		// still supplies a directory name.
-		switch filepath.Clean(parts[i]) {
-		case ".", "/":
-			if empty != "" {
-				emptyLeaf = empty
-			}
-		default:
-			emptyLeaf = ""
-		}
-	}
-	if emptyLeaf != "" {
-		return "", fmt.Errorf("empty cache path environment variable %q would remove the cache directory name: %w", emptyLeaf, fs.ErrInvalid)
-	}
-	path = strings.Join(parts, "/")
 	if path == "" {
 		return "", fmt.Errorf("cache path is empty: %w", fs.ErrInvalid)
 	}
