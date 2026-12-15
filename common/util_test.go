@@ -287,6 +287,18 @@ func (suite *typesTestSuite) TestDecryptBadKey() {
 	suite.assert.Error(err)
 }
 
+func (suite *typesTestSuite) TestDecryptTruncatedData() {
+	key := []byte("1234567890123456")
+	ciphertext, err := EncryptData([]byte("config: value"), key)
+	suite.Require().NoError(err)
+
+	for length := range len(ciphertext) {
+		data, err := DecryptData(ciphertext[:length:length], key)
+		suite.assert.Error(err, "ciphertext length %d", length)
+		suite.assert.Nil(data, "ciphertext length %d", length)
+	}
+}
+
 func (suite *typesTestSuite) TestEncryptDecrypt() {
 	// Generate a random key
 	key := make([]byte, 16)

@@ -252,6 +252,10 @@ func DecryptData(cipherData []byte, key []byte) ([]byte, error) {
 		return nil, err
 	}
 
+	if len(cipherData) < gcm.NonceSize() {
+		return nil, fmt.Errorf("encrypted data is too short")
+	}
+
 	nonce := cipherData[:gcm.NonceSize()]
 	ciphertext := cipherData[gcm.NonceSize():]
 
