@@ -7,8 +7,10 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 
 	"github.com/Azure/azure-storage-fuse/v2/common"
@@ -111,6 +113,23 @@ func (suite *fileTableTestSuite) TestPendingChmodNeedsLocalCopy() {
 	suite.False(e.chmodPending.Load())
 	t.unlock(e)
 	suite.Zero(tableSize(t), "the entry must go away with the local copy")
+}
+
+// Only a missing local copy skips the pending chmod. After another lstat error the copy may still exist, and without
+// the flag the next upload wouldn't send its mode to storage.
+func (suite *fileTableTestSuite) TestPendingChmodKeptWhenCopyCantBeChecked() {
+	local := &localStore{dir: suite.T().TempDir(), dirPerm: 0755}
+	t := newFileTable()
+
+	// ENAMETOOLONG stands in for errors such as EIO, which a test can't cause.
+	name := strings.Repeat("x", 256)
+	_, err := local.lstat(name)
+	suite.Require().ErrorIs(err, syscall.ENAMETOOLONG)
+
+	t.setChmodPending(name, local)
+	e := t.lock(name)
+	suite.True(e.chmodPending.Load())
+	t.unlock(e)
 }
 
 // Chmod doesn't take the file's lock, so setChmodPending can run while an operation deletes the local copy. Whichever

@@ -4,6 +4,8 @@
 package file_cache
 
 import (
+	"errors"
+	"io/fs"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -105,7 +107,9 @@ func (t *fileTable) deleteLocalCopy(e *fileEntry, local *localStore) error {
 	return err
 }
 
-// setChmodPending records that storage doesn't have the mode of the named file's local copy yet, if the copy exists.
+// setChmodPending records that storage doesn't have the mode of the named file's local copy yet, unless the copy is
+// missing. After another lstat error the copy may still exist, so it records the pending chmod then too: without it,
+// the next upload wouldn't send the mode to storage.
 // It doesn't take the file's lock: a reference keeps the entry in the table, and the entry's copyMu, under which
 // deleteLocalCopy deletes the copy and clears the flag, keeps the copy from being deleted between the check and the
 // flag. So when the copy that Chmod found has been deleted since, no flag is left behind to keep an entry that nothing
@@ -113,7 +117,7 @@ func (t *fileTable) deleteLocalCopy(e *fileEntry, local *localStore) error {
 func (t *fileTable) setChmodPending(name string, local *localStore) {
 	e := t.acquire(name)
 	e.copyMu.Lock()
-	if _, err := local.lstat(name); err == nil {
+	if _, err := local.lstat(name); !errors.Is(err, fs.ErrNotExist) {
 		e.chmodPending.Store(true)
 	}
 	e.copyMu.Unlock()
