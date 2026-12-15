@@ -14,6 +14,7 @@ import (
 	"github.com/Azure/azure-storage-fuse/v2/common"
 	"github.com/Azure/azure-storage-fuse/v2/common/log"
 
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 )
 
@@ -25,7 +26,17 @@ type localStoreTestSuite struct {
 func (suite *localStoreTestSuite) SetupTest() {
 	err := log.SetDefaultLogger("silent", common.LogConfig{Level: common.ELogLevel.LOG_DEBUG()})
 	suite.Require().NoError(err)
-	suite.store = &localStore{dir: suite.T().TempDir(), dirPerm: 0755}
+	suite.store = newTestLocalStore(suite.T())
+}
+
+func newTestLocalStore(t *testing.T) *localStore {
+	t.Helper()
+	dir := t.TempDir()
+	require.NoError(t, os.Chmod(dir, 0700))
+	root, err := common.OpenCacheRoot(dir, false)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, root.Close()) })
+	return &localStore{dir: dir, root: root, dirPerm: 0755}
 }
 
 func (suite *localStoreTestSuite) TestDeleteMissingFile() {
@@ -229,6 +240,32 @@ func (suite *localStoreTestSuite) TestWalkPassesObjectNames() {
 	})
 	suite.NoError(err)
 	suite.Equal([]string{"dir", "dir/sub", "dir/sub/y", "dir/x"}, names)
+}
+
+func (suite *localStoreTestSuite) TestOperationsRejectLinksOutsideStore() {
+	dir := suite.T().TempDir()
+	protected := filepath.Join(dir, "protected")
+	suite.Require().NoError(os.WriteFile(protected, []byte("original"), 0600))
+	suite.Require().NoError(os.Symlink(protected, filepath.Join(suite.store.dir, "leaf")))
+	suite.Require().NoError(os.Symlink(dir, filepath.Join(suite.store.dir, "subdir")))
+
+	for _, name := range []string{"leaf", "subdir/protected"} {
+		_, err := suite.store.createFile(name, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0600)
+		suite.Error(err)
+		_, err = suite.store.openFile(name, os.O_RDONLY, 0)
+		suite.Error(err)
+		suite.Error(suite.store.chmod(name, 0777))
+		suite.Error(suite.store.truncate(name, 0))
+		suite.Error(suite.store.rename(name, "new"))
+	}
+	suite.Error(suite.store.deleteFile("subdir/protected"))
+	suite.NoError(suite.store.deleteFile("leaf"))
+	data, err := os.ReadFile(protected)
+	suite.Require().NoError(err)
+	suite.Equal("original", string(data))
+	info, err := os.Stat(protected)
+	suite.Require().NoError(err)
+	suite.Equal(os.FileMode(0600), info.Mode().Perm())
 }
 
 func TestLocalStoreTestSuite(t *testing.T) {

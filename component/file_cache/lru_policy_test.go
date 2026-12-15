@@ -34,7 +34,8 @@ func (suite *lruPolicyTestSuite) SetupTest() {
 	suite.assert = assert.New(suite.T())
 	suite.cachePath = filepath.Join(suite.T().TempDir(), "file_cache")
 
-	err = os.Mkdir(suite.cachePath, fs.FileMode(0777))
+	suite.Require().NoError(os.Chmod(filepath.Dir(suite.cachePath), 0700))
+	err = os.Mkdir(suite.cachePath, fs.FileMode(0700))
 	suite.assert.NoError(err)
 
 	cfg := cachePolicyConfig{
@@ -51,9 +52,13 @@ func (suite *lruPolicyTestSuite) SetupTest() {
 }
 
 func (suite *lruPolicyTestSuite) setupTestHelper(cfg cachePolicyConfig) {
+	root, err := common.OpenCacheRoot(cfg.local.dir, true)
+	suite.Require().NoError(err)
+	suite.T().Cleanup(func() { suite.NoError(root.Close()) })
+	cfg.local.root = root
 	suite.policy = NewLRUPolicy(cfg).(*lruPolicy)
 
-	err := suite.policy.StartPolicy()
+	err = suite.policy.StartPolicy()
 	suite.assert.NoError(err)
 }
 
@@ -238,7 +243,7 @@ func (suite *lruPolicyTestSuite) TestPurgeRetriesBusyFile() {
 
 	name := filepath.Join("dir", "busy")
 	path := filepath.Join(suite.cachePath, name)
-	suite.Require().NoError(os.Mkdir(filepath.Dir(path), 0777))
+	suite.Require().NoError(os.Mkdir(filepath.Dir(path), 0700))
 	suite.Require().NoError(os.WriteFile(path, []byte("content"), 0600))
 
 	entry := suite.policy.files.lock(name)
