@@ -220,7 +220,7 @@ func (fc *FileCache) OpenFile(options internal.OpenFileOptions) (*handlemap.Hand
 
 		if fileSize > 0 {
 			if fc.diskHighWaterMark != 0 {
-				currSize, err := common.CacheRootUsage(fc.local.root)
+				currSize, err := fc.local.usage()
 				if err != nil {
 					log.Err("FileCache::OpenFile : error getting current usage of cache [%s]", err.Error())
 				} else if (currSize + float64(fileSize)) > fc.diskHighWaterMark {
@@ -440,7 +440,7 @@ func (fc *FileCache) WriteFile(options *internal.WriteFileOptions) (int, error) 
 	}
 
 	if fc.diskHighWaterMark != 0 {
-		currSize, err := common.CacheRootUsage(fc.local.root)
+		currSize, err := fc.local.usage()
 		if err != nil {
 			log.Err("FileCache::WriteFile : error getting current usage of cache [%s]", err.Error())
 		} else if (currSize + float64(len(options.Data))) > fc.diskHighWaterMark {

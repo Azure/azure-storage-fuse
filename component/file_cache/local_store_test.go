@@ -14,6 +14,7 @@ import (
 	"github.com/Azure/azure-storage-fuse/v2/common"
 	"github.com/Azure/azure-storage-fuse/v2/common/log"
 
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 )
 
@@ -25,12 +26,17 @@ type localStoreTestSuite struct {
 func (suite *localStoreTestSuite) SetupTest() {
 	err := log.SetDefaultLogger("silent", common.LogConfig{Level: common.ELogLevel.LOG_DEBUG()})
 	suite.Require().NoError(err)
-	dir := suite.T().TempDir()
-	suite.Require().NoError(os.Chmod(dir, 0700))
+	suite.store = newTestLocalStore(suite.T())
+}
+
+func newTestLocalStore(t *testing.T) *localStore {
+	t.Helper()
+	dir := t.TempDir()
+	require.NoError(t, os.Chmod(dir, 0700))
 	root, err := common.OpenCacheRoot(dir, false)
-	suite.Require().NoError(err)
-	suite.T().Cleanup(func() { suite.NoError(root.Close()) })
-	suite.store = &localStore{dir: dir, root: root, dirPerm: 0755}
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, root.Close()) })
+	return &localStore{dir: dir, root: root, dirPerm: 0755}
 }
 
 func (suite *localStoreTestSuite) TestDeleteMissingFile() {
