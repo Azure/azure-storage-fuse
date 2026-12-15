@@ -601,7 +601,7 @@ func TestWriteNoBlocksReadErrorsAndNonZeroOffset(t *testing.T) {
 
 	t.Run("failed download read does not upload", func(t *testing.T) {
 		_, bb, blob := newFakeBlobStorage(t, []byte("existing"))
-		blob.hangUpNext(1)
+		blob.hangUpNext(100)
 
 		err := bb.Write(&internal.WriteFileOptions{
 			Handle: handlemap.NewHandle("f"),
