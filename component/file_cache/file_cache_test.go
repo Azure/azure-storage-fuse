@@ -3425,8 +3425,7 @@ func (suite *fileCacheTestSuite) TestChmodMountRootReturnsStorageError() {
 	backend.EXPECT().Chmod(options).Return(syscall.ENOENT)
 
 	suite.ErrorIs(fc.Chmod(options), syscall.ENOENT)
-	_, deferred := fc.missedChmodList.Load("")
-	suite.False(deferred)
+	suite.False(chmodPending(fc, ""))
 }
 
 func (suite *fileCacheTestSuite) TestChmodCachedDirPreservesFileIO() {

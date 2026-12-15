@@ -11,7 +11,6 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/Azure/azure-storage-fuse/v2/common"
 	"github.com/Azure/azure-storage-fuse/v2/common/log"
 	"github.com/Azure/azure-storage-fuse/v2/internal"
 	"github.com/Azure/azure-storage-fuse/v2/internal/handlemap"
@@ -258,7 +257,7 @@ func (fc *FileCache) TruncateFile(options internal.TruncateFileOptions) error {
 	}
 
 	if fc.diskHighWaterMark != 0 {
-		currSize, err := common.CacheRootUsage(fc.local.root)
+		currSize, err := fc.local.usage()
 		if err != nil {
 			log.Err("FileCache::TruncateFile : error getting current usage of cache [%s]", err.Error())
 		} else if (currSize + float64(options.NewSize)) > fc.diskHighWaterMark {

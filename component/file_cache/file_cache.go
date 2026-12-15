@@ -166,7 +166,7 @@ func (fc *FileCache) StatFs() (*syscall.Statfs_t, bool, error) {
 		return nil, false, nil
 	}
 
-	usage, _ := common.CacheRootUsage(fc.local.root)
+	usage, _ := fc.local.usage()
 	usage = usage * MB
 
 	available := maxCacheSize - usage

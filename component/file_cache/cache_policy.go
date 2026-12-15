@@ -6,7 +6,6 @@ package file_cache
 import (
 	"fmt"
 
-	"github.com/Azure/azure-storage-fuse/v2/common"
 	"github.com/Azure/azure-storage-fuse/v2/common/log"
 	"github.com/Azure/azure-storage-fuse/v2/internal/stats_manager"
 )
