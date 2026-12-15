@@ -1141,7 +1141,7 @@ func (bb *BlockBlob) ReadInBuffer(name string, offset int64, length int64, data 
 	// Read until the buffer is full or the body ends. io.ReadFull would report a body that ends cleanly before the
 	// buffer is full the same way as one that is cut off, as io.ErrUnexpectedEOF. Only a clean end means the range goes
 	// past the end of the blob. A body that is cut off, even after the retries of the reader, fails the read, whether or
-	// not the response has a Content-Length, which the transport removes when it decompresses a gzip encoded blob.
+	// not the response has a Content-Length (for example, a chunked response from a proxy).
 	// A clean end is io.EOF itself: an error that wraps it, such as from a request for the rest of a cut off body that
 	// fails because the connection closes, is not.
 	dataRead := 0

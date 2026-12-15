@@ -4,6 +4,8 @@
 package azstorage
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -11,7 +13,9 @@ import (
 	"github.com/Azure/azure-storage-fuse/v2/common"
 	"github.com/Azure/azure-storage-fuse/v2/common/config"
 	"github.com/Azure/azure-storage-fuse/v2/common/log"
+	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 )
 
@@ -356,29 +360,80 @@ func (s *configTestSuite) TestOtherFlags() {
 }
 
 func (s *configTestSuite) TestCompressionType() {
-	defer config.ResetConfig()
-	assert := assert.New(s.T())
-	az := &AzStorage{}
-	opt := AzStorageOptions{}
-	opt.AccountName = "abcd"
-	opt.Container = "abcd"
+	for _, tc := range []struct {
+		name       string
+		yamlExtra  string
+		cliArgs    []string
+		expectWarn bool
+	}{
+		{
+			name:       "default omitted",
+			yamlExtra:  "",
+			expectWarn: false,
+		},
+		{
+			name:       "explicit yaml true",
+			yamlExtra:  "  disable-compression: true\n",
+			expectWarn: false,
+		},
+		{
+			name:       "explicit yaml false is ignored with warning",
+			yamlExtra:  "  disable-compression: false\n",
+			expectWarn: true,
+		},
+		{
+			name:       "explicit cli true",
+			cliArgs:    []string{"--disable-compression=true"},
+			expectWarn: false,
+		},
+		{
+			name:       "explicit cli false is ignored with warning",
+			cliArgs:    []string{"--disable-compression=false"},
+			expectWarn: true,
+		},
+	} {
+		s.Run(tc.name, func() {
+			config.ResetConfig()
+			defer config.ResetConfig()
+			t := s.T()
 
-	err := ParseAndValidateConfig(az, opt)
-	assert.NoError(err)
-	assert.False(az.stConfig.disableCompression)
+			disableCompression := config.AddBoolFlag("disable-compression", true, "Disable transport layer compression (deprecated: always enabled; false is ignored).")
+			config.BindPFlag(compName+".disable-compression", disableCompression)
+			if len(tc.cliArgs) > 0 {
+				fs := pflag.NewFlagSet("test", pflag.ContinueOnError)
+				config.AttachToFlagSet(fs)
+				require.NoError(t, fs.Parse(tc.cliArgs))
+			}
 
-	opt.DisableCompression = true
-	config.SetBool(compName+".disable-compression", true)
-	err = ParseAndValidateConfig(az, opt)
-	assert.NoError(err)
-	assert.True(az.stConfig.disableCompression)
+			logPath := filepath.Join(t.TempDir(), "blobfuse2.log")
+			require.NoError(t, log.SetDefaultLogger("base", common.LogConfig{
+				FilePath: logPath,
+				Level:    common.ELogLevel.LOG_WARNING(),
+			}))
+			t.Cleanup(func() {
+				_ = log.SetDefaultLogger("silent", common.LogConfig{Level: common.ELogLevel.LOG_DEBUG()})
+			})
 
-	opt.DisableCompression = false
-	config.SetBool(compName+".disable-compression", false)
-	err = ParseAndValidateConfig(az, opt)
-	assert.NoError(err)
-	assert.False(az.stConfig.disableCompression)
+			cfg := "azstorage:\n  account-name: abcd\n  container: abcd\n  mode: key\n  account-key: dGVzdGtleQ==\n" + tc.yamlExtra
+			require.NoError(t, config.ReadConfigFromReader(strings.NewReader(cfg)))
 
+			var opt AzStorageOptions
+			require.NoError(t, config.UnmarshalKey(compName, &opt))
+
+			az := &AzStorage{}
+			require.NoError(t, ParseAndValidateConfig(az, opt))
+			assert.True(t, az.stConfig.disableCompression)
+
+			require.NoError(t, log.Destroy())
+			logBytes, err := os.ReadFile(logPath)
+			require.NoError(t, err)
+			if tc.expectWarn {
+				assert.Contains(t, string(logBytes), "'disable-compression: false' is deprecated and ignored")
+			} else {
+				assert.NotContains(t, string(logBytes), "'disable-compression: false' is deprecated and ignored")
+			}
+		})
+	}
 }
 
 func (s *configTestSuite) TestSASRefresh() {

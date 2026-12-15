@@ -8,11 +8,15 @@ package azstorage
 
 import (
 	"bytes"
+	"compress/gzip"
 	"encoding/base64"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"syscall"
@@ -23,6 +27,7 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/blockblob"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/container"
 	"github.com/Azure/azure-storage-fuse/v2/common"
+	"github.com/Azure/azure-storage-fuse/v2/common/config"
 	"github.com/Azure/azure-storage-fuse/v2/common/log"
 	"github.com/Azure/azure-storage-fuse/v2/internal"
 	"github.com/Azure/azure-storage-fuse/v2/internal/handlemap"
@@ -35,13 +40,15 @@ import (
 // It also serves a committed block list, set separately from the content so that it can describe
 // a blob that changed after its block list was fetched, and records the uploads it receives.
 type fakeBlob struct {
-	mu        sync.Mutex
-	content   []byte
-	blocks    []int64 // sizes of the committed blocks
-	cutBodies int     // number of next downloads whose body is cut off halfway
-	hangUps   int     // number of downloads after those that the server hangs up on before it responds
-	chunked   bool    // send downloads without a Content-Length, as after the transport decompresses them
-	uploads   []fakeUpload
+	mu              sync.Mutex
+	content         []byte
+	contentEncoding string
+	blocks          []int64 // sizes of the committed blocks
+	cutBodies       int     // number of next downloads whose body is cut off halfway
+	hangUps         int     // number of downloads after those that the server hangs up on before it responds
+	chunked         bool    // send downloads without a Content-Length, as after the transport decompresses them
+	uploads         []fakeUpload
+	acceptEncodings []string
 }
 
 type fakeUpload struct {
@@ -71,6 +78,20 @@ func (f *fakeBlob) setChunked(chunked bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.chunked = chunked
+}
+
+func (f *fakeBlob) setContentEncoding(encoding string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.contentEncoding = encoding
+}
+
+func (f *fakeBlob) takeAcceptEncodings() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	encodings := f.acceptEncodings
+	f.acceptEncodings = nil
+	return encodings
 }
 
 func (f *fakeBlob) hangUpNext(count int) {
@@ -111,8 +132,12 @@ func (f *fakeBlob) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (f *fakeBlob) serveProperties(w http.ResponseWriter) {
 	f.mu.Lock()
 	size := len(f.content)
+	encoding := f.contentEncoding
 	f.mu.Unlock()
 
+	if encoding != "" {
+		w.Header().Set("Content-Encoding", encoding)
+	}
 	w.Header().Set("Content-Length", fmt.Sprintf("%d", size))
 	w.Header().Set("Last-Modified", "Mon, 01 Jan 2024 00:00:00 GMT")
 	w.Header().Set("ETag", `"0x8DEADBEEF"`)
@@ -140,6 +165,8 @@ func (f *fakeBlob) serveBlockList(w http.ResponseWriter) {
 func (f *fakeBlob) serveRange(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	content := f.content
+	encoding := f.contentEncoding
+	f.acceptEncodings = append(f.acceptEncodings, r.Header.Get("Accept-Encoding"))
 	cut := f.cutBodies > 0
 	hangUp := false
 	if cut {
@@ -182,6 +209,9 @@ func (f *fakeBlob) serveRange(w http.ResponseWriter, r *http.Request) {
 	end = min(end, size-1)
 
 	body := content[start : end+1]
+	if encoding != "" {
+		w.Header().Set("Content-Encoding", encoding)
+	}
 	w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, size))
 	if !chunked {
 		w.Header().Set("Content-Length", fmt.Sprintf("%d", len(body)))
@@ -610,6 +640,153 @@ func TestTruncateBlobWithoutBlocksUsingBlockSize(t *testing.T) {
 			commit := uploads[len(tc.staged)]
 			assert.Equal(t, "blocklist", commit.comp)
 			assert.Equal(t, len(tc.staged), bytes.Count(commit.body, []byte("<Latest>")))
+		})
+	}
+}
+
+func paddedGzipMember(t *testing.T, uncompressed []byte, targetLen int) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	_, err := zw.Write(uncompressed)
+	require.NoError(t, err)
+	require.NoError(t, zw.Close())
+
+	compressed := buf.Bytes()
+	padding := targetLen - len(compressed) - 2
+	require.GreaterOrEqual(t, padding, 4)
+
+	out := make([]byte, 0, targetLen)
+	out = append(out, compressed[:10]...)
+	out[3] |= 0x04 // RFC 1952 FEXTRA
+	out = binary.LittleEndian.AppendUint16(out, uint16(padding))
+	out = append(out, 'B', 'F')
+	out = binary.LittleEndian.AppendUint16(out, uint16(padding-4))
+	out = append(out, make([]byte, padding-4)...)
+	out = append(out, compressed[10:]...)
+	require.Len(t, out, targetLen)
+	return out
+}
+
+func TestGzipEncodedBlobReadsReturnConsistentRawBytes(t *testing.T) {
+	require.NoError(t, log.SetDefaultLogger("silent", common.LogConfig{Level: common.ELogLevel.LOG_DEBUG()}))
+	defer config.ResetConfig()
+
+	const (
+		totalSize = 16384
+		halfSize  = totalSize / 2
+	)
+	polyglot := append(
+		paddedGzipMember(t, bytes.Repeat([]byte("A"), totalSize), halfSize),
+		paddedGzipMember(t, bytes.Repeat([]byte("B"), halfSize), halfSize)...,
+	)
+	require.Len(t, polyglot, totalSize)
+
+	var tinyBuf bytes.Buffer
+	zw := gzip.NewWriter(&tinyBuf)
+	_, err := zw.Write([]byte("a\n"))
+	require.NoError(t, err)
+	require.NoError(t, zw.Close())
+	tinyGzip := tinyBuf.Bytes()
+	require.Greater(t, len(tinyGzip), 2)
+
+	// Explicitly set disable-compression: false to verify the deprecated setting is ignored
+	// and the production transport still refuses automatic gzip decompression.
+	cfgYAML := "azstorage:\n  account-name: account\n  container: container\n  mode: key\n  account-key: dGVzdGtleQ==\n  disable-compression: false\n"
+	require.NoError(t, config.ReadConfigFromReader(strings.NewReader(cfgYAML)))
+	var opt AzStorageOptions
+	require.NoError(t, config.UnmarshalKey(compName, &opt))
+	az := &AzStorage{}
+	require.NoError(t, ParseAndValidateConfig(az, opt))
+	az.stConfig.maxRetries = 1
+	az.stConfig.backoffTime = 0
+	az.stConfig.maxRetryDelay = 0
+
+	blob := &fakeBlob{content: polyglot}
+	blob.setContentEncoding("gzip")
+	srv := httptest.NewServer(blob)
+	t.Cleanup(srv.Close)
+
+	svcOpts, err := getAzBlobServiceClientOptions(&az.stConfig)
+	require.NoError(t, err)
+	cli, err := container.NewClientWithNoCredential(srv.URL+"/account/container", &container.ClientOptions{
+		ClientOptions: svcOpts.ClientOptions,
+	})
+	require.NoError(t, err)
+
+	bb := &BlockBlob{}
+	require.NoError(t, bb.Configure(az.stConfig))
+	bb.Container = cli
+
+	dl := &Datalake{}
+	require.NoError(t, dl.Configure(az.stConfig))
+	dl.BlockBlob.Container = cli
+
+	for _, backend := range []struct {
+		name string
+		conn AzConnection
+	}{
+		{name: "BlockBlob", conn: bb},
+		{name: "Datalake", conn: dl},
+	} {
+		t.Run(backend.name, func(t *testing.T) {
+			blob.set(polyglot)
+			_ = blob.takeAcceptEncodings()
+
+			whole := make([]byte, totalSize)
+			n, err := backend.conn.ReadInBuffer("f", 0, totalSize, whole, nil)
+			require.NoError(t, err)
+			assert.Equal(t, totalSize, n)
+			assert.Equal(t, polyglot, whole)
+
+			split := make([]byte, totalSize)
+			n1, err := backend.conn.ReadInBuffer("f", 0, halfSize, split[:halfSize], nil)
+			require.NoError(t, err)
+			n2, err := backend.conn.ReadInBuffer("f", halfSize, halfSize, split[halfSize:], nil)
+			require.NoError(t, err)
+			assert.Equal(t, totalSize, n1+n2)
+			assert.Equal(t, polyglot, split)
+
+			unaligned := make([]byte, 4096)
+			n3, err := backend.conn.ReadInBuffer("f", 4096, 4096, unaligned, nil)
+			require.NoError(t, err)
+			assert.Equal(t, 4096, n3)
+			assert.Equal(t, polyglot[4096:8192], unaligned)
+
+			// A mid-stream disconnect retries at the raw byte offset rather than a decoded offset.
+			blob.cutNextBodies(1)
+			retried := make([]byte, totalSize)
+			n4, err := backend.conn.ReadInBuffer("f", 0, totalSize, retried, nil)
+			require.NoError(t, err)
+			assert.Equal(t, totalSize, n4)
+			assert.Equal(t, polyglot, retried)
+
+			buffered, err := backend.conn.ReadBuffer("f", 0, totalSize)
+			require.NoError(t, err)
+			assert.Equal(t, polyglot, buffered)
+
+			// ReadToFile when decompressed size > compressed size (used by file_cache).
+			polyFile, err := os.Create(filepath.Join(t.TempDir(), "polyglot.gz"))
+			require.NoError(t, err)
+			require.NoError(t, backend.conn.ReadToFile("f", 0, totalSize, polyFile))
+			require.NoError(t, polyFile.Close())
+			gotPolyFile, err := os.ReadFile(polyFile.Name())
+			require.NoError(t, err)
+			assert.Equal(t, polyglot, gotPolyFile)
+
+			// ReadToFile when decompressed size <= compressed size (previously panicked in azblob).
+			blob.set(tinyGzip)
+			tinyFile, err := os.Create(filepath.Join(t.TempDir(), "tiny.gz"))
+			require.NoError(t, err)
+			require.NoError(t, backend.conn.ReadToFile("f", 0, int64(len(tinyGzip)), tinyFile))
+			require.NoError(t, tinyFile.Close())
+			gotTinyFile, err := os.ReadFile(tinyFile.Name())
+			require.NoError(t, err)
+			assert.Equal(t, tinyGzip, gotTinyFile)
+
+			for _, ae := range blob.takeAcceptEncodings() {
+				assert.Empty(t, ae)
+			}
 		})
 	}
 }

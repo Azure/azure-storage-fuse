@@ -600,10 +600,9 @@ func ParseAndReadDynamicConfig(az *AzStorage, opt AzStorageOptions, reload bool)
 		az.stConfig.maxResultsForList = DefaultMaxResultsForList
 	}
 
-	if config.IsSet(compName + ".disable-compression") {
-		az.stConfig.disableCompression = opt.DisableCompression
-	} else {
-		az.stConfig.disableCompression = DisableCompression
+	az.stConfig.disableCompression = true
+	if config.IsSet(compName+".disable-compression") && !opt.DisableCompression {
+		log.Warn("AzStorage::ParseAndReadDynamicConfig : 'disable-compression: false' is deprecated and ignored; transport-layer decompression is always disabled to preserve byte-range integrity.")
 	}
 
 	if config.IsSet(compName + ".honour-acl") {

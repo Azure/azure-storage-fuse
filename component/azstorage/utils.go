@@ -50,7 +50,7 @@ const (
 	TLSHandshakeTimeout    time.Duration = 10 * time.Second
 	ExpectContinueTimeout  time.Duration = 1 * time.Second
 	DisableKeepAlives      bool          = false
-	DisableCompression     bool          = false
+	DisableCompression     bool          = true
 	MaxResponseHeaderBytes int64         = 0
 
 	X_Ms_Range  string = "x-ms-range"
@@ -183,9 +183,11 @@ func newBlobfuse2HttpClient(conf *AzStorageConfig) (*http.Client, error) {
 			TLSHandshakeTimeout:   TLSHandshakeTimeout,
 			ExpectContinueTimeout: ExpectContinueTimeout,
 			DisableKeepAlives:     DisableKeepAlives,
-			// if content-encoding is set in blob then having transport layer compression will
-			// make things ugly and hence user needs to disable this feature through config
-			DisableCompression:     conf.disableCompression,
+			// Always disable automatic HTTP decompression: Azure Storage returns stored
+			// Content-Encoding headers on HTTP 206 byte-range responses while slicing
+			// compressed bytes, and azblob rewrites Range to x-ms-range so net/http
+			// cannot suppress gzip negotiation on ranged reads.
+			DisableCompression:     true,
 			MaxResponseHeaderBytes: MaxResponseHeaderBytes,
 		},
 	}, nil
