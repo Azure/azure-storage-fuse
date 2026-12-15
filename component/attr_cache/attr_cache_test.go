@@ -536,6 +536,20 @@ func (suite *attrCacheTestSuite) TestCreateFile() {
 	assertInvalid(suite, path)
 }
 
+// A file that another client created after a lookup cached it as missing exists, so that libfuse can open it instead
+func (suite *attrCacheTestSuite) TestCreateFileExistingInStorageInvalidatesNegativeEntry() {
+	defer suite.cleanupTest()
+	path := "a"
+	options := internal.CreateFileOptions{Name: path}
+
+	suite.attrCache.lru.cacheNegativeEntry(path)
+	suite.mock.EXPECT().CreateFile(options).Return(nil, syscall.EEXIST)
+
+	_, err := suite.attrCache.CreateFile(options)
+	suite.assert.ErrorIs(err, syscall.EEXIST)
+	assertInvalid(suite, path)
+}
+
 // Tests Delete File
 func (suite *attrCacheTestSuite) TestDeleteFile() {
 	defer suite.cleanupTest()

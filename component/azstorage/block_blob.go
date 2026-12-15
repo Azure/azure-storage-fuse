@@ -260,11 +260,12 @@ func (bb *BlockBlob) SetPrefixPath(path string) error {
 	return nil
 }
 
-// CreateFile : Create a new file in the container/virtual directory
+// CreateFile : Create a new file in the container/virtual directory. It fails with EEXIST if a blob of the name exists,
+// so that it does not replace a blob that another client created after a lookup found no file.
 func (bb *BlockBlob) CreateFile(name string, mode os.FileMode) error {
 	log.Trace("BlockBlob::CreateFile : name %s", name)
-	var data []byte
-	return bb.WriteFromBuffer(name, nil, data)
+	_, err := bb.createFileIfAbsent(name)
+	return err
 }
 
 func (bb *BlockBlob) createFileIfAbsent(name string) (*azcore.ETag, error) {

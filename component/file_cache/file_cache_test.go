@@ -2521,6 +2521,27 @@ func (suite *fileCacheTestSuite) TestLateFsyncedReleaseKeepsReusedFile() {
 	}
 }
 
+func (suite *fileCacheTestSuite) TestDiscardReleaseKeepsReusedFile() {
+	defer suite.cleanupTest()
+	suite.setupTestHelper(fmt.Sprintf("file_cache:\n  path: %s\n  timeout-sec: 120\n\nloopbackfs:\n  path: %s",
+		suite.cache_path, suite.fake_storage_path))
+	const name = "aborted"
+	suite.Require().NoError(os.WriteFile(filepath.Join(suite.fake_storage_path, name), []byte("original"), 0600))
+	handle, err := suite.fileCache.OpenFile(internal.OpenFileOptions{Name: name, Flags: os.O_RDWR | os.O_TRUNC, Mode: 0600})
+	suite.Require().NoError(err)
+
+	cachedPath := filepath.Join(suite.cache_path, name)
+	suite.Require().NoError(os.Rename(cachedPath, cachedPath+"-old"))
+	suite.Require().NoError(os.WriteFile(cachedPath, []byte("replacement"), 0600))
+	handle.Flags.Clear(handlemap.HandleFlagDirty)
+	handle.Flags.Set(handlemap.HandleFlagDiscard)
+	suite.Require().NoError(suite.fileCache.ReleaseFile(internal.ReleaseFileOptions{Handle: handle}))
+
+	data, err := os.ReadFile(cachedPath)
+	suite.Require().NoError(err)
+	suite.Equal("replacement", string(data))
+}
+
 func (suite *fileCacheTestSuite) TestConcurrentCloseRenamePurge() {
 	defer suite.cleanupTest()
 

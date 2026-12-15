@@ -241,6 +241,17 @@ func TestDatalakeCreateFileDoesNotOverwriteExistingBlob(t *testing.T) {
 	assert.Equal(t, `"existing"`, state.etag)
 }
 
+func TestBlockBlobCreateFileDoesNotOverwriteExistingBlob(t *testing.T) {
+	state := &createFileStorage{exists: true, etag: `"existing"`}
+	dl := newDatalakeCreateTest(t, state, "")
+
+	err := dl.BlockBlob.CreateFile("path", 0600)
+
+	require.ErrorIs(t, err, syscall.EEXIST)
+	assert.Equal(t, []string{http.MethodPut}, state.requests)
+	assert.Equal(t, `"existing"`, state.etag)
+}
+
 func TestDatalakeCreateFileDoesNotDeleteReplacement(t *testing.T) {
 	state := &createFileStorage{permissionFailure: true, replaceOnFailure: true}
 	dl := newDatalakeCreateTest(t, state, "")

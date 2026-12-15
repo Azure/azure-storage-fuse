@@ -321,7 +321,8 @@ func (ac *AttrCache) CreateFile(options internal.CreateFileOptions) (*handlemap.
 	log.Trace("AttrCache::CreateFile : %s", options.Name)
 	h, err := ac.NextComponent().CreateFile(options)
 
-	if err == nil {
+	// A file that exists in storage is not missing either, whatever the cache holds for it.
+	if err == nil || errors.Is(err, os.ErrExist) {
 		ac.lru.invalidatePath(options.Name)
 	}
 

@@ -681,7 +681,14 @@ func newFileHandle(handle *handlemap.Handle, fi *C.fuse_file_info_t) bool {
 
 // abandonFileHandle releases a file that was opened or created, but could not be handed to libfuse. libfuse does not
 // release a file whose open failed.
-func abandonFileHandle(handle *handlemap.Handle) {
+// discardDirty prevents upload and requests cache invalidation for an unexposed truncation.
+func abandonFileHandle(handle *handlemap.Handle, discardDirty bool) {
+	if discardDirty {
+		handle.Lock()
+		handle.Flags.Clear(handlemap.HandleFlagDirty)
+		handle.Flags.Set(handlemap.HandleFlagDiscard)
+		handle.Unlock()
+	}
 	if err := fuseFS.NextComponent().ReleaseFile(internal.ReleaseFileOptions{Handle: handle}); err != nil {
 		log.Err("Libfuse::abandonFileHandle : error closing file %s, handle: %d [%s]", handle.Path, handle.ID, err.Error())
 	}
@@ -714,6 +721,13 @@ func libfuse_create(path *C.char, mode C.mode_t, fi *C.fuse_file_info_t) C.int {
 
 	handle, err := fuseFS.NextComponent().CreateFile(internal.CreateFileOptions{Name: name, Mode: fs.FileMode(mode)})
 	if err != nil {
+		// The file exists in storage although the kernel found none, for example because another client created it
+		// after the lookup. Unless the caller asked for O_EXCL, open the existing file instead, as open(2) does.
+		if errnoOf(err, syscall.EEXIST) == syscall.EEXIST && fi.flags&C.O_EXCL == 0 {
+			log.Info("Libfuse::libfuse_create : %s exists, opening it", name)
+			fi.flags &^= C.O_CREAT | C.O_NOCTTY
+			return openFile(path, fi, true)
+		}
 		log.Err("Libfuse::libfuse_create : Failed to create %s [%s]", name, err.Error())
 		return -C.int(errnoOf(err, syscall.EEXIST, syscall.EACCES, syscall.EINVAL))
 	}
@@ -721,7 +735,7 @@ func libfuse_create(path *C.char, mode C.mode_t, fi *C.fuse_file_info_t) C.int {
 	handlemap.Add(handle)
 	if !newFileHandle(handle, fi) {
 		log.Err("Libfuse::libfuse_create : Failed to allocate the file handle of %s", name)
-		abandonFileHandle(handle)
+		abandonFileHandle(handle, false)
 		return -C.ENOMEM
 	}
 	log.Trace("Libfuse::libfuse_create : %s, handle %d", name, handle.ID)
@@ -739,6 +753,10 @@ func libfuse_create(path *C.char, mode C.mode_t, fi *C.fuse_file_info_t) C.int {
 //
 //export libfuse_open
 func libfuse_open(path *C.char, fi *C.fuse_file_info_t) C.int {
+	return openFile(path, fi, false)
+}
+
+func openFile(path *C.char, fi *C.fuse_file_info_t, createFallback bool) C.int {
 	name := trimFusePath(path)
 	log.Trace("Libfuse::libfuse_open : %s", name)
 	if !common.IsValidObjectName(name) {
@@ -778,6 +796,19 @@ func libfuse_open(path *C.char, fi *C.fuse_file_info_t) C.int {
 		}
 	}
 
+	if createFallback {
+		attr, err := fuseFS.NextComponent().GetAttr(internal.GetAttrOptions{Name: name})
+		if err != nil || attr == nil {
+			log.Err("Libfuse::libfuse_open : Failed to get attributes of %s after create [%v]", name, err)
+			return -C.int(errnoOf(err, syscall.ENOENT, syscall.EACCES, syscall.EINVAL))
+		}
+		if attr.IsDir() || attr.IsSymlink() {
+			log.Err("Libfuse::libfuse_open : Cannot reopen non-regular file %s after create", name)
+			return -C.EEXIST
+		}
+	}
+
+	truncateOnCreate := createFallback && fi.flags&C.O_TRUNC != 0
 	handle, err := fuseFS.NextComponent().OpenFile(
 		internal.OpenFileOptions{
 			Name:  name,
@@ -793,8 +824,19 @@ func libfuse_open(path *C.char, fi *C.fuse_file_info_t) C.int {
 	handlemap.Add(handle)
 	if !newFileHandle(handle, fi) {
 		log.Err("Libfuse::libfuse_open : Failed to allocate the file handle of %s", name)
-		abandonFileHandle(handle)
+		abandonFileHandle(handle, truncateOnCreate)
 		return -C.ENOMEM
+	}
+	if truncateOnCreate {
+		// Check the open first, but make truncation visible before libfuse's post-create GetAttr.
+		err := fuseFS.NextComponent().TruncateFile(internal.TruncateFileOptions{Name: name, OldSize: -1, NewSize: 0})
+		if err != nil {
+			log.Err("Libfuse::libfuse_open : Failed to truncate %s after create [%s]", name, err.Error())
+			C.release_native_file_object(fi)
+			fi.fh = 0
+			abandonFileHandle(handle, true)
+			return -C.int(errnoOf(err, syscall.ENOENT, syscall.EACCES, syscall.EINVAL))
+		}
 	}
 	log.Trace("Libfuse::libfuse_open : %s, handle %d", name, handle.ID)
 
