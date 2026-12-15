@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime/pprof"
 	"strconv"
 	"strings"
 	"testing"
@@ -1291,6 +1292,42 @@ func (suite *mountTestSuite) TestDynamicProfilerServerStartsAndStopsCleanly() {
 	if resp != nil {
 		_ = resp.Body.Close()
 	}
+}
+
+func TestCPUProfileAndMemProfileErrorGuards(t *testing.T) {
+	t.Run("failed CPU profile file creation skips profiling", func(t *testing.T) {
+		invalidPath := filepath.Join(t.TempDir(), "missing", "cpu.prof")
+		stop := startCPUProfile(invalidPath)
+		stop()
+
+		require.NoError(t, pprof.StartCPUProfile(io.Discard))
+		pprof.StopCPUProfile()
+
+		_, err := os.Stat(invalidPath)
+		assert.ErrorIs(t, err, os.ErrNotExist)
+	})
+
+	t.Run("failed heap profile file creation skips profiling", func(t *testing.T) {
+		invalidPath := filepath.Join(t.TempDir(), "missing", "mem.prof")
+		assert.NotPanics(t, func() {
+			writeMemProfile(invalidPath)
+		})
+
+		_, err := os.Stat(invalidPath)
+		assert.ErrorIs(t, err, os.ErrNotExist)
+	})
+
+	t.Run("rejected StartCPUProfile leaves existing session running", func(t *testing.T) {
+		require.NoError(t, pprof.StartCPUProfile(io.Discard))
+		defer pprof.StopCPUProfile()
+
+		secondPath := filepath.Join(t.TempDir(), "second.prof")
+		stop := startCPUProfile(secondPath)
+		stop()
+
+		err := pprof.StartCPUProfile(io.Discard)
+		require.Error(t, err)
+	})
 }
 
 func TestMountCommand(t *testing.T) {
