@@ -276,15 +276,16 @@ func (fc *FileCache) GetPolicyConfig(conf FileCacheOptions) cachePolicyConfig {
 	}
 
 	return cachePolicyConfig{
-		local:         fc.local,
-		maxEviction:   conf.MaxEviction,
-		highThreshold: float64(conf.HighThreshold),
-		lowThreshold:  float64(conf.LowThreshold),
-		cacheTimeout:  uint32(fc.cacheTimeout),
-		maxSizeMB:     fc.maxCacheSizeMB,
-		fileLocks:     fc.fileLocks,
-		policyTrace:   conf.EnablePolicyTrace,
-		statsFn:       fc.updateStats,
+		local:           fc.local,
+		maxEviction:     conf.MaxEviction,
+		highThreshold:   float64(conf.HighThreshold),
+		lowThreshold:    float64(conf.LowThreshold),
+		cacheTimeout:    uint32(fc.cacheTimeout),
+		maxSizeMB:       fc.maxCacheSizeMB,
+		fileLocks:       fc.fileLocks,
+		hasFailedUpload: fc.hasFailedUpload,
+		policyTrace:     conf.EnablePolicyTrace,
+		statsFn:         fc.updateStats,
 	}
 }
 

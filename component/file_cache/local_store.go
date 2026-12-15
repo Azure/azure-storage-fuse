@@ -132,6 +132,14 @@ func (s *localStore) rename(src, dst string) error {
 	return os.Rename(s.path(src), s.path(dst))
 }
 
+func (s *localStore) renameWithParents(src, dst string) error {
+	to := s.path(dst)
+	if err := os.MkdirAll(filepath.Dir(to), s.dirPerm); err != nil {
+		return err
+	}
+	return os.Rename(s.path(src), to)
+}
+
 // remove deletes the named file or empty directory.
 func (s *localStore) remove(name string) error {
 	return os.Remove(s.path(name))
