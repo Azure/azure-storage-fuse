@@ -51,6 +51,7 @@ func (fc *FileCache) CreateFile(options internal.CreateFileOptions) (*handlemap.
 		log.Err("FileCache::CreateFile : error creating local file %s [%s]", options.Name, err.Error())
 		return nil, err
 	}
+	entry.failedUpload.Store(false)
 	// The user might change permissions WHILE creating the file therefore we need to account for that
 	if options.Mode != common.DefaultFilePermissionBits {
 		entry.chmodPending.Store(true)
@@ -118,7 +119,10 @@ func (fc *FileCache) isDownloadRequired(name string, entry *fileEntry) (download
 		downloadRequired = true
 	}
 
-	if fileExists && len(entry.handles) > 0 {
+	retainLocal := fileExists && entry.failedUpload.Load()
+	if retainLocal {
+		downloadRequired = false
+	} else if fileExists && len(entry.handles) > 0 {
 		// file exists in local cache and there is already a handle open for it
 		// In this case we cannot redownload the file from container
 		log.Info("FileCache::isDownloadRequired : Need to re-download %s, but skipping as handle is already open", name)
@@ -127,7 +131,7 @@ func (fc *FileCache) isDownloadRequired(name string, entry *fileEntry) (download
 
 	// A file with open handles isn't downloaded again, see above: that would replace the local copy that the handles
 	// use, and lose what they wrote. So refresh-sec doesn't apply to it either.
-	refreshDue := fc.refreshSec != 0 && len(entry.handles) == 0 &&
+	refreshDue := fc.refreshSec != 0 && len(entry.handles) == 0 && !retainLocal &&
 		time.Since(entry.downloadTime).Seconds() > float64(fc.refreshSec)
 
 	err = nil // reset err variable
@@ -432,7 +436,7 @@ func (fc *FileCache) ReleaseFile(options internal.ReleaseFileOptions) error {
 
 		// Another handle may still have the local copy open. In that case, leave deletion to the cache policy, which
 		// skips files with open handles.
-		if len(entry.handles) == 0 {
+		if len(entry.handles) == 0 && !entry.failedUpload.Load() {
 			err = fc.files.deleteLocalCopy(entry, fc.local)
 			if err != nil && !errors.Is(err, fs.ErrNotExist) {
 				log.Err("FileCache::releaseFileInternal : failed to delete local file %s [%s]", name, err.Error())
@@ -630,6 +634,7 @@ func (fc *FileCache) FlushFile(options internal.FlushFileOptions) error {
 	}
 
 	if err := flushWrites(f, name); err != nil {
+		entry.failedUpload.Store(true)
 		return err
 	}
 
@@ -644,9 +649,12 @@ func (fc *FileCache) FlushFile(options internal.FlushFileOptions) error {
 	defer options.Handle.Flags.Clear(handlemap.HandleFlagFlushing)
 
 	if err := fc.upload(entry, name, f); err != nil {
+		// lockOpen resolved the handle's current entry, even if the local path can't be stat'ed.
+		entry.failedUpload.Store(true)
 		options.Handle.Flags.Set(handlemap.HandleFlagDirty) // the next flush or close retries the upload
 		return err
 	}
+	entry.failedUpload.Store(false)
 
 	fc.applyPendingChmod(entry, name)
 	return nil

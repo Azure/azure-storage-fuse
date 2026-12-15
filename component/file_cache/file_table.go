@@ -44,6 +44,9 @@ type fileEntry struct {
 	// storage when the mode was set. FlushFile sets the local copy's mode in storage after the next upload, so the
 	// flag goes away with the copy.
 	chmodPending atomic.Bool
+
+	// Written under mu; directory scans read it without taking individual file locks.
+	failedUpload atomic.Bool
 }
 
 // openFile is what file_cache keeps for an open handle: the name of the file whose local copy the handle has open.
@@ -99,8 +102,7 @@ func (e *fileEntry) dropHandles() {
 
 // fileTable holds the entries of the files that file_cache works on, by object name. A file keeps its entry while
 // an operation holds or waits for its lock, while it has open handles, while it's cached, and while its local copy
-// has a download time, which refresh-sec needs, or a mode that storage doesn't have yet. unlock removes the entry when
-// none of these holds anymore.
+// has a download time, pending permissions, or retained data from a failed upload.
 type fileTable struct {
 	mu      sync.Mutex // serializes adding and removing entries, changing their refs, and changing the cached files
 	entries sync.Map   // object name -> *fileEntry; localStale reads it without mu
@@ -172,6 +174,13 @@ func (t *fileTable) localStale(name string) bool {
 	return ok && v.(*fileEntry).localStale.Load()
 }
 
+// rangeFailedUploads visits retained files until visit returns false.
+func (t *fileTable) rangeFailedUploads(visit func(name string) bool) {
+	t.entries.Range(func(key, value any) bool {
+		return !value.(*fileEntry).failedUpload.Load() || visit(key.(string))
+	})
+}
+
 // deleteLocalCopy deletes the file's local copy with local.deleteFile and, once the copy is gone, forgets what
 // file_cache knew about it: when it was downloaded, and that storage doesn't have its mode yet. It marks the copy
 // stale first, so that GetAttr, ReadDir and StreamDir don't use a copy that is being deleted. The caller must hold
@@ -184,8 +193,33 @@ func (t *fileTable) deleteLocalCopy(e *fileEntry, local *localStore) error {
 	if err == nil {
 		e.downloadTime = time.Time{}
 		e.chmodPending.Store(false)
+		e.failedUpload.Store(false)
 	}
 	return err
+}
+
+// moveRetainedCopy transfers the state of a retained copy only after it moves on disk.
+// The caller holds both entries' locks.
+func (t *fileTable) moveRetainedCopy(src, dst *fileEntry, local *localStore) error {
+	src.localStale.Store(true)
+	dst.localStale.Store(true)
+	src.copyMu.Lock()
+	defer src.copyMu.Unlock()
+	dst.copyMu.Lock()
+	defer dst.copyMu.Unlock()
+
+	if err := local.rename(src.name, dst.name); err != nil {
+		return err
+	}
+
+	dst.dropHandles()
+	dst.moveHandles(src)
+	dst.downloadTime = src.downloadTime
+	src.downloadTime = time.Time{}
+	dst.chmodPending.Store(src.chmodPending.Swap(false))
+	dst.failedUpload.Store(true)
+	src.failedUpload.Store(false)
+	return nil
 }
 
 // setChmodPending records that storage doesn't have the mode of the named file's local copy yet, unless the copy is
@@ -241,7 +275,8 @@ func (t *fileTable) release(e *fileEntry) {
 // entry anymore. t.mu must be held.
 func (t *fileTable) removeIfUnneeded(e *fileEntry) {
 	// Without references, only the caller can hold the entry's lock, so its fields can be read here.
-	if e.refs == 0 && e.cached == nil && len(e.handles) == 0 && e.downloadTime.IsZero() && !e.chmodPending.Load() {
+	if e.refs == 0 && e.cached == nil && len(e.handles) == 0 && e.downloadTime.IsZero() &&
+		!e.chmodPending.Load() && !e.failedUpload.Load() {
 		t.entries.Delete(e.name)
 	}
 }

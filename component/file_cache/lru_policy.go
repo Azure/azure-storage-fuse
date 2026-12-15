@@ -147,6 +147,13 @@ func (p *lruPolicy) CachePurge(name string) {
 	p.queuePurge(name)
 }
 
+func (p *lruPolicy) CachePurgeNow(name string) {
+	p.files.uncache(name)
+	if !p.deleteItem(name) {
+		p.queuePurge(name)
+	}
+}
+
 func (p *lruPolicy) queuePurge(name string) {
 	p.purgeLock.Lock()
 	p.purgePending[name] = struct{}{}
@@ -304,14 +311,13 @@ func (p *lruPolicy) deleteItem(name string) bool {
 		return true
 	}
 
-	// Check if there are any open handles to this file or not
-	if len(entry.handles) > 0 {
-		log.Warn("lruPolicy::DeleteItem : File in use %s", name)
+	// A failed upload can leave the only copy on disk even after the last handle closes.
+	if len(entry.handles) > 0 || entry.failedUpload.Load() {
+		log.Debug("lruPolicy::DeleteItem : Keeping open or unuploaded file %s", name)
 		p.CacheValid(name)
 		return true
 	}
 
-	// There are no open handles for this file so its safe to remove this
 	err := p.files.deleteLocalCopy(entry, p.local)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		log.Err("lruPolicy::DeleteItem : failed to delete local file %s [%s]", name, err.Error())
