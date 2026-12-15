@@ -18,12 +18,16 @@ import (
 
 type flushFileConn struct {
 	AzConnection
-	calls int
-	err   error
+	calls     int
+	path      string
+	blockList *common.BlockOffsetList
+	err       error
 }
 
-func (f *flushFileConn) StageAndCommit(_ string, _ *common.BlockOffsetList) error {
+func (f *flushFileConn) StageAndCommit(path string, blockList *common.BlockOffsetList) error {
 	f.calls++
+	f.path = path
+	f.blockList = blockList
 	return f.err
 }
 
@@ -54,6 +58,42 @@ func (s *flushFileTestSuite) TestDirtyHandleStillCommitsAndReportsErrors() {
 		err := az.FlushFile(internal.FlushFileOptions{Handle: handle})
 		s.assert.ErrorIs(err, commitErr)
 		s.assert.Equal(1, conn.calls)
+	}
+}
+
+func (s *flushFileTestSuite) TestCachedChangesWithoutHandleDirty() {
+	for _, test := range []struct {
+		name        string
+		listChanged bool
+	}{
+		{name: "dirty block"},
+		{name: "modified block list", listChanged: true},
+	} {
+		s.Run(test.name, func() {
+			check := assert.New(s.T())
+			for _, commitErr := range []error{nil, syscall.EIO} {
+				conn := &flushFileConn{err: commitErr}
+				az := &AzStorage{storage: conn}
+				handle := handlemap.NewHandle("file")
+				blockList := &common.BlockOffsetList{
+					BlockList: []*common.Block{{Id: "block", EndIndex: 4, Data: []byte("data")}},
+				}
+				if test.listChanged {
+					blockList.Flags.Set(common.BlobFlagBlockListModified)
+				} else {
+					blockList.BlockList[0].Flags.Set(common.DirtyBlock)
+				}
+				handle.CacheObj = &handlemap.Cache{BlockOffsetList: blockList}
+				s.Require().False(handle.Dirty())
+
+				err := az.FlushFile(internal.FlushFileOptions{Handle: handle})
+				check.ErrorIs(err, commitErr)
+				check.Equal(1, conn.calls)
+				check.Equal(handle.Path, conn.path)
+				check.Same(blockList, conn.blockList)
+				check.False(handle.Dirty())
+			}
+		})
 	}
 }
 
