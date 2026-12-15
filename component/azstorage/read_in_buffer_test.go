@@ -47,6 +47,8 @@ type fakeBlob struct {
 	cutBodies       int     // number of next downloads whose body is cut off halfway
 	hangUps         int     // number of downloads after those that the server hangs up on before it responds
 	chunked         bool    // send downloads without a Content-Length, as after the transport decompresses them
+	headStatus      int     // if non-zero, status code returned by HEAD
+	getNotFound     bool    // if true, GET returns 404 BlobNotFound
 	uploads         []fakeUpload
 	acceptEncodings []string
 }
@@ -78,6 +80,18 @@ func (f *fakeBlob) setChunked(chunked bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.chunked = chunked
+}
+
+func (f *fakeBlob) setHeadStatus(status int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.headStatus = status
+}
+
+func (f *fakeBlob) setGetNotFound(notFound bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.getNotFound = notFound
 }
 
 func (f *fakeBlob) setContentEncoding(encoding string) {
@@ -133,7 +147,13 @@ func (f *fakeBlob) serveProperties(w http.ResponseWriter) {
 	f.mu.Lock()
 	size := len(f.content)
 	encoding := f.contentEncoding
+	headStatus := f.headStatus
 	f.mu.Unlock()
+
+	if headStatus != 0 {
+		w.WriteHeader(headStatus)
+		return
+	}
 
 	if encoding != "" {
 		w.Header().Set("Content-Encoding", encoding)
@@ -176,7 +196,14 @@ func (f *fakeBlob) serveRange(w http.ResponseWriter, r *http.Request) {
 		hangUp = true
 	}
 	chunked := f.chunked
+	getNotFound := f.getNotFound
 	f.mu.Unlock()
+
+	if getNotFound {
+		w.Header().Set("x-ms-error-code", "BlobNotFound")
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
 
 	if hangUp {
 		// The connection closes before the server sends a response
@@ -556,6 +583,63 @@ func TestWriteBlobShorterThanBlockList(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "short read")
 	assert.Empty(t, blob.takeUploads())
+}
+
+func TestWriteNoBlocksReadErrorsAndNonZeroOffset(t *testing.T) {
+	t.Run("failed property read does not upload", func(t *testing.T) {
+		_, bb, blob := newFakeBlobStorage(t, []byte("existing"))
+		blob.setHeadStatus(http.StatusInternalServerError)
+
+		err := bb.Write(&internal.WriteFileOptions{
+			Handle: handlemap.NewHandle("f"),
+			Offset: 0,
+			Data:   []byte("new"),
+		})
+		require.Error(t, err)
+		assert.Empty(t, blob.takeUploads())
+	})
+
+	t.Run("failed download read does not upload", func(t *testing.T) {
+		_, bb, blob := newFakeBlobStorage(t, []byte("existing"))
+		blob.hangUpNext(100)
+
+		err := bb.Write(&internal.WriteFileOptions{
+			Handle: handlemap.NewHandle("f"),
+			Offset: 0,
+			Data:   []byte("new"),
+		})
+		require.Error(t, err)
+		assert.Empty(t, blob.takeUploads())
+	})
+
+	t.Run("ENOENT download discards allocated buffer", func(t *testing.T) {
+		_, bb, blob := newFakeBlobStorage(t, []byte("0123456789"))
+		blob.setGetNotFound(true)
+
+		err := bb.Write(&internal.WriteFileOptions{
+			Handle: handlemap.NewHandle("f"),
+			Offset: 0,
+			Data:   []byte("hi"),
+		})
+		require.NoError(t, err)
+		uploads := blob.takeUploads()
+		require.Len(t, uploads, 1)
+		assert.Equal(t, fakeUpload{comp: "", body: []byte("hi")}, uploads[0])
+	})
+
+	t.Run("non-zero offset on empty blob zero-fills gap", func(t *testing.T) {
+		_, bb, blob := newFakeBlobStorage(t, nil)
+
+		err := bb.Write(&internal.WriteFileOptions{
+			Handle: handlemap.NewHandle("f"),
+			Offset: 4,
+			Data:   []byte("abc"),
+		})
+		require.NoError(t, err)
+		uploads := blob.takeUploads()
+		require.Len(t, uploads, 1)
+		assert.Equal(t, fakeUpload{comp: "", body: []byte{0, 0, 0, 0, 'a', 'b', 'c'}}, uploads[0])
+	})
 }
 
 func TestTruncateBlobShorterThanCachedSize(t *testing.T) {

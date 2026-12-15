@@ -9,6 +9,7 @@ This release includes all changes of [2.5.7-preview.1](https://github.com/Azure/
 - Add the `--max-fuse-threads` mount option, which sets `libfuse.max-fuse-threads` on the command line, for example in the mount options of the Azure Blob CSI driver. ([PR #2531](https://github.com/Azure/azure-storage-fuse/pull/2531))
 
 **Bug Fixes**
+- Fix `BlockBlob.Write` silently overwriting an existing single-block blob when reading its properties or existing contents fails, and preserve non-zero write offsets by zero-filling leading gaps when writing to an empty or new blob without a committed block list. ([PR #2579](https://github.com/Azure/azure-storage-fuse/pull/2579))
 - Improve stability when handling malformed input and error conditions. ([PR #2573](https://github.com/Azure/azure-storage-fuse/pull/2573))
 - Fix mounts on libfuse 3.12 and later, such as Ubuntu 24.04 and 26.04, Debian 12, RHEL 10 and Azure Linux 3.0, serving at most 10 requests at a time. While writes waited for slow uploads, `ls`, `stat` and reads of other files stalled for seconds to minutes. Workloads with many parallel reads could be several times slower than on Ubuntu 22.04. ([Issue #2513](https://github.com/Azure/azure-storage-fuse/issues/2513), [PR #2530](https://github.com/Azure/azure-storage-fuse/pull/2530))
 - Disable FUSE 3 writeback caching on read-only mounts so Linux can accept corrected file sizes when attributes refresh. Read caching and the read-write mount default are unchanged. ([PR #2534](https://github.com/Azure/azure-storage-fuse/pull/2534))
