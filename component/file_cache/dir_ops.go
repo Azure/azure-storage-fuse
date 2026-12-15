@@ -148,12 +148,15 @@ func (fc *FileCache) ReadDir(options internal.ReadDirOptions) ([]*internal.ObjAt
 				idx, ok := pathToIndex[entryPath] // Grab the index of the corresponding storage attributes
 
 				if ok { // Case 3 (file in storage and in local cache) so update the relevant attributes
-					// Return from local cache only if file is not under download or deletion
-					// If file is under download then taking size or mod time from it will be incorrect.
-					if !fc.files.locked(entryPath) {
+					// Use the local copy's size and time unless an operation is downloading, changing or deleting it
+					// to match storage: then they may be wrong.
+					if !fc.files.localStale(entryPath) {
 						log.Debug("FileCache::ReadDir : updating %s from local cache", entryPath)
-						attrs[idx].Size = info.Size()
-						attrs[idx].Mtime = info.ModTime()
+						// Change a copy: the next component can keep the attributes it returned, as attr_cache does.
+						merged := *attrs[idx]
+						merged.Size = info.Size()
+						merged.Mtime = info.ModTime()
+						attrs[idx] = &merged
 					}
 				} else if !fc.createEmptyFile { // Case 2 (file only in local cache) so create a new attributes and add them to the storage attributes
 					log.Debug("FileCache::ReadDir : serving %s from local cache", entryPath)
@@ -184,13 +187,25 @@ func (fc *FileCache) StreamDir(options internal.StreamDirOptions) ([]*internal.O
 		dirents, readErr := fc.local.readDir(options.Name)
 
 		if readErr == nil {
+			// The files that storage listed in this page. GetAttr can't tell about these: while a new file uploads,
+			// attr_cache can report that it doesn't exist after storage has already committed and listed it.
+			var listed map[string]struct{}
 			// Enumerate over the results from the local cache and add to attrs
 			for _, entry := range dirents {
 				entryPath := filepath.Join(options.Name, entry.Name())
 
 				info, statErr := fc.local.stat(entryPath) // Grab local cache attributes
-				// If local file is not locked then only use its attributes otherwise rely on container attributes
-				if statErr == nil && !info.IsDir() && !fc.files.locked(entryPath) {
+				// Use the local file unless an operation is downloading, changing or deleting it to match storage
+				if statErr == nil && !info.IsDir() && !fc.files.localStale(entryPath) {
+					if listed == nil {
+						listed = make(map[string]struct{}, len(attrs))
+						for _, attr := range attrs {
+							listed[attr.Path] = struct{}{}
+						}
+					}
+					if _, ok := listed[entryPath]; ok {
+						continue
+					}
 					// This is an overhead for streamdir for now
 					// As list is paginated we have no way to know whether this particular item exists both in local cache
 					// and container or not. So we rely on getAttr to tell if entry was cached then it exists in storage too

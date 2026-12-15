@@ -160,6 +160,21 @@ func (suite *fileTableTestSuite) TestPendingChmodRacingDeletion() {
 	}
 }
 
+// Deleting the local copy marks it stale until the operation that deletes it unlocks the file, so that eviction and
+// the purge after fsync don't let GetAttr, ReadDir and StreamDir use a copy that is being deleted.
+func (suite *fileTableTestSuite) TestDeletingLocalCopyMakesItStale() {
+	local := &localStore{dir: suite.T().TempDir(), dirPerm: 0755}
+	t := newFileTable()
+	suite.Require().NoError(os.WriteFile(filepath.Join(local.dir, "file"), nil, 0600))
+
+	e := t.lock("file")
+	e.handles++ // keeps the entry after unlock
+	suite.Require().NoError(t.deleteLocalCopy(e, local))
+	suite.True(t.localStale("file"))
+	t.unlock(e)
+	suite.False(t.localStale("file"))
+}
+
 func TestFileTableTestSuite(t *testing.T) {
 	suite.Run(t, new(fileTableTestSuite))
 }
