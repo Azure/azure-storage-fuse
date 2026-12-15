@@ -303,6 +303,13 @@ func (fc *FileCache) Chmod(options internal.ChmodOptions) error {
 
 	// Update the file in storage
 	err := fc.NextComponent().Chmod(options)
+	if options.Name == "" {
+		// The mount root is not the private cache directory.
+		if err != nil {
+			log.Err("FileCache::Chmod : failed to change mode of mount root in storage [%s]", err.Error())
+		}
+		return err
+	}
 	deferred, err := fc.validateStorageError(options.Name, err, "Chmod", true)
 	if err != nil {
 		log.Err("FileCache::Chmod : %s failed to change mode [%s]", options.Name, err.Error())
@@ -317,8 +324,13 @@ func (fc *FileCache) Chmod(options internal.ChmodOptions) error {
 	if err == nil {
 		fc.policy.CacheValid(options.Name)
 
-		if info.Mode() != options.Mode {
-			err = fc.local.chmod(options.Name, options.Mode)
+		mode := options.Mode
+		if info.IsDir() {
+			// Cache traversal rejects group- and world-writable directories.
+			mode &^= 0022
+		}
+		if info.Mode() != mode {
+			err = fc.local.chmod(options.Name, mode)
 			if err != nil {
 				log.Err("FileCache::Chmod : error changing mode on the cached path %s [%s]", options.Name, err.Error())
 				return err

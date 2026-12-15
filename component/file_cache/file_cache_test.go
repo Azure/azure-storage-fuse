@@ -2913,6 +2913,61 @@ func (suite *fileCacheTestSuite) TestChmodInCache() {
 	suite.assert.NoError(err)
 }
 
+func (suite *fileCacheTestSuite) TestChmodMountRootLeavesCacheModeUnchanged() {
+	suite.Require().NoError(os.Chmod(suite.cache_path, 0700))
+
+	suite.Require().NoError(suite.fileCache.Chmod(internal.ChmodOptions{Mode: 0750}))
+
+	storageInfo, err := os.Stat(suite.fake_storage_path)
+	suite.Require().NoError(err)
+	suite.Equal(os.FileMode(0750), storageInfo.Mode().Perm())
+	cacheInfo, err := os.Stat(suite.cache_path)
+	suite.Require().NoError(err)
+	suite.Equal(os.FileMode(0700), cacheInfo.Mode().Perm())
+}
+
+func (suite *fileCacheTestSuite) TestChmodMountRootReturnsStorageError() {
+	fc, backend, _, cleanup := suite.setupMockFileCacheForFlush(gomock.NewController(suite.T()))
+	defer cleanup()
+	options := internal.ChmodOptions{Mode: 0750}
+	backend.EXPECT().Chmod(options).Return(syscall.ENOENT)
+
+	suite.ErrorIs(fc.Chmod(options), syscall.ENOENT)
+	_, deferred := fc.missedChmodList.Load("")
+	suite.False(deferred)
+}
+
+func (suite *fileCacheTestSuite) TestChmodCachedDirPreservesFileIO() {
+	fc := suite.fileCache
+	const dir = "reports"
+	name := filepath.Join(dir, "summary")
+	suite.Require().NoError(fc.CreateDir(internal.CreateDirOptions{Name: dir, Mode: 0700}))
+	handle, err := fc.CreateFile(internal.CreateFileOptions{Name: name, Mode: 0600})
+	suite.Require().NoError(err)
+	defer func() { suite.NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: handle})) }()
+	const data = "report data"
+	_, err = fc.WriteFile(&internal.WriteFileOptions{Handle: handle, Data: []byte(data)})
+	suite.Require().NoError(err)
+
+	suite.Require().NoError(fc.Chmod(internal.ChmodOptions{Name: dir, Mode: 0777}))
+	for path, want := range map[string]os.FileMode{
+		suite.cache_path:        0755,
+		suite.fake_storage_path: 0777,
+	} {
+		info, err := os.Stat(filepath.Join(path, dir))
+		suite.Require().NoError(err)
+		suite.Equal(want, info.Mode().Perm())
+	}
+	suite.Require().NoError(fc.FlushFile(internal.FlushFileOptions{Handle: handle}))
+	stored, err := os.ReadFile(filepath.Join(suite.fake_storage_path, name))
+	suite.Require().NoError(err)
+	suite.Equal(data, string(stored))
+
+	reopened, err := fc.OpenFile(internal.OpenFileOptions{Name: name, Mode: 0600})
+	suite.Require().NoError(err)
+	suite.NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: reopened}))
+}
+
 func (suite *fileCacheTestSuite) TestChmodCase2() {
 	defer suite.cleanupTest()
 	// Default is to not create empty files on create file to support immutable storage.
