@@ -1298,7 +1298,7 @@ func TestCPUProfileAndMemProfileErrorGuards(t *testing.T) {
 	t.Run("failed CPU profile file creation skips profiling", func(t *testing.T) {
 		invalidPath := filepath.Join(t.TempDir(), "missing", "cpu.prof")
 		stop := startCPUProfile(invalidPath)
-		stop()
+		defer stop()
 
 		require.NoError(t, pprof.StartCPUProfile(io.Discard))
 		pprof.StopCPUProfile()
@@ -1309,11 +1309,25 @@ func TestCPUProfileAndMemProfileErrorGuards(t *testing.T) {
 
 	t.Run("failed heap profile file creation skips profiling", func(t *testing.T) {
 		invalidPath := filepath.Join(t.TempDir(), "missing", "mem.prof")
-		assert.NotPanics(t, func() {
-			writeMemProfile(invalidPath)
-		})
 
-		_, err := os.Stat(invalidPath)
+		origStdout := os.Stdout
+		r, w, err := os.Pipe()
+		require.NoError(t, err)
+		os.Stdout = w
+
+		writeMemProfile(invalidPath)
+
+		_ = w.Close()
+		os.Stdout = origStdout
+		outBytes, err := io.ReadAll(r)
+		_ = r.Close()
+		require.NoError(t, err)
+
+		out := string(outBytes)
+		assert.Contains(t, out, "Error opening file for memprofile")
+		assert.NotContains(t, out, "Error memory profiling")
+
+		_, err = os.Stat(invalidPath)
 		assert.ErrorIs(t, err, os.ErrNotExist)
 	})
 
