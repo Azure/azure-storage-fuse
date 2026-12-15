@@ -1192,18 +1192,11 @@ func (suite *fileCacheTestSuite) TestRenameDirKeepsLateFailedUploadAtSource() {
 		if parent == "." {
 			parent = ""
 		}
-		readOptions := internal.ReadDirOptions{Name: parent}
 		streamOptions := internal.StreamDirOptions{Name: parent}
 		var storageErr error
 		if parent != "" {
 			storageErr = syscall.ENOENT
 		}
-		mockComponent.EXPECT().ReadDir(readOptions).Return(nil, storageErr)
-		attrs, err := fc.ReadDir(readOptions)
-		suite.Require().NoError(err)
-		suite.Require().Len(attrs, 1)
-		suite.Equal(path, attrs[0].Path)
-
 		mockComponent.EXPECT().StreamDir(streamOptions).Return(nil, "", storageErr)
 		attrs, token, err := fc.StreamDir(streamOptions)
 		suite.Require().NoError(err)

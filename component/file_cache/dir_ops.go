@@ -159,11 +159,9 @@ func (fc *FileCache) ReadDir(options internal.ReadDirOptions) ([]*internal.ObjAt
 			entryPath := filepath.Join(options.Name, entry.Name())
 
 			info, err := fc.local.stat(entryPath) // Grab local cache attributes
-			idx, ok := pathToIndex[entryPath]
-			if err == nil && info.IsDir() && !ok && fc.hasRetainedDescendant(entryPath) {
-				attrs = append(attrs, newObjAttr(entryPath, info))
-			}
 			if err == nil && !info.IsDir() {
+				idx, ok := pathToIndex[entryPath] // Grab the index of the corresponding storage attributes
+
 				if ok { // Case 3 (file in storage and in local cache) so update the relevant attributes
 					// Return from local cache only if file is not under download or deletion
 					// If file is under download then taking size or mod time from it will be incorrect.
@@ -172,7 +170,7 @@ func (fc *FileCache) ReadDir(options internal.ReadDirOptions) ([]*internal.ObjAt
 						attrs[idx].Size = info.Size()
 						attrs[idx].Mtime = info.ModTime()
 					}
-				} else if !fc.createEmptyFile || fc.hasFailedUpload(entryPath) { // Case 2 (file only in local cache)
+				} else if !fc.createEmptyFile { // Case 2 (file only in local cache) so create a new attributes and add them to the storage attributes
 					log.Debug("FileCache::ReadDir : serving %s from local cache", entryPath)
 					attr := newObjAttr(entryPath, info)
 					attrs = append(attrs, attr)
