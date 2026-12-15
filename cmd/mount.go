@@ -638,12 +638,14 @@ var mountCmd = &cobra.Command{
 				f, err := os.Create(options.CPUProfile)
 				if err != nil {
 					fmt.Printf("Error opening file for cpuprofile [%s]", err.Error())
+				} else {
+					defer f.Close()
+					if err := pprof.StartCPUProfile(f); err != nil {
+						fmt.Printf("Failed to start cpuprofile [%s]", err.Error())
+					} else {
+						defer pprof.StopCPUProfile()
+					}
 				}
-				defer f.Close()
-				if err := pprof.StartCPUProfile(f); err != nil {
-					fmt.Printf("Failed to start cpuprofile [%s]", err.Error())
-				}
-				defer pprof.StopCPUProfile()
 			}
 
 			setGOConfig()
@@ -661,11 +663,12 @@ var mountCmd = &cobra.Command{
 				f, err := os.Create(options.MemProfile)
 				if err != nil {
 					fmt.Printf("Error opening file for memprofile [%s]", err.Error())
-				}
-				defer f.Close()
-				runtime.GC()
-				if err = pprof.WriteHeapProfile(f); err != nil {
-					fmt.Printf("Error memory profiling [%s]", err.Error())
+				} else {
+					defer f.Close()
+					runtime.GC()
+					if err = pprof.WriteHeapProfile(f); err != nil {
+						fmt.Printf("Error memory profiling [%s]", err.Error())
+					}
 				}
 			}
 		}
