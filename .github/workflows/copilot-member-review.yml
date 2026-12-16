@@ -1,0 +1,54 @@
+# Requests Copilot reviews only for PRs authored by Azure organization members.
+# This replaces the automatic Copilot rule of the "Copilot Review" ruleset, which
+# can't filter by PR author and also reviewed outside collaborators' PRs.
+name: Copilot review for Azure members
+
+on:
+  pull_request_target:
+    branches: [main]
+    types: [opened, reopened, ready_for_review, synchronize, edited]
+
+permissions:
+  pull-requests: write
+
+jobs:
+  review:
+    # Use the PR author, not the actor who pushed or marked the PR ready.
+    if: >-
+      ${{
+      !github.event.pull_request.draft &&
+      (github.event.pull_request.author_association == 'MEMBER' ||
+       github.event.pull_request.author_association == 'OWNER') &&
+      (github.event.action != 'edited' || github.event.changes.base.ref.from != null)
+      }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # This privileged event must not check out or execute PR code.
+      - name: Request Copilot review
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          endpoint="repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}"
+          eligible="$(gh api "$endpoint" | jq --arg sha "$PR_HEAD_SHA" '
+            .state == "open" and .draft == false and .base.ref == "main" and
+            (.author_association == "MEMBER" or .author_association == "OWNER") and
+            .head.sha == $sha
+          ')"
+          if [[ "$eligible" != true ]]; then
+            echo "Pull request is no longer eligible, or a newer commit is available."
+            exit 0
+          fi
+
+          if response="$(gh api --include --method POST \
+              -H 'X-GitHub-Api-Version: 2026-03-10' "$endpoint/copilot-code-review" 2>&1)"; then
+            echo "Requested Copilot review."
+          elif grep -Eq '^HTTP/[^ ]+ 409( |$)' <<< "$response"; then
+            echo "A Copilot review is already pending."
+          else
+            printf '%s\n' "$response" >&2
+            exit 1
+          fi
