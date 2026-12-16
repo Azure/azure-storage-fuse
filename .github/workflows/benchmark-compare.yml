@@ -185,7 +185,7 @@ jobs:
         working-directory: benchmark-harness
         run: |
           set -euo pipefail
-          mkdir -p "$PERF_ROOT/cache"
+          (umask 077; mkdir -p "$PERF_ROOT/cache")
           if [[ "$CACHE_MODE_INPUT" == "block_cache" ]]; then
             "$RUNNER_TEMP/blobfuse2-baseline" gen-test-config \
               --config-file=azure_block_benchmark.yaml \

@@ -3624,6 +3624,33 @@ func (suite *fileCacheTestSuite) TestCachePathSymlink() {
 	}
 }
 
+func (suite *fileCacheTestSuite) TestSharedCacheRootRejectedWithAllowOther() {
+	cache := filepath.Join(filepath.Dir(suite.cache_path), "shared")
+	suite.Require().NoError(os.Mkdir(cache, 0700))
+	suite.Require().NoError(os.Chmod(cache, 0755))
+	cfg := fmt.Sprintf("allow-other: true\nfile_cache:\n  path: %s", cache)
+	suite.Require().NoError(config.ReadConfigFromReader(strings.NewReader(cfg)))
+	suite.ErrorIs(NewFileCacheComponent().Configure(true), os.ErrPermission)
+}
+
+func (suite *fileCacheTestSuite) TestSharedCacheRootRejectedWithReuseEnabled() {
+	cache := filepath.Join(filepath.Dir(suite.cache_path), "shared")
+	suite.Require().NoError(os.Mkdir(cache, 0700))
+	cached := filepath.Join(cache, "cached")
+	suite.Require().NoError(os.WriteFile(cached, []byte("keep"), 0600))
+	suite.Require().NoError(os.Chmod(cache, 0755))
+	cfg := fmt.Sprintf("allow-other: false\nfile_cache:\n  path: %s\n  allow-non-empty-temp: true\n", cache)
+	suite.Require().NoError(config.ReadConfigFromReader(strings.NewReader(cfg)))
+
+	suite.Require().ErrorIs(NewFileCacheComponent().Configure(true), os.ErrPermission)
+	info, err := os.Stat(cache)
+	suite.Require().NoError(err)
+	suite.Equal(os.FileMode(0755), info.Mode().Perm())
+	data, err := os.ReadFile(cached)
+	suite.Require().NoError(err)
+	suite.Equal("keep", string(data))
+}
+
 func (suite *fileCacheTestSuite) TestLateReleaseClosesHandleAfterCleanup() {
 	fc := suite.fileCache
 	const name = "pending"
@@ -3724,7 +3751,6 @@ func (suite *fileCacheTestSuite) TestStatFS() {
 	maxSizeMb := 2
 	config := fmt.Sprintf("file_cache:\n  path: %s\n  max-size-mb: %d\n  offload-io: true\n  timeout-sec: %d\n\nloopbackfs:\n  path: %s",
 		suite.cache_path, maxSizeMb, cacheTimeout, suite.fake_storage_path)
-	_ = os.Mkdir(suite.cache_path, 0777)
 	suite.setupTestHelper(config) // setup a new file cache with a custom config (teardown will occur after the test as usual)
 
 	file := "file41"

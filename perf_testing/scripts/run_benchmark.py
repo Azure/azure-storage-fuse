@@ -442,7 +442,10 @@ class BenchmarkRunner:
             binary=self.binary,
             config=self.config,
         )
-        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self.cache_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        cache_stat = self.cache_dir.stat()
+        if cache_stat.st_uid != os.geteuid() or cache_stat.st_mode & 0o077:
+            raise ValueError(f"Cache directory {self.cache_dir} is not private; use a fresh directory owned by the benchmark account with mode 0700")
         for child in self.cache_dir.iterdir():
             if child.is_dir() and not child.is_symlink():
                 shutil.rmtree(child)
