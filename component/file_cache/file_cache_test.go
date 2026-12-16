@@ -2764,9 +2764,9 @@ func (suite *fileCacheTestSuite) TestIsFuseHiddenName() {
 	}
 }
 
-// setupReplacedLocalCopy opens report.txt for writing, and then renames new-report.txt, which also has a local copy,
-// over it. It returns the handle, which keeps the replaced copy open.
-func (suite *fileCacheTestSuite) setupReplacedLocalCopy() *handlemap.Handle {
+// setupReplacedLocalCopy opens report.txt for writing, and then renames new-report.txt over it. new-report.txt has a
+// local copy too if srcCached is set. It returns the handle, which keeps report.txt's replaced copy open.
+func (suite *fileCacheTestSuite) setupReplacedLocalCopy(srcCached bool) *handlemap.Handle {
 	cfg := fmt.Sprintf("file_cache:\n  path: %s\n  offload-io: true\n  timeout-sec: 3600\n  refresh-sec: 60\n\nloopbackfs:\n  path: %s",
 		suite.cache_path, suite.fake_storage_path)
 	suite.setupTestHelper(cfg)
@@ -2779,9 +2779,11 @@ func (suite *fileCacheTestSuite) setupReplacedLocalCopy() *handlemap.Handle {
 	suite.Require().NoError(err)
 	_, err = fc.WriteFile(&internal.WriteFileOptions{Handle: replaced, Data: []byte("changed")})
 	suite.Require().NoError(err)
-	h, err := fc.OpenFile(internal.OpenFileOptions{Name: "new-report.txt", Flags: os.O_RDONLY, Mode: 0644})
-	suite.Require().NoError(err)
-	suite.Require().NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: h}))
+	if srcCached {
+		h, err := fc.OpenFile(internal.OpenFileOptions{Name: "new-report.txt", Flags: os.O_RDONLY, Mode: 0644})
+		suite.Require().NoError(err)
+		suite.Require().NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: h}))
+	}
 
 	suite.Require().NoError(fc.RenameFile(internal.RenameFileOptions{Src: "new-report.txt", Dst: "report.txt"}))
 	return replaced
@@ -2792,7 +2794,7 @@ func (suite *fileCacheTestSuite) setupReplacedLocalCopy() *handlemap.Handle {
 // TestHandleOfHiddenCopyUploadsNothing, but other callers replace it.
 func (suite *fileCacheTestSuite) TestHandleOfReplacedCopyDoesntCount() {
 	defer suite.cleanupTest()
-	replaced := suite.setupReplacedLocalCopy()
+	replaced := suite.setupReplacedLocalCopy(true)
 	fc := suite.fileCache
 	suite.Zero(openHandles(fc, "report.txt"))
 
@@ -2817,7 +2819,7 @@ func (suite *fileCacheTestSuite) TestHandleOfReplacedCopyDoesntCount() {
 // local file system, and uploading the file of the name would replace what another client wrote since.
 func (suite *fileCacheTestSuite) TestHandleOfReplacedCopyUploadsNothing() {
 	defer suite.cleanupTest()
-	replaced := suite.setupReplacedLocalCopy()
+	replaced := suite.setupReplacedLocalCopy(true)
 
 	update := []byte("from another client")
 	suite.Require().NoError(os.WriteFile(filepath.Join(suite.fake_storage_path, "report.txt"), update, 0644))
@@ -2825,6 +2827,19 @@ func (suite *fileCacheTestSuite) TestHandleOfReplacedCopyUploadsNothing() {
 	data, err := os.ReadFile(filepath.Join(suite.fake_storage_path, "report.txt"))
 	suite.Require().NoError(err)
 	suite.Equal(update, data)
+}
+
+// When RenameFile can't rename the source's local copy, because the source has none, it deletes the destination's
+// instead. A handle of the deleted copy doesn't count for the name either, and closing it uploads nothing.
+func (suite *fileCacheTestSuite) TestHandleOfCopyDeletedByRenameUploadsNothing() {
+	defer suite.cleanupTest()
+	replaced := suite.setupReplacedLocalCopy(false)
+	suite.Zero(openHandles(suite.fileCache, "report.txt"))
+
+	suite.Require().NoError(suite.fileCache.ReleaseFile(internal.ReleaseFileOptions{Handle: replaced}))
+	data, err := os.ReadFile(filepath.Join(suite.fake_storage_path, "report.txt"))
+	suite.Require().NoError(err)
+	suite.Equal("new", string(data))
 }
 
 // Closing a handle of a deleted file uploads nothing and succeeds, as on a local file system. libfuse hides an open
