@@ -305,7 +305,7 @@ func (bc *BlockCache) Configure(_ bool) (retErr error) {
 		}
 
 		// Extract values from 'conf' and store them as you wish here
-		root, err := common.OpenCacheRoot(bc.tmpPath, true)
+		root, err := common.OpenPrivateCacheRoot(bc.tmpPath, true)
 		if err != nil {
 			return fmt.Errorf("configure %s cache root: %w", bc.Name(), err)
 		}
