@@ -1127,6 +1127,12 @@ func (suite *fileCacheTestSuite) TestIsDownloadRequired() {
 		{name: "storage denies access", local: true, expired: true, asksStorage: true, storageErr: syscall.EACCES, required: true},
 		{name: "refresh lookup fails", local: true, refreshSec: 60, sinceDownload: time.Hour, asksStorage: true,
 			storageErr: syscall.EIO},
+		{name: "not in storage", asksStorage: true, storageErr: syscall.ENOENT, required: true},
+		// The local copy is all there is, for example because its upload failed.
+		{name: "expired local copy not in storage", local: true, expired: true, asksStorage: true, storageErr: syscall.ENOENT},
+		// attr_cache returns empty attributes with ENOENT, which aren't the file's.
+		{name: "refresh due, not in storage", local: true, refreshSec: 60, sinceDownload: time.Hour, asksStorage: true,
+			storageAttr: &internal.ObjAttr{}, storageErr: syscall.ENOENT},
 	}
 
 	for _, tt := range tests {
@@ -1161,14 +1167,16 @@ func (suite *fileCacheTestSuite) TestIsDownloadRequired() {
 			}
 
 			decision, err := fc.isDownloadRequired(name, entry)
+			wantAttr := tt.storageAttr
 			if tt.storageErr != nil {
 				suite.ErrorIs(err, tt.storageErr)
+				wantAttr = nil
 			} else {
 				suite.NoError(err)
 			}
 			suite.Equal(tt.required, decision.required, "required")
 			suite.Equal(tt.local, decision.localExists, "localExists")
-			suite.Same(tt.storageAttr, decision.attr, "attr")
+			suite.Same(wantAttr, decision.attr, "attr")
 			suite.Equal(tt.required, entry.localStale.Load(), "localStale")
 		})
 	}
@@ -3554,6 +3562,77 @@ func (suite *fileCacheTestSuite) TestOpenFileDownloadFailure() {
 	err = mockComponent.Stop()
 	suite.assert.NoError(err)
 	os.RemoveAll(cachePath)
+}
+
+// When storage can't be asked for a file's attributes, a download wouldn't know the file's size, so OpenFile fails
+// instead of opening an empty local copy, and an expired local copy stays for a later open. An open that truncates
+// the file doesn't need its size.
+func (suite *fileCacheTestSuite) TestOpenFileWhenStorageLookupFails() {
+	tests := []struct {
+		name  string
+		local bool // the file has a local copy, which has expired
+		flags int
+		fails bool
+	}{
+		{name: "no local copy", flags: os.O_RDONLY, fails: true},
+		{name: "expired local copy", local: true, flags: os.O_RDWR, fails: true},
+		{name: "truncating open", flags: os.O_RDWR | os.O_TRUNC},
+	}
+	for _, tt := range tests {
+		suite.Run(tt.name, func() {
+			mockCtrl := gomock.NewController(suite.T())
+			fc, mockComponent, cachePath, cleanup := suite.setupMockFileCacheForFlush(mockCtrl)
+			defer cleanup()
+
+			// With timeout-sec 0, a local copy has expired.
+			const name = "file"
+			localData := []byte("expired copy")
+			if tt.local {
+				suite.Require().NoError(os.WriteFile(filepath.Join(cachePath, name), localData, 0644))
+			}
+			mockComponent.EXPECT().GetAttr(internal.GetAttrOptions{Name: name}).Return(nil, syscall.EIO)
+
+			h, err := fc.OpenFile(internal.OpenFileOptions{Name: name, Flags: tt.flags, Mode: 0644})
+			if !tt.fails {
+				suite.Require().NoError(err)
+				suite.Zero(h.Size)
+				mockComponent.EXPECT().CopyFromFile(gomock.Any()).Return(nil) // the truncation is uploaded on close
+				suite.NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: h}))
+				return
+			}
+			suite.ErrorIs(err, syscall.EIO)
+			suite.Nil(h)
+			local, err := os.ReadFile(filepath.Join(cachePath, name))
+			if tt.local {
+				suite.Require().NoError(err)
+				suite.Equal(localData, local, "the expired local copy must stay")
+			} else {
+				suite.ErrorIs(err, fs.ErrNotExist, "OpenFile must not create a local copy")
+			}
+		})
+	}
+}
+
+// A local copy of a file that storage doesn't have is all there is of the file, for example because its upload
+// failed. So opening it after timeout-sec keeps it, instead of replacing it with an empty file.
+func (suite *fileCacheTestSuite) TestOpenFileKeepsLocalCopyNotInStorage() {
+	mockCtrl := gomock.NewController(suite.T())
+	fc, mockComponent, cachePath, cleanup := suite.setupMockFileCacheForFlush(mockCtrl)
+	defer cleanup()
+
+	// With timeout-sec 0, the local copy has expired.
+	const name = "unsaved"
+	data := []byte("only in the local cache")
+	suite.Require().NoError(os.WriteFile(filepath.Join(cachePath, name), data, 0644))
+	mockComponent.EXPECT().GetAttr(internal.GetAttrOptions{Name: name}).Return(nil, syscall.ENOENT)
+
+	h, err := fc.OpenFile(internal.OpenFileOptions{Name: name, Flags: os.O_RDONLY, Mode: 0644})
+	suite.Require().NoError(err)
+	defer func() { suite.NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: h})) }()
+	buf := make([]byte, len(data)+1)
+	n, err := fc.ReadInBuffer(&internal.ReadInBufferOptions{Handle: h, Offset: 0, Data: buf})
+	suite.Require().NoError(err)
+	suite.Equal(data, buf[:n])
 }
 
 type blockingPurgePolicy struct {

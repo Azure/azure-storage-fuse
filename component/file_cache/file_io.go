@@ -73,7 +73,7 @@ func (fc *FileCache) CreateFile(options internal.CreateFileOptions) (*handlemap.
 type downloadDecision struct {
 	required    bool              // the file must be downloaded, because its local copy is missing or stale
 	localExists bool              // the file has a local copy, which the download replaces
-	attr        *internal.ObjAttr // what storage's GetAttr returned, if isDownloadRequired asked it
+	attr        *internal.ObjAttr // storage's attributes, if isDownloadRequired looked them up successfully
 }
 
 // isDownloadRequired reports whether the file needs to be downloaded to local cache. The error is the one that
@@ -141,7 +141,14 @@ func (fc *FileCache) isDownloadRequired(name string, entry *fileEntry) (download
 		attr, err = fc.NextComponent().GetAttr(internal.GetAttrOptions{Name: name})
 		if err != nil {
 			log.Err("FileCache::isDownloadRequired : Failed to get attr of %s [%s]", name, err.Error())
+			attr = nil // attributes that come with an error, as attr_cache returns them, aren't the file's
 		}
+	}
+
+	if downloadRequired && fileExists && errors.Is(err, fs.ErrNotExist) {
+		// Storage doesn't have the file, so the local copy is all there is, for example because its upload failed.
+		log.Info("FileCache::isDownloadRequired : %s is not in storage, keeping the local copy", name)
+		downloadRequired = false
 	}
 
 	if refreshDue && !downloadRequired && attr != nil && stat != nil {
@@ -189,6 +196,11 @@ func (fc *FileCache) OpenFile(options internal.OpenFileOptions) (*handlemap.Hand
 	}
 
 	if decision.required {
+		// Without storage's attributes, the download doesn't know the file's size, and would leave an empty local
+		// copy. That is only right for a file that isn't in storage, or for an open that truncates the file anyway.
+		if err != nil && !errors.Is(err, fs.ErrNotExist) && options.Flags&os.O_TRUNC == 0 {
+			return nil, err
+		}
 		if err := fc.download(entry, options, decision); err != nil {
 			return nil, err
 		}
