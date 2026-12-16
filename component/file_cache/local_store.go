@@ -127,8 +127,17 @@ func (s *localStore) truncate(name string, size int64) error {
 	return os.Truncate(s.path(name), size)
 }
 
+// rename renames the named file's local copy. Like createFile, it creates the parent directories of dst that the cache
+// doesn't have yet: file_cache creates a local directory only for the files in it.
 func (s *localStore) rename(src, dst string) error {
-	return os.Rename(s.path(src), s.path(dst))
+	srcPath, dstPath := s.path(src), s.path(dst)
+	if _, err := os.Lstat(srcPath); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(dstPath), s.dirPerm); err != nil {
+		return err
+	}
+	return os.Rename(srcPath, dstPath)
 }
 
 // remove deletes the named file or empty directory.

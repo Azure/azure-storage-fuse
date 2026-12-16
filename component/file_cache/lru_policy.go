@@ -508,7 +508,7 @@ func (p *lruPolicy) deleteItem(name string) bool {
 	defer p.files.unlock(entry)
 
 	// Check if there are any open handles to this file or not
-	if entry.handles > 0 {
+	if len(entry.handles) > 0 {
 		log.Warn("lruPolicy::DeleteItem : File in use %s", name)
 		p.CacheValid(name)
 		return true
