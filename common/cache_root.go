@@ -105,6 +105,15 @@ func ExpandCachePath(path string) (string, error) {
 // including in its ancestors. When create is true, missing directories are
 // created relative to the already-open parent.
 func OpenCacheRoot(path string, create bool) (*os.Root, error) {
+	return openCacheRoot(path, create, false)
+}
+
+// OpenPrivateCacheRoot additionally requires a cache root inaccessible to group and other users.
+func OpenPrivateCacheRoot(path string, create bool) (*os.Root, error) {
+	return openCacheRoot(path, create, true)
+}
+
+func openCacheRoot(path string, create, private bool) (*os.Root, error) {
 	if path == "" {
 		return nil, fs.ErrInvalid
 	}
@@ -140,6 +149,9 @@ func OpenCacheRoot(path string, create bool) (*os.Root, error) {
 			return nil, fmt.Errorf("inspect cache path %q at %q: %w", abs, part, err)
 		}
 		uid := uint32(os.Geteuid())
+		if private && i == len(parts)-1 && (st.Uid != uid || st.Mode&0077 != 0) {
+			return nil, fmt.Errorf("cache directory %q is not private; use a fresh directory owned by the BlobFuse2 account with mode 0700: %w", abs, fs.ErrPermission)
+		}
 		// A sticky ancestor such as /tmp is safe only when its owner and
 		// the next directory's owner are trusted. The cache itself must
 		// not be writable by other users, even with the sticky bit.

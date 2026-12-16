@@ -323,7 +323,11 @@ func (suite *blockCacheTestSuite) TestDiskCacheConfinement() {
 	suite.Require().NoError(config.ReadConfigFromReader(strings.NewReader(cfg + alias)))
 	suite.Error(NewBlockCacheComponent().Configure(true))
 
+	suite.Require().NoError(os.Mkdir(cache, 0700))
+	suite.Require().NoError(os.Chmod(cache, 0755))
 	suite.Require().NoError(config.ReadConfigFromReader(strings.NewReader(cfg + cache)))
+	suite.ErrorIs(NewBlockCacheComponent().Configure(true), os.ErrPermission)
+	suite.Require().NoError(os.Chmod(cache, 0700))
 	bc := NewBlockCacheComponent().(*BlockCache)
 	suite.Require().NoError(bc.Configure(true))
 	defer bc.diskRoot.Close()

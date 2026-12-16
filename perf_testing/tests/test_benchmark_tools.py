@@ -448,6 +448,31 @@ class FioResultTests(unittest.TestCase):
             benchmark_runner.clear_local_state()
         rmtree.assert_not_called()
 
+    def test_clear_local_state_requires_a_private_cache(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            benchmark_runner = runner.BenchmarkRunner.__new__(runner.BenchmarkRunner)
+            benchmark_runner.cache_dir = root / "blobfuse-scratch" / "cache"
+            benchmark_runner.mount_dir = root / "mount"
+            benchmark_runner.output_dir = root / "output"
+            benchmark_runner.binary = root / "blobfuse2"
+            benchmark_runner.config = root / "mount.yaml"
+
+            with mock.patch.object(runner, "run_command", return_value=mock.Mock(returncode=0)):
+                benchmark_runner.clear_local_state()
+            cache = benchmark_runner.cache_dir
+            self.assertEqual(cache.stat().st_mode & 0o077, 0)
+
+            cached = cache / "cached"
+            cached.write_text("keep")
+            cache.chmod(0o755)
+            with mock.patch.object(runner, "run_command") as run_command:
+                with self.assertRaisesRegex(ValueError, "is not private"):
+                    benchmark_runner.clear_local_state()
+            run_command.assert_not_called()
+            self.assertEqual(cached.read_text(), "keep")
+            self.assertEqual(cache.stat().st_mode & 0o777, 0o755)
+
     def test_run_fio_times_the_complete_fio_process(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

@@ -102,7 +102,9 @@ xload:
 
 # Block cache related configuration
 # Disk cache paths must be dedicated directories owned by the BlobFuse2 user,
-# not group/world writable, and not reached through symbolic links.
+# with no group or other access (for example, 0700), and not reached through symbolic links.
+# Use a fresh private directory when replacing a previously shared cache.
+# allow-other controls access through the mount, not to the cache directory.
 # Parent directories must be trusted and protected against replacement.
 # Environment variable references must be well-formed and set. An empty value
 # must not remove the cache directory name or make a relative path absolute.

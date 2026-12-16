@@ -113,10 +113,11 @@ RESULT_ROOT="${SCRATCH_ROOT}/results/${RUN_ID}"
 CONFIG="${SCRATCH_ROOT}/block-cache.yaml"
 sudo mkdir -p "$SCRATCH_ROOT"
 sudo chown "$(id -u):$(id -g)" "$SCRATCH_ROOT"
-mkdir -p "$CACHE_DIR" "$RESULT_ROOT"
+mkdir -p "$RESULT_ROOT"
+(umask 077; mkdir -p "$CACHE_DIR")
 ```
 
-The runner recursively clears `--cache-dir` between mounts. It rejects filesystem roots, shallow paths, paths without a dedicated `blobfuse-` component, and paths overlapping the mount, output, repository, current working directory, binary, or config. Never reuse a directory containing unrelated data.
+The runner recursively clears `--cache-dir` between mounts. It rejects filesystem roots, shallow paths, paths without a dedicated `blobfuse-` component, and paths overlapping the mount, output, repository, current working directory, binary, or config. Use a private cache directory owned by the account running the benchmark, with no group or other permissions. If an existing cache was shared, use a fresh directory; never reuse a directory containing unrelated data.
 
 Generate the normal-mount block-cache configuration. Mount-wide direct I/O must remain absent:
 
@@ -204,7 +205,7 @@ To exercise developer file-cache coverage, create a separate dedicated cache dir
 ```bash
 FILE_CACHE_DIR="${SCRATCH_ROOT}/file-cache"
 FILE_CONFIG="${SCRATCH_ROOT}/file-cache.yaml"
-mkdir -p "$FILE_CACHE_DIR"
+(umask 077; mkdir -p "$FILE_CACHE_DIR")
 ./blobfuse2 gen-test-config \
 	--config-file=azure_file_benchmark.yaml \
 	--container-name="$BENCH_CONTAINER" \
