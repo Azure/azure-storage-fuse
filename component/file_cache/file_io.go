@@ -232,18 +232,12 @@ func (fc *FileCache) download(entry *fileEntry, options internal.OpenFileOptions
 	}
 
 	if fileSize > 0 {
-		if fc.diskHighWaterMark != 0 {
-			currSize, err := common.GetUsage(fc.tmpPath)
-			if err != nil {
-				log.Err("FileCache::OpenFile : error getting current usage of cache [%s]", err.Error())
-			} else if (currSize + float64(fileSize)) > fc.diskHighWaterMark {
-				log.Err("FileCache::OpenFile : cache size limit reached [%f] failed to open %s", currSize, options.Name)
-				_ = f.Close()
-				if err := fc.files.deleteLocalCopy(entry, fc.local); err != nil {
-					log.Err("FileCache::OpenFile : Failed to remove file %s [%s]", options.Name, err.Error())
-				}
-				return syscall.ENOSPC
+		if fc.exceedsHardLimit("OpenFile", options.Name, fileSize) {
+			_ = f.Close()
+			if err := fc.files.deleteLocalCopy(entry, fc.local); err != nil {
+				log.Err("FileCache::OpenFile : Failed to remove file %s [%s]", options.Name, err.Error())
 			}
+			return syscall.ENOSPC
 		}
 		// Download/Copy the file from storage to the local file.
 		err = fc.NextComponent().CopyToFile(
@@ -452,11 +446,12 @@ func (fc *FileCache) WriteFile(options *internal.WriteFileOptions) (int, error) 
 	}
 
 	if fc.diskHighWaterMark != 0 {
-		currSize, err := common.GetUsage(fc.tmpPath)
-		if err != nil {
-			log.Err("FileCache::WriteFile : error getting current usage of cache [%s]", err.Error())
-		} else if (currSize + float64(len(options.Data))) > fc.diskHighWaterMark {
-			log.Err("FileCache::WriteFile : cache size limit reached [%f] failed to open %s", fc.maxCacheSizeMB, options.Handle.Path)
+		// Only what the write adds past the end of the file takes more space in the cache.
+		growth := options.Offset + int64(len(options.Data))
+		if info, err := f.Stat(); err == nil {
+			growth -= info.Size()
+		}
+		if fc.exceedsHardLimit("WriteFile", options.Handle.Path, growth) {
 			return 0, syscall.ENOSPC
 		}
 	}

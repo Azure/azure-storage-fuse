@@ -6,6 +6,7 @@ package file_cache
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"fmt"
 	"io"
 	"io/fs"
@@ -3308,7 +3309,10 @@ func (suite *fileCacheTestSuite) TestHardLimitOnSize() {
 	err := os.WriteFile(suite.fake_storage_path+"/"+pathbig, data, 0777)
 	suite.assert.NoError(err)
 
-	data = make([]byte, 1*MB)
+	// max-size-mb 2 and the default high threshold of 80% leave 1.6 MB: the small files fit in the cache together,
+	// and the big ones don't fit even into an empty cache.
+	smallSize := MB / 2
+	data = make([]byte, smallSize)
 	pathsmall := "filesmall"
 	err = os.WriteFile(suite.fake_storage_path+"/"+pathsmall, data, 0777)
 	suite.assert.NoError(err)
@@ -3332,10 +3336,10 @@ func (suite *fileCacheTestSuite) TestHardLimitOnSize() {
 	options1 := internal.CreateFileOptions{Name: pathsmall + "_new", Mode: 0777}
 	f, err = suite.fileCache.CreateFile(options1)
 	suite.assert.NoError(err)
-	data = make([]byte, 1*MB)
+	data = make([]byte, smallSize)
 	n, err := suite.fileCache.WriteFile(&internal.WriteFileOptions{Handle: f, Offset: 0, Data: data})
 	suite.assert.NoError(err)
-	suite.assert.Equal(1*MB, n)
+	suite.assert.Equal(smallSize, n)
 	err = suite.fileCache.ReleaseFile(internal.ReleaseFileOptions{Handle: f})
 	suite.assert.NoError(err)
 
@@ -3351,12 +3355,54 @@ func (suite *fileCacheTestSuite) TestHardLimitOnSize() {
 	suite.assert.NoError(err)
 
 	// try opening small file
-	err = suite.fileCache.TruncateFile(internal.TruncateFileOptions{Name: pathsmall, NewSize: 1 * MB})
+	err = suite.fileCache.TruncateFile(internal.TruncateFileOptions{Name: pathsmall, NewSize: int64(smallSize)})
 	suite.assert.NoError(err)
 
 	// try opening small file
 	err = suite.fileCache.TruncateFile(internal.TruncateFileOptions{Name: pathsmall, NewSize: 3 * MB})
 	suite.assert.Error(err)
+}
+
+// hard-limit counts what the cache already holds: once its usage is past the high threshold of max-size-mb, a
+// download, a write past the end of a file and a truncate that makes a local copy longer fail with ENOSPC. Writing or
+// truncating within a file takes no more space, and neither does truncating a file that has no local copy.
+func (suite *fileCacheTestSuite) TestHardLimitCountsCacheUsage() {
+	defer suite.cleanupTest()
+	config := fmt.Sprintf("file_cache:\n  path: %s\n  offload-io: true\n  hard-limit: true\n  max-size-mb: 2\n\nloopbackfs:\n  path: %s",
+		suite.cache_path, suite.fake_storage_path)
+	suite.setupTestHelper(config)
+	fc := suite.fileCache
+
+	const size = 4096
+	for _, name := range []string{"open", "other", "remote"} {
+		suite.Require().NoError(os.WriteFile(filepath.Join(suite.fake_storage_path, name), make([]byte, size), 0644))
+	}
+	h, err := fc.OpenFile(internal.OpenFileOptions{Name: "open", Flags: os.O_RDWR, Mode: 0644})
+	suite.Require().NoError(err)
+	defer func() { suite.NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: h})) }()
+
+	// Fill the cache past the 1.6 MB that max-size-mb 2 and the default high threshold of 80% allow, with a file that
+	// eviction doesn't know about. Random data, so that a compressing file system doesn't store less.
+	filler := make([]byte, 1800*1024)
+	_, err = rand.Read(filler)
+	suite.Require().NoError(err)
+	suite.Require().NoError(os.WriteFile(filepath.Join(suite.cache_path, "filler"), filler, 0644))
+
+	_, err = fc.OpenFile(internal.OpenFileOptions{Name: "other", Flags: os.O_RDONLY, Mode: 0644})
+	suite.ErrorIs(err, syscall.ENOSPC, "download")
+
+	n, err := fc.WriteFile(&internal.WriteFileOptions{Handle: h, Offset: 0, Data: make([]byte, size)})
+	suite.NoError(err, "write within the file")
+	suite.Equal(size, n)
+	_, err = fc.WriteFile(&internal.WriteFileOptions{Handle: h, Offset: size, Data: make([]byte, size)})
+	suite.ErrorIs(err, syscall.ENOSPC, "write past the end of the file")
+
+	err = fc.TruncateFile(internal.TruncateFileOptions{Name: "open", Handle: h, NewSize: size})
+	suite.NoError(err, "truncate to the same size")
+	err = fc.TruncateFile(internal.TruncateFileOptions{Name: "open", Handle: h, NewSize: 2 * size})
+	suite.ErrorIs(err, syscall.ENOSPC, "truncate that makes the file longer")
+	err = fc.TruncateFile(internal.TruncateFileOptions{Name: "remote", NewSize: 2 * size})
+	suite.NoError(err, "truncate of a file without a local copy")
 }
 
 // create a list of empty directories in local and storage and then try to delete those to validate empty directories

@@ -8,7 +8,6 @@ import (
 	"io/fs"
 	"syscall"
 
-	"github.com/Azure/azure-storage-fuse/v2/common"
 	"github.com/Azure/azure-storage-fuse/v2/common/log"
 	"github.com/Azure/azure-storage-fuse/v2/internal"
 	"github.com/Azure/azure-storage-fuse/v2/internal/handlemap"
@@ -234,16 +233,6 @@ func (fc *FileCache) TruncateFile(options internal.TruncateFileOptions) error {
 		return err
 	}
 
-	if fc.diskHighWaterMark != 0 {
-		currSize, err := common.GetUsage(fc.tmpPath)
-		if err != nil {
-			log.Err("FileCache::TruncateFile : error getting current usage of cache [%s]", err.Error())
-		} else if (currSize + float64(options.NewSize)) > fc.diskHighWaterMark {
-			log.Err("FileCache::TruncateFile : cache size limit reached [%f] failed to open %s", fc.maxCacheSizeMB, options.Name)
-			return syscall.ENOSPC
-		}
-	}
-
 	if options.Handle != nil {
 		// The call is coming from an open handle, so we can just truncate the local file, and the change will be
 		// flushed to storage on close.
@@ -251,6 +240,16 @@ func (fc *FileCache) TruncateFile(options internal.TruncateFileOptions) error {
 		if f == nil {
 			log.Err("FileCache::TruncateFile : error [couldn't find fd in handle] %s", options.Handle.Path)
 			return syscall.EBADF
+		}
+
+		if fc.diskHighWaterMark != 0 {
+			growth := options.NewSize
+			if info, err := f.Stat(); err == nil {
+				growth -= info.Size()
+			}
+			if fc.exceedsHardLimit("TruncateFile", options.Handle.Path, growth) {
+				return syscall.ENOSPC
+			}
 		}
 
 		err := f.Truncate(options.NewSize)
@@ -266,6 +265,15 @@ func (fc *FileCache) TruncateFile(options internal.TruncateFileOptions) error {
 
 	entry := fc.files.lock(options.Name)
 	defer fc.files.unlock(entry)
+
+	// Only a local copy takes space in the cache: a file without one is truncated in storage only.
+	if fc.diskHighWaterMark != 0 {
+		if info, err := fc.local.stat(options.Name); err == nil &&
+			fc.exceedsHardLimit("TruncateFile", options.Name, options.NewSize-info.Size()) {
+			return syscall.ENOSPC
+		}
+	}
+
 	entry.localStale.Store(true) // storage truncates the file before the local copy is truncated
 
 	err := fc.NextComponent().TruncateFile(options)

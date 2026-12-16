@@ -161,6 +161,25 @@ func (fc *FileCache) StatFs() (*syscall.Statfs_t, bool, error) {
 	return statfs, true, nil
 }
 
+// exceedsHardLimit reports whether hard-limit keeps the cache from growing by size bytes, for the named file: when
+// the cache's usage would pass the high threshold of max-size-mb. It reports false when the usage can't be measured.
+func (fc *FileCache) exceedsHardLimit(method, name string, size int64) bool {
+	if fc.diskHighWaterMark == 0 || size <= 0 {
+		return false
+	}
+	usage, err := common.GetUsage(fc.tmpPath)
+	if err != nil {
+		log.Err("FileCache::%s : error getting current usage of cache [%s]", method, err.Error())
+		return false
+	}
+	usage = usage * MB // GetUsage reports MB, and diskHighWaterMark is in bytes
+	if usage+float64(size) > fc.diskHighWaterMark {
+		log.Err("FileCache::%s : cache size limit reached [%.0f bytes used], %s needs %d more bytes", method, usage, name, size)
+		return true
+	}
+	return false
+}
+
 func (fc *FileCache) logCacheReuse() {
 	empty, err := isLocalDirEmpty(fc.tmpPath)
 	if err != nil {
