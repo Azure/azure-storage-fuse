@@ -1049,6 +1049,164 @@ func (suite *attrCacheTestSuite) TestGetAttrSyscallEnoentCachesNegativeEntry() {
 	suite.assert.True(item.isNegativeEntry())
 }
 
+func (suite *attrCacheTestSuite) TestGetAttrInvalidatedDuringFetch() {
+	defer suite.cleanupTest()
+	for _, test := range []struct {
+		name       string
+		lookupErr  error
+		freshErr   error
+		negative   bool
+		invalidate func(string) error
+	}{
+		{name: "truncate", invalidate: func(path string) error {
+			options := internal.TruncateFileOptions{Name: path, NewSize: 3}
+			suite.mock.EXPECT().TruncateFile(options).Return(nil)
+			return suite.attrCache.TruncateFile(options)
+		}},
+		{name: "create-after-enoent", lookupErr: syscall.ENOENT, invalidate: func(path string) error {
+			options := internal.CreateFileOptions{Name: path}
+			suite.mock.EXPECT().CreateFile(options).Return(handlemap.NewHandle(path), nil)
+			_, err := suite.attrCache.CreateFile(options)
+			return err
+		}},
+		{name: "delete", negative: true, invalidate: func(path string) error {
+			options := internal.DeleteFileOptions{Name: path}
+			suite.mock.EXPECT().DeleteFile(options).Return(nil)
+			return suite.attrCache.DeleteFile(options)
+		}},
+		{name: "delete-directory", freshErr: syscall.ENOENT, invalidate: func(path string) error {
+			options := internal.DeleteDirOptions{Name: filepath.Dir(path)}
+			suite.mock.EXPECT().DeleteDir(options).Return(nil)
+			return suite.attrCache.DeleteDir(options)
+		}},
+		{name: "sync-directory", invalidate: func(path string) error {
+			options := internal.SyncDirOptions{Name: filepath.Dir(path)}
+			suite.mock.EXPECT().SyncDir(options).Return(nil)
+			return suite.attrCache.SyncDir(options)
+		}},
+		{name: "sync-root", invalidate: func(string) error {
+			options := internal.SyncDirOptions{}
+			suite.mock.EXPECT().SyncDir(options).Return(nil)
+			return suite.attrCache.SyncDir(options)
+		}},
+		{name: "chmod", invalidate: func(path string) error {
+			options := internal.ChmodOptions{Name: path, Mode: 0600}
+			suite.mock.EXPECT().Chmod(options).Return(nil)
+			return suite.attrCache.Chmod(options)
+		}},
+		{name: "rename-destination", lookupErr: syscall.ENOENT, invalidate: func(path string) error {
+			options := internal.RenameFileOptions{Src: "source", Dst: path, SrcAttr: makeAttr("source")}
+			suite.mock.EXPECT().RenameFile(options).Return(nil)
+			return suite.attrCache.RenameFile(options)
+		}},
+	} {
+		suite.Run(test.name, func() {
+			check := assert.New(suite.T())
+			path := filepath.Join(test.name, "file")
+			options := internal.GetAttrOptions{Name: path}
+			stale := getPathAttr(path, 11, 0644, false)
+			started, resume := make(chan struct{}), make(chan struct{})
+			done := make(chan struct{})
+			suite.mock.EXPECT().GetAttr(options).DoAndReturn(func(internal.GetAttrOptions) (*internal.ObjAttr, error) {
+				close(started)
+				<-resume
+				return stale, test.lookupErr
+			})
+			var firstAttr *internal.ObjAttr
+			var firstErr error
+			go func() {
+				defer close(done)
+				firstAttr, firstErr = suite.attrCache.GetAttr(options)
+			}()
+			<-started
+			err := test.invalidate(path)
+			close(resume)
+			<-done
+			suite.Require().NoError(err)
+			check.Same(stale, firstAttr)
+			check.ErrorIs(firstErr, test.lookupErr)
+
+			if test.negative {
+				_, err = suite.attrCache.GetAttr(options)
+				check.ErrorIs(err, syscall.ENOENT)
+			} else {
+				fresh := getPathAttr(path, 3, 0600, false)
+				suite.mock.EXPECT().GetAttr(options).Return(fresh, test.freshErr)
+				attr, err := suite.attrCache.GetAttr(options)
+				check.ErrorIs(err, test.freshErr)
+				check.Same(fresh, attr)
+				attr, err = suite.attrCache.GetAttr(options)
+				check.ErrorIs(err, test.freshErr)
+				if test.freshErr == nil {
+					check.Same(fresh, attr)
+				}
+			}
+			check.Empty(suite.attrCache.lru.inFlight, "finished lookups must not retain generation state")
+		})
+	}
+}
+
+func (suite *attrCacheTestSuite) TestGetAttrFillSurvivesUnrelatedInvalidation() {
+	defer suite.cleanupTest()
+	options := internal.GetAttrOptions{Name: "parent/file"}
+	attr := makeAttr(options.Name)
+	suite.mock.EXPECT().GetAttr(options).DoAndReturn(func(internal.GetAttrOptions) (*internal.ObjAttr, error) {
+		suite.attrCache.lru.invalidatePath("parent/other")
+		suite.attrCache.lru.invalidateDirectory("par")
+		truncate := internal.TruncateFileOptions{Name: options.Name, NewSize: 0}
+		suite.mock.EXPECT().TruncateFile(truncate).Return(syscall.EACCES)
+		suite.assert.ErrorIs(suite.attrCache.TruncateFile(truncate), syscall.EACCES)
+		return attr, nil
+	})
+	_, err := suite.attrCache.GetAttr(options)
+	suite.Require().NoError(err)
+	cached, err := suite.attrCache.GetAttr(options)
+	suite.assert.NoError(err)
+	suite.assert.Same(attr, cached)
+}
+
+func (suite *attrCacheTestSuite) TestGetAttrOverlappingInvalidatedFills() {
+	defer suite.cleanupTest()
+	options := internal.GetAttrOptions{Name: "file"}
+	stale := getPathAttr(options.Name, 11, 0644, false)
+	firstStarted, firstResume, firstDone := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	secondStarted, secondResume, secondDone := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	suite.mock.EXPECT().GetAttr(options).DoAndReturn(func(internal.GetAttrOptions) (*internal.ObjAttr, error) {
+		close(firstStarted)
+		<-firstResume
+		return stale, nil
+	})
+	go func() {
+		defer close(firstDone)
+		_, _ = suite.attrCache.GetAttr(options)
+	}()
+	<-firstStarted
+	suite.mock.EXPECT().GetAttr(options).DoAndReturn(func(internal.GetAttrOptions) (*internal.ObjAttr, error) {
+		close(secondStarted)
+		<-secondResume
+		return stale, nil
+	})
+	go func() {
+		defer close(secondDone)
+		_, _ = suite.attrCache.GetAttr(options)
+	}()
+	<-secondStarted
+	suite.attrCache.lru.invalidatePath(options.Name)
+	close(firstResume)
+	<-firstDone
+
+	fresh := getPathAttr(options.Name, 3, 0644, false)
+	suite.mock.EXPECT().GetAttr(options).Return(fresh, nil)
+	_, err := suite.attrCache.GetAttr(options)
+	close(secondResume)
+	<-secondDone
+	suite.Require().NoError(err)
+	attr, err := suite.attrCache.GetAttr(options)
+	suite.assert.NoError(err)
+	suite.assert.Same(fresh, attr)
+	suite.assert.Empty(suite.attrCache.lru.inFlight, "all overlapping lookups have finished")
+}
+
 // Tests Cache Timeout
 func (suite *attrCacheTestSuite) TestCacheTimeout() {
 	defer suite.cleanupTest()

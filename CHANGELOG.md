@@ -9,6 +9,7 @@ This release includes all changes of [2.5.7-preview.1](https://github.com/Azure/
 - Add the `--max-fuse-threads` mount option, which sets `libfuse.max-fuse-threads` on the command line, for example in the mount options of the Azure Blob CSI driver. ([PR #2531](https://github.com/Azure/azure-storage-fuse/pull/2531))
 
 **Bug Fixes**
+- Prevent in-flight `attr_cache` lookups from caching stale attributes or `ENOENT` after a successful same-mount mutation invalidates or replaces the entry. Previously, a concurrent truncate could restore an old size, or a create could remain hidden until the stale negative entry expired.
 - Preserve cached attributes when closing files on read-only `xload` mounts. Flushes now stop in `xload` instead of needlessly invalidating downstream attribute-cache entries and causing storage lookups before their TTL expires. ([PR #2576](https://github.com/Azure/azure-storage-fuse/pull/2576))
 - Improve stability when handling malformed input and error conditions. ([PR #2573](https://github.com/Azure/azure-storage-fuse/pull/2573))
 - Forward every FUSE flush to the pipeline, including clean Go handles, so custom components that track pending writes independently can wait for persistence and report failures from `close()` without requiring `fsync()` first. Native-write dirty tracking and explicitly configured lazy-write behavior are unchanged. ([PR #2572](https://github.com/Azure/azure-storage-fuse/pull/2572))
