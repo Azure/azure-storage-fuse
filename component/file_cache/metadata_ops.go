@@ -313,17 +313,13 @@ func (fc *FileCache) Chmod(options internal.ChmodOptions) error {
 	}
 
 	// Update the mode of the file in the local cache
-	info, err := fc.local.stat(options.Name)
-	if err == nil {
+	cached, err := fc.files.chmodLocalCopy(options.Name, fc.local, options.Mode)
+	if err != nil {
+		log.Err("FileCache::Chmod : error changing mode on the cached path %s [%s]", options.Name, err.Error())
+		return err
+	}
+	if cached {
 		fc.policy.CacheValid(options.Name)
-
-		if info.Mode() != options.Mode {
-			err = fc.local.chmod(options.Name, options.Mode)
-			if err != nil {
-				log.Err("FileCache::Chmod : error changing mode on the cached path %s [%s]", options.Name, err.Error())
-				return err
-			}
-		}
 	}
 
 	return nil

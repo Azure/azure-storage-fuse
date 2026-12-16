@@ -581,7 +581,7 @@ func (fc *FileCache) FlushFile(options internal.FlushFileOptions) error {
 	options.Handle.Flags.Clear(handlemap.HandleFlagDirty)
 	defer options.Handle.Flags.Clear(handlemap.HandleFlagFlushing)
 
-	if err := fc.upload(options.Handle.Path, f); err != nil {
+	if err := fc.upload(entry, options.Handle.Path, f); err != nil {
 		options.Handle.Flags.Set(handlemap.HandleFlagDirty) // the next flush or close retries the upload
 		return err
 	}
@@ -612,10 +612,15 @@ func flushWrites(f *os.File, name string) error {
 
 // upload copies the named file's local copy, which f has open, to storage, for FlushFile. The caller holds the
 // entry's lock.
-func (fc *FileCache) upload(name string, f *os.File) error {
+func (fc *FileCache) upload(entry *fileEntry, name string, f *os.File) error {
 	// Create a new handle for the SDK to use to upload (read local file)
 	// The local handle can still be used for read and write.
-	uploadHandle, finishUpload, err := fc.local.openForUpload(name, f)
+	// openForUpload can add read permission to the local copy. Chmod doesn't wait for uploads, so copyMu keeps it from
+	// changing the mode in between, and modeChanges tells whether it changed the mode during the upload.
+	entry.copyMu.Lock()
+	uploadHandle, restoreMode, err := fc.local.openForUpload(name, f)
+	modeChanges := entry.modeChanges
+	entry.copyMu.Unlock()
 	if err != nil {
 		log.Err("FileCache::FlushFile : error [unable to open upload handle] %s [%s]", name, err.Error())
 		return err
@@ -625,9 +630,19 @@ func (fc *FileCache) upload(name string, f *os.File) error {
 			Name: name,
 			File: uploadHandle,
 		})
+	if closeErr := uploadHandle.Close(); closeErr != nil {
+		err = errors.Join(err, closeErr)
+	}
 
-	if cleanupErr := finishUpload(); cleanupErr != nil {
-		err = errors.Join(err, cleanupErr)
+	if restoreMode != nil {
+		entry.copyMu.Lock()
+		// After a Chmod, the local copy has the mode it must keep.
+		if entry.modeChanges == modeChanges {
+			if restoreErr := restoreMode(); restoreErr != nil {
+				err = errors.Join(err, restoreErr)
+			}
+		}
+		entry.copyMu.Unlock()
 	}
 
 	if err != nil {
