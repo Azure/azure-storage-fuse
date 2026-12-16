@@ -311,8 +311,7 @@ func NewUUIDWithLength(length int64) []byte {
 	u := make([]byte, length)
 	// Set all bits to randomly (or pseudo-randomly) chosen values.
 	_, err := rand.Read(u[:])
-	// Short Azure block IDs may not have room for the UUID fields.
-	if err == nil && len(u) > 8 {
+	if err == nil {
 		u[8] = (u[8] | 0x40) & 0x7F // u.setVariant(ReservedRFC4122)
 		var version byte = 4
 		u[6] = (u[6] & 0xF) | (version << 4) // u.setVersion(4)
