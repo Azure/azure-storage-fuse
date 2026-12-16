@@ -84,6 +84,8 @@ type Component interface {
 	//       descriptor refers to an open file handle, e.g. due to dup(), dup2() or fork() calls.  It is not possible to
 	//       determine if a flush is final, so each flush should be treated equally. Multiple write-flush sequences are
 	//       relatively rare, so this shouldn't be a problem.
+	// FUSE forwards flush even when Handle.Dirty() is false. Components own the decision whether pending writes
+	// need persisting, and must return persistence errors here rather than relying on ReleaseFile errors.
 	FlushFile(FlushFileOptions) error
 	// Release is called when there are no more references to an open file: all file descriptors are closed for this
 	// handle.

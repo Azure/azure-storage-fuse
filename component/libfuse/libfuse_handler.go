@@ -900,11 +900,7 @@ func libfuse_flush(path *C.char, fi *C.fuse_file_info_t) C.int {
 
 	markNativeWritesDirty(fileHandle, handle)
 
-	// If the file handle is not dirty, there is no need to flush
-	if !handle.Dirty() {
-		return 0
-	}
-
+	// Components may track pending writes independently of the frontend handle's dirty flag.
 	err := fuseFS.NextComponent().FlushFile(internal.FlushFileOptions{Handle: handle})
 	if err != nil {
 		log.Err("Libfuse::libfuse_flush : error flushing file %s, handle: %d [%s]", handle.Path, handle.ID, err.Error())
