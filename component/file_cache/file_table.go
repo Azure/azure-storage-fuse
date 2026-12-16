@@ -28,9 +28,13 @@ type fileEntry struct {
 	handles      int       // open handles
 	downloadTime time.Time // when the local copy was downloaded, or last found to match storage; zero without one
 
-	// copyMu serializes deleting the local copy with recording a pending chmod for it, see setChmodPending. Taken
-	// after mu.
+	// copyMu serializes deleting the local copy with recording a pending chmod for it, see setChmodPending, and
+	// Chmod's change of the copy's mode with the upload's, see chmodLocalCopy. Taken after mu.
 	copyMu sync.Mutex
+
+	// modeChanges counts the changes of the local copy's mode by Chmod, so that an upload that added read permission to
+	// the copy doesn't put back the mode it found after a Chmod replaced it. Guarded by copyMu.
+	modeChanges uint64
 
 	// chmodPending reports that storage doesn't have the mode of the file's local copy yet, because the file wasn't in
 	// storage when the mode was set. FlushFile sets the local copy's mode in storage after the next upload, so the
@@ -127,6 +131,29 @@ func (t *fileTable) setChmodPending(name string, local *localStore) {
 	}
 	e.copyMu.Unlock()
 	t.release(e)
+}
+
+// chmodLocalCopy sets the mode of the named file's local copy for Chmod, and reports whether the file has a local
+// copy. Chmod doesn't take the file's lock, so it can run while an upload has added read permission to the copy, see
+// openForUpload. copyMu orders the two, and modeChanges tells the upload that the copy has the mode Chmod set, which
+// the upload mustn't replace with the mode it found.
+func (t *fileTable) chmodLocalCopy(name string, local *localStore, mode fs.FileMode) (bool, error) {
+	e := t.acquire(name)
+	defer t.release(e)
+	e.copyMu.Lock()
+	defer e.copyMu.Unlock()
+
+	info, err := local.stat(name)
+	if err != nil {
+		return false, nil
+	}
+	if info.Mode() != mode {
+		if err := local.chmod(name, mode); err != nil {
+			return true, err
+		}
+	}
+	e.modeChanges++
+	return true, nil
 }
 
 // release drops a reference that acquire returned without the entry's lock, and removes the entry if the file doesn't

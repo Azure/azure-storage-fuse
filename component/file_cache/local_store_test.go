@@ -76,7 +76,7 @@ func (suite *localStoreTestSuite) TestOpenForUploadRestoresMode() {
 	}
 	suite.Require().ErrorIs(err, fs.ErrPermission)
 
-	f, finishUpload, err := suite.store.openForUpload("file", cached)
+	f, restoreMode, err := suite.store.openForUpload("file", cached)
 	suite.Require().NoError(err)
 	defer f.Close()
 
@@ -88,7 +88,7 @@ func (suite *localStoreTestSuite) TestOpenForUploadRestoresMode() {
 	suite.NoError(err)
 	suite.Equal("data", string(data))
 
-	suite.NoError(finishUpload())
+	suite.NoError(restoreMode())
 	info, err = os.Stat(path)
 	suite.Require().NoError(err)
 	suite.Equal(fs.FileMode(0200), info.Mode().Perm())
@@ -102,7 +102,7 @@ func (suite *localStoreTestSuite) TestOpenForUploadRestoresModeOnReopenFailure()
 	defer cached.Close()
 
 	attempts := 0
-	f, finishUpload, err := suite.store.openForUploadWith("file", cached, func(path string) (*os.File, error) {
+	f, restoreMode, err := suite.store.openForUploadWith("file", cached, func(path string) (*os.File, error) {
 		attempts++
 		if attempts == 1 {
 			return nil, &os.PathError{Op: "open", Path: path, Err: syscall.EACCES}
@@ -114,7 +114,7 @@ func (suite *localStoreTestSuite) TestOpenForUploadRestoresModeOnReopenFailure()
 	})
 	suite.ErrorIs(err, syscall.EMFILE)
 	suite.Nil(f)
-	suite.Nil(finishUpload)
+	suite.Nil(restoreMode)
 
 	info, err := os.Stat(path)
 	suite.Require().NoError(err)
@@ -145,7 +145,7 @@ func (suite *localStoreTestSuite) TestOpenForUploadRestoresModeWithoutParentSear
 				suite.Require().ErrorIs(err, fs.ErrPermission)
 			}
 			attempts := 0
-			upload, finishUpload, err := suite.store.openForUploadWith(name+"/file", cached, func(path string) (*os.File, error) {
+			upload, restoreMode, err := suite.store.openForUploadWith(name+"/file", cached, func(path string) (*os.File, error) {
 				attempts++
 				if attempts == 1 {
 					return nil, &os.PathError{Op: "open", Path: path, Err: syscall.EACCES}
@@ -158,12 +158,12 @@ func (suite *localStoreTestSuite) TestOpenForUploadRestoresModeWithoutParentSear
 			if reopenFails {
 				suite.ErrorIs(err, fs.ErrPermission)
 				suite.Nil(upload)
-				suite.Nil(finishUpload)
+				suite.Nil(restoreMode)
 			} else {
 				suite.Require().NoError(err)
 				defer upload.Close()
 				denySearch()
-				suite.NoError(finishUpload())
+				suite.NoError(restoreMode())
 			}
 			info, err := cached.Stat()
 			suite.Require().NoError(err)
@@ -178,7 +178,7 @@ func (suite *localStoreTestSuite) TestOpenForUploadReopenFailureIncludesRestoreE
 	defer cached.Close()
 
 	attempts := 0
-	upload, finishUpload, err := suite.store.openForUploadWith("file", cached, func(path string) (*os.File, error) {
+	upload, restoreMode, err := suite.store.openForUploadWith("file", cached, func(path string) (*os.File, error) {
 		attempts++
 		if attempts == 1 {
 			return nil, &os.PathError{Op: "open", Path: path, Err: syscall.EACCES}
@@ -189,7 +189,7 @@ func (suite *localStoreTestSuite) TestOpenForUploadReopenFailureIncludesRestoreE
 	suite.ErrorIs(err, syscall.EMFILE)
 	suite.ErrorIs(err, os.ErrClosed)
 	suite.Nil(upload)
-	suite.Nil(finishUpload)
+	suite.Nil(restoreMode)
 }
 
 // After a rename, the file at the handle's name can be a different file. Neither file's mode may change then.
@@ -200,13 +200,13 @@ func (suite *localStoreTestSuite) TestOpenForUploadLeavesRenamedFile() {
 	suite.Require().NoError(os.WriteFile(filepath.Join(suite.store.dir, "reused"), []byte("new"), 0200))
 
 	attempts := 0
-	upload, finishUpload, err := suite.store.openForUploadWith("reused", cached, func(path string) (*os.File, error) {
+	upload, restoreMode, err := suite.store.openForUploadWith("reused", cached, func(path string) (*os.File, error) {
 		attempts++
 		return nil, &os.PathError{Op: "open", Path: path, Err: syscall.EACCES}
 	})
 	suite.ErrorIs(err, syscall.EACCES)
 	suite.Nil(upload)
-	suite.Nil(finishUpload)
+	suite.Nil(restoreMode)
 	suite.Equal(1, attempts, "the upload must not retry after changing the mode of another file")
 	for _, name := range []string{"renamed", "reused"} {
 		info, err := os.Stat(filepath.Join(suite.store.dir, name))

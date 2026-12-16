@@ -2899,6 +2899,61 @@ func (suite *fileCacheTestSuite) TestChmodDuringUpload() {
 	suite.NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: handle}))
 }
 
+// The upload of a local copy without read permission adds read permission until it is done. A Chmod during the
+// upload, which doesn't wait for it, sets the mode that the copy keeps: the upload mustn't put back the mode it found,
+// and the pending chmod that FlushFile sends to storage after the upload must have the mode that Chmod set.
+func (suite *fileCacheTestSuite) TestChmodDuringUploadOfUnreadableFile() {
+	// The upload adds read permission only when the process can't read the copy without it, which root can.
+	probe := filepath.Join(suite.T().TempDir(), "probe")
+	suite.Require().NoError(os.WriteFile(probe, nil, 0200))
+	if f, err := os.Open(probe); err == nil {
+		suite.Require().NoError(f.Close())
+		suite.T().Skip("the process can read a file without read permission, as root can")
+	}
+
+	mockCtrl := gomock.NewController(suite.T())
+	defer mockCtrl.Finish()
+	fc, mockComponent, cachePath, cleanup := suite.setupMockFileCacheForFlush(mockCtrl)
+	defer cleanup()
+
+	// A mode other than the default records a pending chmod, for storage, which doesn't have the file yet.
+	const name = "write-only"
+	handle, err := fc.CreateFile(internal.CreateFileOptions{Name: name, Mode: 0200})
+	suite.Require().NoError(err)
+
+	uploading, finish := make(chan struct{}), make(chan struct{})
+	var finishOnce sync.Once
+	release := func() { finishOnce.Do(func() { close(finish) }) }
+	defer release()
+	mockComponent.EXPECT().CopyFromFile(gomock.Any()).DoAndReturn(func(internal.CopyFromFileOptions) error {
+		close(uploading)
+		<-finish
+		return nil
+	})
+	storageModes := make(chan fs.FileMode, 2) // Chmod's, then the pending chmod's
+	mockComponent.EXPECT().Chmod(gomock.Any()).DoAndReturn(func(o internal.ChmodOptions) error {
+		storageModes <- o.Mode
+		return nil
+	}).Times(2)
+
+	flushed := flushAsync(fc, handle)
+	select {
+	case <-uploading:
+	case <-time.After(5 * time.Second):
+		suite.FailNow("FlushFile did not start uploading")
+	}
+	suite.Require().NoError(fc.Chmod(internal.ChmodOptions{Name: name, Mode: 0600}))
+	release()
+	suite.Require().NoError(<-flushed)
+
+	info, err := os.Stat(filepath.Join(cachePath, name))
+	suite.Require().NoError(err)
+	suite.Equal(fs.FileMode(0600), info.Mode().Perm(), "the local copy must keep the mode that Chmod set")
+	suite.Equal(fs.FileMode(0600), <-storageModes)
+	suite.Equal(fs.FileMode(0600), <-storageModes, "the pending chmod must send the mode that Chmod set")
+	suite.NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: handle}))
+}
+
 // While chmod of a new file waits for storage, listing its directory must still show the file.
 func (suite *fileCacheTestSuite) TestStreamDirDuringChmod() {
 	mockCtrl := gomock.NewController(suite.T())

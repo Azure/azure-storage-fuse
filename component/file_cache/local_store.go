@@ -62,10 +62,11 @@ func (s *localStore) createFile(name string, flag int, perm fs.FileMode) (*os.Fi
 	return os.OpenFile(path, flag, perm)
 }
 
-// openForUpload keeps temporary read permission until the returned cleanup runs after upload.
-// This preserves reads on NFS and the final ctime update at upload completion.
-// cached must stay open until cleanup restores its mode without resolving the path again.
-// The mode changes only if cached is the file at the path, which may not be the case after a rename.
+// openForUpload opens the named file's local copy for an upload to read. If the copy has no read permission, it adds
+// read permission, and returns restoreMode, which puts back the mode that the copy had; otherwise restoreMode is nil.
+// Keeping read permission until the upload is done preserves reads on NFS and the final ctime update at upload
+// completion. cached must stay open until restoreMode runs, which changes the mode through it without resolving the
+// path again. The mode changes only if cached is the file at the path, which may not be the case after a rename.
 func (s *localStore) openForUpload(name string, cached *os.File) (*os.File, func() error, error) {
 	return s.openForUploadWith(name, cached, os.Open)
 }
@@ -74,7 +75,7 @@ func (s *localStore) openForUploadWith(name string, cached *os.File, open func(s
 	path := s.path(name)
 	f, err := open(path)
 	if err == nil {
-		return f, f.Close, nil
+		return f, nil, nil
 	}
 	if !errors.Is(err, fs.ErrPermission) {
 		return nil, nil, err
@@ -107,9 +108,7 @@ func (s *localStore) openForUploadWith(name string, cached *os.File, open func(s
 		}
 		return nil, nil, err
 	}
-	return f, func() error {
-		return errors.Join(f.Close(), restoreMode())
-	}, nil
+	return f, restoreMode, nil
 }
 
 func (s *localStore) chmod(name string, mode fs.FileMode) error {
