@@ -492,6 +492,12 @@ func (xl *Xload) OpenFile(options internal.OpenFileOptions) (*handlemap.Handle, 
 	return handle, nil
 }
 
+// Xload is read-only; forwarding flush would invalidate downstream caches without a mutation.
+func (xl *Xload) FlushFile(options internal.FlushFileOptions) error {
+	log.Trace("Xload::FlushFile : name=%s", options.Handle.Path)
+	return nil
+}
+
 func (xl *Xload) ReleaseFile(options internal.ReleaseFileOptions) error {
 	// Lock the file so that while close is in progress no one can open the file again
 	flock := xl.fileLocks.Get(options.Handle.Path)

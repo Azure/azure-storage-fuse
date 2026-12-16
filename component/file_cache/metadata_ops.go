@@ -56,9 +56,9 @@ func (fc *FileCache) DeleteFile(options internal.DeleteFileOptions) error {
 		return err
 	}
 
-	flock := fc.fileLocks.Get(options.Name)
-	flock.Lock()
-	defer flock.Unlock()
+	entry := fc.files.lock(options.Name)
+	defer fc.files.unlock(entry)
+	entry.localStale.Store(true) // storage deletes the file before the local copy is deleted
 
 	err := fc.NextComponent().DeleteFile(options)
 	_, err = fc.validateStorageError(options.Name, err, "DeleteFile", false)
@@ -67,7 +67,7 @@ func (fc *FileCache) DeleteFile(options internal.DeleteFileOptions) error {
 		return err
 	}
 
-	err = fc.local.deleteFile(options.Name)
+	err = fc.files.deleteLocalCopy(entry, fc.local)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		log.Err("FileCache::DeleteFile : failed to delete local file %s [%s]", options.Name, err.Error())
 	}
@@ -111,14 +111,17 @@ func (fc *FileCache) GetAttr(options internal.GetAttrOptions) (*internal.ObjAttr
 	// All directory operations are guaranteed to be synced with storage so they cannot be in a case 2 or 3 state.
 	if err == nil && !info.IsDir() {
 		if exists { // Case 3 (file in storage and in local cache) so update the relevant attributes
-			// Return from local cache only if file is not under download or deletion
-			// If file is under download then taking size or mod time from it will be incorrect.
-			if !fc.fileLocks.Locked(options.Name) {
+			// Use the local copy's size and time unless an operation is downloading, changing or deleting it to match
+			// storage: then they may be wrong.
+			if !fc.files.localStale(options.Name) {
 				log.Debug("FileCache::GetAttr : updating %s from local cache", options.Name)
-				attrs.Size = info.Size()
-				attrs.Mtime = info.ModTime()
+				// Change a copy: the next component can keep the attributes it returned, as attr_cache does.
+				merged := *attrs
+				merged.Size = info.Size()
+				merged.Mtime = info.ModTime()
+				attrs = &merged
 			} else {
-				log.Debug("FileCache::GetAttr : %s is locked, use storage attributes", options.Name)
+				log.Debug("FileCache::GetAttr : local copy of %s is being updated, use storage attributes", options.Name)
 			}
 		} else { // Case 2 (file only in local cache) so create a new attributes and add them to the storage attributes
 			log.Debug("FileCache::GetAttr : serving %s attr from local cache", options.Name)
@@ -147,13 +150,26 @@ func (fc *FileCache) RenameFile(options internal.RenameFileOptions) error {
 		return err
 	}
 
-	sflock := fc.fileLocks.Get(options.Src)
-	sflock.Lock()
-	defer sflock.Unlock()
+	srcEntry := fc.files.lock(options.Src)
+	defer fc.files.unlock(srcEntry)
 
-	dflock := fc.fileLocks.Get(options.Dst)
-	dflock.Lock()
-	defer dflock.Unlock()
+	dstEntry := fc.files.lock(options.Dst)
+	defer fc.files.unlock(dstEntry)
+
+	// Storage renames the file before the local copies are renamed or deleted.
+	srcEntry.localStale.Store(true)
+	dstEntry.localStale.Store(true)
+
+	// The caller usually got SrcAttr from GetAttr, which reports a local copy's size and time. They aren't storage's
+	// while the copy has changes that aren't uploaded, or whose upload failed, and the next component can keep SrcAttr
+	// as the destination's attributes, as attr_cache does. So pass a copy of storage's attributes, or none, which makes
+	// attr_cache look the destination up again. Look them up even without a local copy, which eviction can have
+	// deleted after the caller's GetAttr. The source's lock keeps its uploads from running meanwhile.
+	options.SrcAttr = nil
+	if attr, err := fc.NextComponent().GetAttr(internal.GetAttrOptions{Name: options.Src}); err == nil {
+		copied := *attr // the next component can change SrcAttr, and keep the attributes that it returns
+		options.SrcAttr = &copied
+	}
 
 	err := fc.NextComponent().RenameFile(options)
 	_, err = fc.validateStorageError(options.Src, err, "RenameFile", false)
@@ -175,15 +191,23 @@ func (fc *FileCache) RenameFile(options internal.RenameFileOptions) error {
 		// If there was a problem in local rename then delete the destination file
 		// it might happen that dest file was already there and local rename failed
 		// so deleting local dest file ensures next open of that will get the updated file from container
-		err = fc.local.deleteFile(options.Dst)
+		err = fc.files.deleteLocalCopy(dstEntry, fc.local)
 		if err != nil && !errors.Is(err, fs.ErrNotExist) {
 			log.Err("FileCache::RenameFile : failed to delete local file %s [%s]", options.Dst, err.Error())
 		}
 
 		fc.policy.CachePurge(options.Dst)
+	} else {
+		// The local copy has the new name now, and so does what file_cache knows about it: when it was downloaded, and
+		// that storage doesn't have its mode yet. A pending chmod of the destination stays, because a Chmod of the
+		// destination can record one for the renamed copy before this runs.
+		dstEntry.downloadTime = srcEntry.downloadTime
+		if srcEntry.chmodPending.Load() {
+			dstEntry.chmodPending.Store(true)
+		}
 	}
 
-	err = fc.local.deleteFile(options.Src)
+	err = fc.files.deleteLocalCopy(srcEntry, fc.local)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		log.Err("FileCache::RenameFile : failed to delete local file %s [%s]", options.Src, err.Error())
 	}
@@ -240,9 +264,9 @@ func (fc *FileCache) TruncateFile(options internal.TruncateFileOptions) error {
 		return nil
 	}
 
-	flock := fc.fileLocks.Get(options.Name)
-	flock.Lock()
-	defer flock.Unlock()
+	entry := fc.files.lock(options.Name)
+	defer fc.files.unlock(entry)
+	entry.localStale.Store(true) // storage truncates the file before the local copy is truncated
 
 	err := fc.NextComponent().TruncateFile(options)
 	_, err = fc.validateStorageError(options.Name, err, "TruncateFile", true)
@@ -285,7 +309,7 @@ func (fc *FileCache) Chmod(options internal.ChmodOptions) error {
 		return err
 	}
 	if deferred {
-		fc.missedChmodList.LoadOrStore(options.Name, true)
+		fc.files.setChmodPending(options.Name, fc.local)
 	}
 
 	// Update the mode of the file in the local cache

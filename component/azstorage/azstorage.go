@@ -563,6 +563,10 @@ func (az *AzStorage) Chown(options internal.ChownOptions) error {
 
 func (az *AzStorage) FlushFile(options internal.FlushFileOptions) error {
 	log.Trace("AzStorage::FlushFile : Flush file %s", options.Handle.Path)
+	// Cached blocks can be dirty independently of the handle.
+	if options.Handle.CacheObj == nil && !options.Handle.Dirty() {
+		return nil
+	}
 	return az.storage.StageAndCommit(options.Handle.Path, options.Handle.CacheObj.BlockOffsetList)
 }
 

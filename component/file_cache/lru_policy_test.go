@@ -44,7 +44,7 @@ func (suite *lruPolicyTestSuite) SetupTest() {
 		maxSizeMB:     0,
 		highThreshold: defaultMaxThreshold,
 		lowThreshold:  defaultMinThreshold,
-		fileLocks:     &common.LockMap{},
+		files:         newFileTable(),
 	}
 
 	suite.setupTestHelper(cfg)
@@ -86,7 +86,7 @@ func (suite *lruPolicyTestSuite) TestUpdateConfig() {
 		maxSizeMB:     10,
 		highThreshold: 70,
 		lowThreshold:  20,
-		fileLocks:     &common.LockMap{},
+		files:         newFileTable(),
 	}
 	err := suite.policy.UpdateConfig(config)
 	suite.assert.NoError(err)
@@ -164,7 +164,7 @@ func (suite *lruPolicyTestSuite) TestCacheInvalidateTimeout() {
 		maxSizeMB:     0,
 		highThreshold: defaultMaxThreshold,
 		lowThreshold:  defaultMinThreshold,
-		fileLocks:     &common.LockMap{},
+		files:         newFileTable(),
 	}
 
 	suite.setupTestHelper(config)
@@ -241,8 +241,7 @@ func (suite *lruPolicyTestSuite) TestPurgeRetriesBusyFile() {
 	suite.Require().NoError(os.Mkdir(filepath.Dir(path), 0777))
 	suite.Require().NoError(os.WriteFile(path, []byte("content"), 0600))
 
-	flock := suite.policy.fileLocks.Get(name)
-	flock.Lock()
+	entry := suite.policy.files.lock(name)
 	suite.False(suite.policy.deleteItem(name), "deleteItem must not wait for a busy file lock")
 
 	suite.policy.CachePurge(name)
@@ -251,7 +250,7 @@ func (suite *lruPolicyTestSuite) TestPurgeRetriesBusyFile() {
 		return os.IsNotExist(err)
 	}, 300*time.Millisecond, 10*time.Millisecond)
 
-	flock.Unlock()
+	suite.policy.files.unlock(entry)
 	suite.Eventually(func() bool {
 		_, err := os.Stat(path)
 		return os.IsNotExist(err)
@@ -285,7 +284,7 @@ func (suite *lruPolicyTestSuite) TestNewPurgesDoNotRetryBusyFile() {
 		maxEviction:   defaultMaxEviction,
 		highThreshold: defaultMaxThreshold,
 		lowThreshold:  defaultMinThreshold,
-		fileLocks:     &common.LockMap{},
+		files:         newFileTable(),
 	})
 	suite.Require().NoError(os.MkdirAll(suite.cachePath, 0777))
 
@@ -301,13 +300,12 @@ func (suite *lruPolicyTestSuite) TestNewPurgesDoNotRetryBusyFile() {
 
 	busy := filepath.Join(suite.cachePath, "busy")
 	suite.Require().NoError(os.WriteFile(busy, []byte("content"), 0600))
-	flock := suite.policy.fileLocks.Get("busy")
-	flock.Lock()
+	entry := suite.policy.files.lock("busy")
 	suite.policy.CachePurge("busy")
 	// The worker handles one batch at a time, so once two later requests are done it has tried the busy file.
 	purgeAndWait("first")
 	purgeAndWait("second")
-	flock.Unlock()
+	suite.policy.files.unlock(entry)
 
 	purgeAndWait("third")
 	_, err := os.Stat(busy)
@@ -337,7 +335,7 @@ func (suite *lruPolicyTestSuite) TestTimeout() {
 		maxSizeMB:     0,
 		highThreshold: defaultMaxThreshold,
 		lowThreshold:  defaultMinThreshold,
-		fileLocks:     &common.LockMap{},
+		files:         newFileTable(),
 	}
 
 	suite.setupTestHelper(config)
@@ -360,7 +358,7 @@ func (suite *lruPolicyTestSuite) TestMaxEvictionDefault() {
 		maxSizeMB:     0,
 		highThreshold: defaultMaxThreshold,
 		lowThreshold:  defaultMinThreshold,
-		fileLocks:     &common.LockMap{},
+		files:         newFileTable(),
 	}
 
 	suite.setupTestHelper(config)
@@ -387,7 +385,7 @@ func (suite *lruPolicyTestSuite) TestMaxEviction() {
 		maxSizeMB:     0,
 		highThreshold: defaultMaxThreshold,
 		lowThreshold:  defaultMinThreshold,
-		fileLocks:     &common.LockMap{},
+		files:         newFileTable(),
 	}
 
 	suite.setupTestHelper(config)
@@ -414,7 +412,7 @@ func (suite *lruPolicyTestSuite) TestPartialEvictionKeepsListLinked() {
 		maxEviction:   2,
 		highThreshold: defaultMaxThreshold,
 		lowThreshold:  defaultMinThreshold,
-		fileLocks:     &common.LockMap{},
+		files:         newFileTable(),
 	})
 	p := suite.policy
 
@@ -442,7 +440,7 @@ func (suite *lruPolicyTestSuite) TestShutdownPolicyIdempotent() {
 		maxEviction:   defaultMaxEviction,
 		highThreshold: defaultMaxThreshold,
 		lowThreshold:  defaultMinThreshold,
-		fileLocks:     &common.LockMap{},
+		files:         newFileTable(),
 	})
 	suite.assert.NoError(unstarted.ShutdownPolicy())
 
@@ -460,9 +458,9 @@ func (suite *lruPolicyTestSuite) TestShutdownDoesNotHangWhenValidateQueueFull() 
 	const busy = "busy"
 	suite.Require().NoError(os.WriteFile(filepath.Join(suite.cachePath, busy), []byte("content"), 0600))
 
-	flock := p.fileLocks.Get(busy)
-	flock.Inc()
-	defer flock.Dec()
+	entry := p.files.lock(busy)
+	entry.handles++ // an open handle keeps the file from being deleted
+	p.files.unlock(entry)
 
 	// Ensure busy is already in nodeMap so CacheValid takes the validateChan path.
 	p.cacheValidate(busy)

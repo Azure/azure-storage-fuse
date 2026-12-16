@@ -22,14 +22,14 @@ type cachePolicyConfig struct {
 	highThreshold float64
 	lowThreshold  float64
 
-	fileLocks *common.LockMap
+	files *fileTable
 
 	policyTrace bool
 	statsFn     func(op, key string, val any)
 }
 
 // cachePolicy tracks cached files by object name: the path relative to the cache directory,
-// which is also the key of the file's lock in fileLocks.
+// which is also the key of its entry in the fileTable.
 type cachePolicy interface {
 	StartPolicy() error
 	ShutdownPolicy() error

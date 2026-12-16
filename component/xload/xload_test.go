@@ -6,6 +6,7 @@ package xload
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,8 +16,11 @@ import (
 	"github.com/Azure/azure-storage-fuse/v2/common"
 	"github.com/Azure/azure-storage-fuse/v2/common/config"
 	"github.com/Azure/azure-storage-fuse/v2/common/log"
+	"github.com/Azure/azure-storage-fuse/v2/component/attr_cache"
 	"github.com/Azure/azure-storage-fuse/v2/component/loopback"
 	"github.com/Azure/azure-storage-fuse/v2/internal"
+
+	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/suite"
 )
@@ -450,6 +454,53 @@ func (suite *xloadTestSuite) TestXloadStartStop() {
 	time.Sleep(5 * time.Second)
 
 	validateMD5(suite.local_path, suite.fake_storage_path, suite.assert)
+}
+
+func (suite *xloadTestSuite) TestFlushPreservesAttrCache() {
+	defer suite.cleanupTest(false)
+	cachePath := suite.T().TempDir()
+	cfg := fmt.Sprintf("read-only: true\nxload:\n  path: %s\nattr_cache:\n  timeout-sec: 60\n  no-cache-on-list: true\n", cachePath)
+	suite.Require().NoError(config.ReadConfigFromReader(strings.NewReader(cfg)))
+
+	storage := internal.NewMockComponent(gomock.NewController(suite.T()))
+	cache := attr_cache.NewAttrCacheComponent()
+	cache.SetNextComponent(storage)
+	suite.Require().NoError(cache.Configure(true))
+	suite.Require().NoError(cache.Start(context.Background()))
+	defer func() { suite.assert.NoError(cache.Stop()) }()
+	xl, err := newTestXload(cache)
+	suite.Require().NoError(err)
+	defer xl.poolCancelFunc()
+
+	data := []byte("read-only data")
+	suite.Require().NoError(os.WriteFile(filepath.Join(cachePath, "file"), data, 0600))
+	xl.root, err = os.OpenRoot(cachePath)
+	suite.Require().NoError(err)
+	defer func() { suite.assert.NoError(xl.root.Close()) }()
+
+	options := internal.GetAttrOptions{Name: "file"}
+	attr := &internal.ObjAttr{Path: "file", Name: "file", Size: int64(len(data)), Mode: 0600}
+	storage.EXPECT().GetAttr(options).Return(attr, nil)
+	storage.EXPECT().FlushFile(gomock.Any()).Return(nil).AnyTimes()
+	_, err = xl.GetAttr(options)
+	suite.Require().NoError(err)
+	handle, err := xl.OpenFile(internal.OpenFileOptions{Name: "file", Flags: os.O_RDONLY})
+	suite.Require().NoError(err)
+	defer handle.GetFileObject().Close()
+	read, err := io.ReadAll(handle.GetFileObject())
+	suite.Require().NoError(err)
+	suite.assert.Equal(data, read)
+
+	for range 2 {
+		suite.Require().NoError(xl.FlushFile(internal.FlushFileOptions{Handle: handle}))
+		cached, err := xl.GetAttr(options)
+		suite.Require().NoError(err)
+		suite.assert.Same(attr, cached)
+	}
+	suite.Require().NoError(xl.ReleaseFile(internal.ReleaseFileOptions{Handle: handle}))
+	cached, err := xl.GetAttr(options)
+	suite.Require().NoError(err)
+	suite.assert.Same(attr, cached)
 }
 
 func (suite *xloadTestSuite) TestOpenFileAlreadyDownloaded() {

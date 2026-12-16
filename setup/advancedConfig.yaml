@@ -92,7 +92,8 @@ libfuse:
 entry_cache:
   timeout-sec: <cache eviction timeout (in sec). Default - 30 sec>
 
-# Xload configuration 
+# Xload configuration
+# Xload is read-only; closing files does not invalidate downstream attribute-cache entries.
 xload:
   block-size-mb: <size of each block to be cached in memory (in MB). Default - 16 MB>
   path: <path to local disk cache where downloaded files will be stored>

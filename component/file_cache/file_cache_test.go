@@ -1083,6 +1083,97 @@ func (suite *fileCacheTestSuite) TestDeleteFileError() {
 	suite.assert.EqualValues(syscall.ENOENT, err)
 }
 
+// isDownloadRequired decides whether OpenFile downloads a file: when it has no local copy, when the cache policy
+// doesn't know the local copy or timeout-sec has passed, and, once refresh-sec has passed since the download, when
+// storage has a newer time or another size. A file with open handles keeps its local copy. Storage is asked only when
+// a download may follow, and the local copy counts as stale when it is to be replaced.
+func (suite *fileCacheTestSuite) TestIsDownloadRequired() {
+	const name = "file"
+	localData := []byte("local copy")
+	localTime := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	storageAttr := func(mtime time.Time, size int64) *internal.ObjAttr {
+		return &internal.ObjAttr{Path: name, Name: name, Mtime: mtime, Size: size, Mode: 0644}
+	}
+	unchanged := storageAttr(localTime, int64(len(localData)))
+
+	tests := []struct {
+		name          string
+		local         bool          // the file has a local copy
+		notInPolicy   bool          // the cache policy doesn't know the file
+		expired       bool          // timeout-sec has passed since the local copy changed
+		handles       int           // open handles
+		refreshSec    uint32        // refresh-sec
+		sinceDownload time.Duration // time since the local copy was downloaded; zero: it has no download time
+		asksStorage   bool          // isDownloadRequired calls GetAttr, which returns storageAttr and storageErr
+		storageAttr   *internal.ObjAttr
+		storageErr    error
+		required      bool
+	}{
+		{name: "no local copy", asksStorage: true, storageAttr: unchanged, required: true},
+		{name: "local copy", local: true},
+		{name: "local copy not in cache policy", local: true, notInPolicy: true, asksStorage: true, storageAttr: unchanged, required: true},
+		{name: "expired local copy", local: true, expired: true, asksStorage: true, storageAttr: unchanged, required: true},
+		{name: "expired local copy with open handles", local: true, expired: true, handles: 1},
+		{name: "refresh not due", local: true, refreshSec: 60, sinceDownload: time.Second},
+		{name: "refresh due, unchanged in storage", local: true, refreshSec: 60, sinceDownload: time.Hour, asksStorage: true,
+			storageAttr: unchanged},
+		{name: "refresh due, newer in storage", local: true, refreshSec: 60, sinceDownload: time.Hour, asksStorage: true,
+			storageAttr: storageAttr(localTime.Add(time.Minute), int64(len(localData))), required: true},
+		{name: "refresh due, other size in storage", local: true, refreshSec: 60, sinceDownload: time.Hour, asksStorage: true,
+			storageAttr: storageAttr(localTime, 2*int64(len(localData))), required: true},
+		{name: "refresh due with open handles", local: true, handles: 1, refreshSec: 60, sinceDownload: time.Hour},
+		{name: "refresh due without download time", local: true, refreshSec: 60, asksStorage: true, storageAttr: unchanged},
+		{name: "storage lookup fails", asksStorage: true, storageErr: syscall.EIO, required: true},
+		{name: "storage denies access", local: true, expired: true, asksStorage: true, storageErr: syscall.EACCES, required: true},
+		{name: "refresh lookup fails", local: true, refreshSec: 60, sinceDownload: time.Hour, asksStorage: true,
+			storageErr: syscall.EIO},
+	}
+
+	for _, tt := range tests {
+		suite.Run(tt.name, func() {
+			mockCtrl := gomock.NewController(suite.T())
+			fc, mockComponent, cachePath, cleanup := suite.setupMockFileCacheForFlush(mockCtrl)
+			defer cleanup()
+			fc.cacheTimeout = 3600
+			if tt.expired {
+				fc.cacheTimeout = 0
+			}
+			fc.refreshSec = tt.refreshSec
+
+			// Hold the file's lock, as OpenFile does.
+			entry := fc.files.lock(name)
+			defer fc.files.unlock(entry)
+			if tt.local {
+				path := filepath.Join(cachePath, name)
+				suite.Require().NoError(os.WriteFile(path, localData, 0644))
+				suite.Require().NoError(os.Chtimes(path, localTime, localTime))
+			}
+			if !tt.notInPolicy {
+				fc.policy.CacheValid(name)
+			}
+			entry.handles = tt.handles
+			if tt.sinceDownload != 0 {
+				entry.downloadTime = time.Now().Add(-tt.sinceDownload)
+			}
+			// gomock fails the test on a GetAttr that the case doesn't expect.
+			if tt.asksStorage {
+				mockComponent.EXPECT().GetAttr(internal.GetAttrOptions{Name: name}).Return(tt.storageAttr, tt.storageErr)
+			}
+
+			decision, err := fc.isDownloadRequired(name, entry)
+			if tt.storageErr != nil {
+				suite.ErrorIs(err, tt.storageErr)
+			} else {
+				suite.NoError(err)
+			}
+			suite.Equal(tt.required, decision.required, "required")
+			suite.Equal(tt.local, decision.localExists, "localExists")
+			suite.Same(tt.storageAttr, decision.attr, "attr")
+			suite.Equal(tt.required, entry.localStale.Load(), "localStale")
+		})
+	}
+}
+
 func (suite *fileCacheTestSuite) TestOpenFileNotInCache() {
 	defer suite.cleanupTest()
 	path := "file7"
@@ -1555,6 +1646,33 @@ func (suite *fileCacheTestSuite) setupMockFileCacheForFlush(mockCtrl *gomock.Con
 	return fc, mockComponent, cachePath, cleanup
 }
 
+// addOpenHandle makes fc count one more open handle for the named file, as OpenFile does.
+func addOpenHandle(fc *FileCache, name string) {
+	entry := fc.files.lock(name)
+	entry.handles++
+	fc.files.unlock(entry)
+}
+
+// openHandles returns the number of open handles that fc counts for the named file.
+func openHandles(fc *FileCache, name string) int {
+	entry := fc.files.lock(name)
+	defer fc.files.unlock(entry)
+	return entry.handles
+}
+
+// chmodPending reports whether fc has to set the named file's mode in storage after its next upload.
+func chmodPending(fc *FileCache, name string) bool {
+	v, ok := fc.files.entries.Load(name)
+	return ok && v.(*fileEntry).chmodPending.Load()
+}
+
+// downloadTime returns when fc downloaded the named file's local copy, or zero.
+func downloadTime(fc *FileCache, name string) time.Time {
+	entry := fc.files.lock(name)
+	defer fc.files.unlock(entry)
+	return entry.downloadTime
+}
+
 // TestFlushFileConcurrent verifies that concurrent FlushFile calls for the same file
 // are serialized by the per-file lock.
 //
@@ -1586,7 +1704,7 @@ func (suite *fileCacheTestSuite) TestFlushFileConcurrent() {
 	handle.UnixFD = uint64(f.Fd())
 	handle.SetFileObject(f)
 	handle.Flags.Set(handlemap.HandleFlagDirty)
-	fc.fileLocks.Get(path).Inc() // simulate an open handle
+	addOpenHandle(fc, path)
 
 	// Track concurrent in-flight CopyFromFile calls.
 	var inFlight atomic.Int32
@@ -1672,7 +1790,7 @@ func (suite *fileCacheTestSuite) TestFlushFileConcurrentWithRelease() {
 	handle.UnixFD = uint64(f.Fd())
 	handle.SetFileObject(f)
 	handle.Flags.Set(handlemap.HandleFlagDirty)
-	fc.fileLocks.Get(path).Inc() // simulate an open handle
+	addOpenHandle(fc, path)
 
 	var inFlight atomic.Int32
 	var maxInFlight atomic.Int32
@@ -1741,7 +1859,7 @@ func (suite *fileCacheTestSuite) TestFlushFileSyncFileConcurrent() {
 	handle.UnixFD = uint64(f.Fd())
 	handle.SetFileObject(f)
 	handle.Flags.Set(handlemap.HandleFlagDirty)
-	fc.fileLocks.Get(path).Inc() // simulate an open handle
+	addOpenHandle(fc, path)
 
 	var inFlight atomic.Int32
 	var maxInFlight atomic.Int32
@@ -2033,7 +2151,7 @@ func (suite *fileCacheTestSuite) TestReleaseFileUploadFailureFreesHandle() {
 	err := fc.ReleaseFile(internal.ReleaseFileOptions{Handle: handle})
 	suite.assert.Equal(syscall.EIO, err)
 	suite.assert.ErrorIs(handle.GetFileObject().Close(), os.ErrClosed, "local file must be closed")
-	suite.assert.Zero(fc.fileLocks.Get(name).Count())
+	suite.assert.Zero(openHandles(fc, name))
 }
 
 func (suite *fileCacheTestSuite) TestGetAttrCase1() {
@@ -2649,10 +2767,7 @@ func (suite *fileCacheTestSuite) TestConcurrentCloseRenamePurge() {
 		suite.NoError(err)
 	}
 
-	flock := fc.fileLocks.Get(stable)
-	flock.Lock()
-	suite.Equal(uint32(0), flock.Count())
-	flock.Unlock()
+	suite.Zero(openHandles(fc, stable))
 	suite.Eventually(func() bool {
 		_, err := os.Stat(filepath.Join(suite.cache_path, stable))
 		return os.IsNotExist(err)
@@ -3578,12 +3693,579 @@ func (suite *fileCacheTestSuite) TestChmodPropagatesStorageIOError() {
 		err := fc.Chmod(opts)
 		suite.assert.ErrorIs(err, syscall.EIO, tc.name)
 
-		_, queued := fc.missedChmodList.Load(tc.target)
+		queued := chmodPending(fc, tc.target)
 		suite.assert.False(queued, "%s must not queue deferred chmod on storage I/O failure", tc.name)
 
 		info, statErr := os.Stat(localCached)
 		suite.Require().NoError(statErr)
 		suite.assert.Equal(os.FileMode(0644), info.Mode().Perm(), "%s must not mutate local permissions when storage chmod fails", tc.name)
+	}
+}
+
+// file_cache must not keep state for files that are no longer open or cached.
+func (suite *fileCacheTestSuite) TestFileTableForgetsFilesThatLeaveTheCache() {
+	defer suite.cleanupTest()
+	fc := suite.fileCache
+
+	for i := 0; i < 10; i++ {
+		downloaded := fmt.Sprintf("downloaded%d", i)
+		suite.Require().NoError(os.WriteFile(filepath.Join(suite.fake_storage_path, downloaded), []byte("data"), 0644))
+		h, err := fc.OpenFile(internal.OpenFileOptions{Name: downloaded, Flags: os.O_RDONLY, Mode: 0644})
+		suite.Require().NoError(err)
+		suite.Require().NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: h}))
+
+		created := fmt.Sprintf("created%d", i)
+		h, err = fc.CreateFile(internal.CreateFileOptions{Name: created, Mode: 0644})
+		suite.Require().NoError(err)
+		suite.Require().NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: h}))
+		suite.Require().NoError(fc.RenameFile(internal.RenameFileOptions{Src: created, Dst: created + ".renamed"}))
+		suite.Require().NoError(fc.DeleteFile(internal.DeleteFileOptions{Name: created + ".renamed"}))
+	}
+
+	// With timeout-sec 0, closing a file evicts it in the background. While the purge worker deletes a file it holds
+	// the file's entry, so the table is empty only once the worker is done.
+	suite.EventuallyWithT(func(c *assert.CollectT) {
+		assert.Zero(c, tableSize(fc.files), "entries left")
+	}, 5*time.Second, 10*time.Millisecond)
+}
+
+// A pending chmod belongs to the file: DeleteFile drops it and RenameFile moves it to the new name.
+func (suite *fileCacheTestSuite) TestPendingChmodFollowsFile() {
+	defer suite.cleanupTest()
+	suite.cleanupTest()
+	cfg := fmt.Sprintf("file_cache:\n  path: %s\n  offload-io: true\n  create-empty-file: true\n  timeout-sec: 120\n\nloopbackfs:\n  path: %s",
+		suite.cache_path, suite.fake_storage_path)
+	suite.setupTestHelper(cfg)
+	fc := suite.fileCache
+
+	// The handles aren't dirty with create-empty-file, so closing them doesn't upload or set the mode in storage.
+	for _, name := range []string{"deleted", "renamed"} {
+		h, err := fc.CreateFile(internal.CreateFileOptions{Name: name, Mode: 0600})
+		suite.Require().NoError(err)
+		suite.Require().NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: h}))
+		suite.Require().True(chmodPending(fc, name), name)
+	}
+
+	suite.Require().NoError(fc.DeleteFile(internal.DeleteFileOptions{Name: "deleted"}))
+	suite.False(chmodPending(fc, "deleted"))
+
+	suite.Require().NoError(fc.RenameFile(internal.RenameFileOptions{Src: "renamed", Dst: "renamed.new"}))
+	suite.False(chmodPending(fc, "renamed"))
+	suite.True(chmodPending(fc, "renamed.new"))
+}
+
+// With create-empty-file, closing a created file that wasn't written doesn't upload it, so its mode doesn't reach
+// storage. Evicting the local copy must forget that mode with the copy, and the file's entry with it.
+func (suite *fileCacheTestSuite) TestEvictionForgetsPendingChmod() {
+	defer suite.cleanupTest()
+	suite.cleanupTest()
+	cfg := fmt.Sprintf("file_cache:\n  path: %s\n  offload-io: true\n  create-empty-file: true\n  timeout-sec: 0\n\nloopbackfs:\n  path: %s",
+		suite.cache_path, suite.fake_storage_path)
+	suite.setupTestHelper(cfg)
+	fc := suite.fileCache
+
+	for i := 0; i < 10; i++ {
+		h, err := fc.CreateFile(internal.CreateFileOptions{Name: fmt.Sprintf("touched%d", i), Mode: 0600})
+		suite.Require().NoError(err)
+		suite.Require().NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: h}))
+	}
+
+	// With timeout-sec 0, closing a file evicts it in the background.
+	suite.EventuallyWithT(func(c *assert.CollectT) {
+		assert.Zero(c, tableSize(fc.files), "entries left")
+	}, 5*time.Second, 10*time.Millisecond)
+}
+
+// With refresh-sec, opening a file that another handle is writing must not download it again: that would replace
+// the local copy, and lose what the handle wrote. A file created with create-empty-file has no download time and an
+// empty blob in storage, also when it reuses the name of a file that was downloaded and renamed.
+func (suite *fileCacheTestSuite) TestRefreshSkipsFileWithOpenHandles() {
+	defer suite.cleanupTest()
+	suite.cleanupTest()
+	cfg := fmt.Sprintf("file_cache:\n  path: %s\n  offload-io: true\n  create-empty-file: true\n  timeout-sec: 3600\n  refresh-sec: 3600\n\nloopbackfs:\n  path: %s",
+		suite.cache_path, suite.fake_storage_path)
+	suite.setupTestHelper(cfg)
+	fc := suite.fileCache
+
+	suite.Require().NoError(os.WriteFile(filepath.Join(suite.fake_storage_path, "reused"), []byte("old"), 0644))
+	h, err := fc.OpenFile(internal.OpenFileOptions{Name: "reused", Flags: os.O_RDONLY, Mode: 0644})
+	suite.Require().NoError(err)
+	suite.Require().NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: h}))
+	suite.Require().NoError(fc.RenameFile(internal.RenameFileOptions{Src: "reused", Dst: "moved"}))
+
+	data := []byte("not uploaded yet")
+	for _, name := range []string{"reused", "new"} {
+		writer, err := fc.CreateFile(internal.CreateFileOptions{Name: name, Mode: 0644})
+		suite.Require().NoError(err)
+		_, err = fc.WriteFile(&internal.WriteFileOptions{Handle: writer, Offset: 0, Data: data})
+		suite.Require().NoError(err)
+
+		reader, err := fc.OpenFile(internal.OpenFileOptions{Name: name, Flags: os.O_RDONLY, Mode: 0644})
+		suite.Require().NoError(err)
+		local, err := os.ReadFile(filepath.Join(suite.cache_path, name))
+		suite.Require().NoError(err)
+		suite.Equal(data, local, "%s: the local copy must keep what the open handle wrote", name)
+
+		suite.Require().NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: reader}))
+		suite.Require().NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: writer}))
+	}
+}
+
+// Opening a file that already has open handles doesn't refresh it, so it mustn't ask storage for the file's
+// attributes either: the answer would be ignored, and an error such as EACCES would fail the open.
+func (suite *fileCacheTestSuite) TestRefreshSkipsStorageForFileWithOpenHandles() {
+	mockCtrl := gomock.NewController(suite.T())
+	defer mockCtrl.Finish()
+	fc, _, cachePath, cleanup := suite.setupMockFileCacheForFlush(mockCtrl)
+	defer cleanup()
+	fc.refreshSec = 3600
+
+	// The mock expects no GetAttr, so gomock fails the test if OpenFile asks storage.
+	const name = "file"
+	suite.Require().NoError(os.WriteFile(filepath.Join(cachePath, name), []byte("data"), 0644))
+	addOpenHandle(fc, name)
+	h, err := fc.OpenFile(internal.OpenFileOptions{Name: name, Flags: os.O_RDONLY, Mode: 0644})
+	suite.Require().NoError(err)
+	suite.Require().NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: h}))
+}
+
+// When a download fails, OpenFile deletes the partial local copy with deleteLocalCopy, so that a pending chmod that a
+// Chmod recorded for the copy meanwhile goes away with it, instead of keeping the file's entry.
+func (suite *fileCacheTestSuite) TestFailedDownloadForgetsPendingChmod() {
+	mockCtrl := gomock.NewController(suite.T())
+	defer mockCtrl.Finish()
+	fc, mockComponent, _, cleanup := suite.setupMockFileCacheForFlush(mockCtrl)
+	defer cleanup()
+
+	const name = "file"
+	mockComponent.EXPECT().GetAttr(internal.GetAttrOptions{Name: name}).
+		Return(&internal.ObjAttr{Path: name, Name: name, Size: 8, Mode: 0644}, nil).AnyTimes()
+	mockComponent.EXPECT().CopyToFile(gomock.Any()).DoAndReturn(func(internal.CopyToFileOptions) error {
+		fc.files.setChmodPending(name, fc.local) // as a Chmod of the file during the download does
+		return syscall.EIO
+	})
+
+	_, err := fc.OpenFile(internal.OpenFileOptions{Name: name, Flags: os.O_RDONLY, Mode: 0644})
+	suite.Require().ErrorIs(err, syscall.EIO)
+	suite.Zero(tableSize(fc.files), "a failed download must leave no entry behind")
+}
+
+// When DeleteFile can't delete the local copy, the copy keeps its pending chmod: a handle that is still open uploads
+// the copy to storage again when it's flushed, and storage has to get its mode then.
+func (suite *fileCacheTestSuite) TestDeleteFileKeepsPendingChmodOfRemainingCopy() {
+	defer suite.cleanupTest()
+	suite.cleanupTest()
+	cfg := fmt.Sprintf("file_cache:\n  path: %s\n  offload-io: true\n  create-empty-file: true\n  timeout-sec: 120\n\nloopbackfs:\n  path: %s",
+		suite.cache_path, suite.fake_storage_path)
+	suite.setupTestHelper(cfg)
+	fc := suite.fileCache
+
+	h, err := fc.CreateFile(internal.CreateFileOptions{Name: "kept", Mode: 0600})
+	suite.Require().NoError(err)
+	defer func() { suite.NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: h})) }()
+	suite.Require().True(chmodPending(fc, "kept"))
+
+	// Files can't be deleted from a directory without write permission, unless the process overrides permissions.
+	suite.Require().NoError(os.Chmod(suite.cache_path, 0555))
+	defer func() { suite.NoError(os.Chmod(suite.cache_path, 0755)) }()
+	if probe, err := os.Create(filepath.Join(suite.cache_path, "probe")); err == nil {
+		_ = probe.Close()
+		suite.T().Skip("the process can write to a directory without write permission")
+	}
+
+	suite.Require().NoError(fc.DeleteFile(internal.DeleteFileOptions{Name: "kept"}))
+	suite.FileExists(filepath.Join(suite.cache_path, "kept"))
+	suite.True(chmodPending(fc, "kept"), "the local copy is still there, and so is its pending chmod")
+}
+
+// RenameFile moves what file_cache knows about the local copy along with it: when it was downloaded, which refresh-sec
+// needs, and a pending chmod. A pending chmod of the destination stays, because a Chmod of the destination can record
+// one for the renamed copy before RenameFile moves the source's state.
+func (suite *fileCacheTestSuite) TestRenameFileMovesLocalCopyState() {
+	defer suite.cleanupTest()
+	suite.cleanupTest()
+	cfg := fmt.Sprintf("file_cache:\n  path: %s\n  offload-io: true\n  timeout-sec: 120\n  refresh-sec: 3600\n\nloopbackfs:\n  path: %s",
+		suite.cache_path, suite.fake_storage_path)
+	suite.setupTestHelper(cfg)
+	fc := suite.fileCache
+
+	suite.Require().NoError(os.WriteFile(filepath.Join(suite.fake_storage_path, "src"), []byte("data"), 0644))
+	h, err := fc.OpenFile(internal.OpenFileOptions{Name: "src", Flags: os.O_RDONLY, Mode: 0644})
+	suite.Require().NoError(err)
+	suite.Require().NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: h}))
+	downloaded := downloadTime(fc, "src")
+	suite.Require().False(downloaded.IsZero())
+
+	suite.Require().NoError(os.WriteFile(filepath.Join(suite.cache_path, "dst"), nil, 0600))
+	fc.files.setChmodPending("dst", fc.local)
+
+	suite.Require().NoError(fc.RenameFile(internal.RenameFileOptions{Src: "src", Dst: "dst"}))
+	suite.Equal(downloaded, downloadTime(fc, "dst"))
+	suite.True(chmodPending(fc, "dst"))
+}
+
+// While FlushFile uploads files, GetAttr and ReadDir must report the local copies, which have the data being uploaded,
+// instead of what storage had before, and StreamDir must list a new file that isn't in storage yet.
+func (suite *fileCacheTestSuite) TestAttributesWhileUploading() {
+	mockCtrl := gomock.NewController(suite.T())
+	defer mockCtrl.Finish()
+
+	fc, mockComponent, cachePath, cleanup := suite.setupMockFileCacheForFlush(mockCtrl)
+	defer cleanup()
+
+	// Storage has 3 bytes of "dir/old" and no "dir/new". Both have 8 bytes to upload.
+	var handles []*handlemap.Handle
+	for _, name := range []string{"dir/old", "dir/new"} {
+		localPath := filepath.Join(cachePath, name)
+		suite.Require().NoError(os.MkdirAll(filepath.Dir(localPath), 0755))
+		f, err := os.Create(localPath)
+		suite.Require().NoError(err)
+		defer f.Close()
+		_, err = f.WriteString("new data")
+		suite.Require().NoError(err)
+
+		h := handlemap.NewHandle(name)
+		h.UnixFD = uint64(f.Fd())
+		h.SetFileObject(f)
+		h.Flags.Set(handlemap.HandleFlagDirty)
+		addOpenHandle(fc, name)
+		handles = append(handles, h)
+	}
+
+	uploading := make(chan struct{}, len(handles))
+	finish := make(chan struct{})
+	mockComponent.EXPECT().CopyFromFile(gomock.Any()).DoAndReturn(func(internal.CopyFromFileOptions) error {
+		uploading <- struct{}{}
+		<-finish
+		return nil
+	}).Times(len(handles))
+	mockComponent.EXPECT().GetAttr(internal.GetAttrOptions{Name: "dir/old"}).
+		Return(&internal.ObjAttr{Path: "dir/old", Name: "old", Size: 3}, nil).AnyTimes()
+	mockComponent.EXPECT().GetAttr(internal.GetAttrOptions{Name: "dir/new"}).Return(nil, syscall.ENOENT).AnyTimes()
+	mockComponent.EXPECT().StreamDir(internal.StreamDirOptions{Name: "dir"}).
+		Return([]*internal.ObjAttr{{Path: "dir/old", Name: "old", Size: 3}}, "", nil)
+	mockComponent.EXPECT().ReadDir(internal.ReadDirOptions{Name: "dir"}).
+		Return([]*internal.ObjAttr{{Path: "dir/old", Name: "old", Size: 3}}, nil)
+
+	var wg sync.WaitGroup
+	var finishOnce sync.Once
+	defer func() {
+		finishOnce.Do(func() { close(finish) })
+		wg.Wait()
+	}()
+	for _, h := range handles {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			suite.NoError(fc.FlushFile(internal.FlushFileOptions{Handle: h}))
+		}()
+	}
+	for range handles {
+		select {
+		case <-uploading:
+		case <-time.After(5 * time.Second):
+			suite.FailNow("FlushFile didn't start uploading")
+		}
+	}
+
+	attr, err := fc.GetAttr(internal.GetAttrOptions{Name: "dir/old"})
+	suite.Require().NoError(err)
+	suite.EqualValues(8, attr.Size, "GetAttr must report the local copy being uploaded")
+
+	attrs, _, err := fc.StreamDir(internal.StreamDirOptions{Name: "dir"})
+	suite.Require().NoError(err)
+	var listed []string
+	for _, a := range attrs {
+		listed = append(listed, a.Path)
+	}
+	suite.ElementsMatch([]string{"dir/old", "dir/new"}, listed, "StreamDir must list the new file being uploaded")
+
+	attrs, err = fc.ReadDir(internal.ReadDirOptions{Name: "dir"})
+	suite.Require().NoError(err)
+	sizes := map[string]int64{}
+	for _, a := range attrs {
+		sizes[a.Path] = a.Size
+	}
+	suite.Equal(map[string]int64{"dir/old": 8, "dir/new": 8}, sizes, "ReadDir must report the local copies being uploaded")
+}
+
+// While OpenFile downloads a file, GetAttr and ReadDir must report storage's size instead of the part downloaded so far.
+func (suite *fileCacheTestSuite) TestAttributesWhileDownloading() {
+	mockCtrl := gomock.NewController(suite.T())
+	defer mockCtrl.Finish()
+
+	fc, mockComponent, _, cleanup := suite.setupMockFileCacheForFlush(mockCtrl)
+	defer cleanup()
+
+	const name = "file"
+	mockComponent.EXPECT().GetAttr(internal.GetAttrOptions{Name: name}).
+		Return(&internal.ObjAttr{Path: name, Name: name, Size: 8, Mode: 0644}, nil).AnyTimes()
+	mockComponent.EXPECT().ReadDir(internal.ReadDirOptions{Name: ""}).
+		Return([]*internal.ObjAttr{{Path: name, Name: name, Size: 8, Mode: 0644}}, nil)
+	downloading := make(chan struct{})
+	finish := make(chan struct{})
+	mockComponent.EXPECT().CopyToFile(gomock.Any()).DoAndReturn(func(o internal.CopyToFileOptions) error {
+		if _, err := o.File.WriteAt([]byte("part"), 0); err != nil {
+			return err
+		}
+		close(downloading)
+		<-finish
+		_, err := o.File.WriteAt([]byte("data"), 4)
+		return err
+	})
+
+	opened := make(chan *handlemap.Handle, 1)
+	var finishOnce sync.Once
+	defer func() {
+		finishOnce.Do(func() { close(finish) })
+		if h := <-opened; h != nil {
+			suite.NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: h}))
+		}
+	}()
+	go func() {
+		h, err := fc.OpenFile(internal.OpenFileOptions{Name: name, Flags: os.O_RDONLY, Mode: 0644})
+		suite.NoError(err)
+		opened <- h
+	}()
+	select {
+	case <-downloading:
+	case <-time.After(5 * time.Second):
+		suite.FailNow("OpenFile didn't start downloading")
+	}
+
+	attr, err := fc.GetAttr(internal.GetAttrOptions{Name: name})
+	suite.Require().NoError(err)
+	suite.EqualValues(8, attr.Size, "GetAttr must not report the part downloaded so far")
+
+	attrs, err := fc.ReadDir(internal.ReadDirOptions{Name: ""})
+	suite.Require().NoError(err)
+	suite.Require().Len(attrs, 1)
+	suite.EqualValues(8, attrs[0].Size, "ReadDir must not report the part downloaded so far")
+}
+
+// While OpenFile asks storage about an expired local copy, which it may replace, GetAttr must report storage's size.
+func (suite *fileCacheTestSuite) TestAttributesWhileRevalidating() {
+	mockCtrl := gomock.NewController(suite.T())
+	defer mockCtrl.Finish()
+
+	fc, mockComponent, cachePath, cleanup := suite.setupMockFileCacheForFlush(mockCtrl)
+	defer cleanup()
+
+	// The local copy has 3 bytes and storage has 8. With timeout-sec 0, the copy has expired.
+	const name = "file"
+	suite.Require().NoError(os.WriteFile(filepath.Join(cachePath, name), []byte("old"), 0644))
+	revalidating := make(chan struct{})
+	finish := make(chan struct{})
+	var calls atomic.Int32
+	mockComponent.EXPECT().GetAttr(internal.GetAttrOptions{Name: name}).
+		DoAndReturn(func(internal.GetAttrOptions) (*internal.ObjAttr, error) {
+			if calls.Add(1) == 1 { // OpenFile's
+				close(revalidating)
+				<-finish
+			}
+			return &internal.ObjAttr{Path: name, Name: name, Size: 8, Mode: 0644}, nil
+		}).AnyTimes()
+	mockComponent.EXPECT().CopyToFile(gomock.Any()).DoAndReturn(func(o internal.CopyToFileOptions) error {
+		_, err := o.File.WriteAt([]byte("new data"), 0)
+		return err
+	})
+
+	opened := make(chan *handlemap.Handle, 1)
+	var release sync.Once
+	defer func() {
+		release.Do(func() { close(finish) })
+		if h := <-opened; h != nil {
+			suite.NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: h}))
+		}
+	}()
+	go func() {
+		h, err := fc.OpenFile(internal.OpenFileOptions{Name: name, Flags: os.O_RDONLY, Mode: 0644})
+		suite.NoError(err)
+		opened <- h
+	}()
+	select {
+	case <-revalidating:
+	case <-time.After(5 * time.Second):
+		suite.FailNow("OpenFile didn't ask storage")
+	}
+
+	attr, err := fc.GetAttr(internal.GetAttrOptions{Name: name})
+	suite.Require().NoError(err)
+	suite.EqualValues(8, attr.Size, "GetAttr must not report the expired local copy")
+}
+
+// GetAttr and ReadDir report the local copy's size and time on a copy of storage's attributes. The next component
+// can keep the attributes that it returns, as attr_cache does, and OpenFile relies on them being storage's.
+func (suite *fileCacheTestSuite) TestLocalAttributesDontChangeStorageAttributes() {
+	mockCtrl := gomock.NewController(suite.T())
+	defer mockCtrl.Finish()
+
+	fc, mockComponent, cachePath, cleanup := suite.setupMockFileCacheForFlush(mockCtrl)
+	defer cleanup()
+
+	suite.Require().NoError(os.MkdirAll(filepath.Join(cachePath, "dir"), 0755))
+	suite.Require().NoError(os.WriteFile(filepath.Join(cachePath, "dir", "file"), []byte("new data"), 0644))
+	stored := &internal.ObjAttr{Path: "dir/file", Name: "file", Size: 3}
+	mockComponent.EXPECT().GetAttr(internal.GetAttrOptions{Name: "dir/file"}).Return(stored, nil)
+	mockComponent.EXPECT().ReadDir(internal.ReadDirOptions{Name: "dir"}).Return([]*internal.ObjAttr{stored}, nil)
+
+	attr, err := fc.GetAttr(internal.GetAttrOptions{Name: "dir/file"})
+	suite.Require().NoError(err)
+	suite.EqualValues(8, attr.Size)
+	attrs, err := fc.ReadDir(internal.ReadDirOptions{Name: "dir"})
+	suite.Require().NoError(err)
+	suite.Require().Len(attrs, 1)
+	suite.EqualValues(8, attrs[0].Size)
+	suite.EqualValues(3, stored.Size, "the attributes that storage returned must not change")
+}
+
+// GetAttr reports a cached file's local size and time, which aren't storage's while the local copy has changes that
+// aren't uploaded, or whose upload failed. RenameFile passes storage's attributes down as SrcAttr instead, because the
+// next component can keep SrcAttr as the destination's attributes, as attr_cache does. It does so also when eviction
+// deleted the local copy after GetAttr.
+func (suite *fileCacheTestSuite) TestRenameFilePassesStorageAttributes() {
+	for _, evicted := range []bool{false, true} {
+		suite.Run(fmt.Sprintf("evicted=%t", evicted), func() {
+			mockCtrl := gomock.NewController(suite.T())
+			defer mockCtrl.Finish()
+			fc, mockComponent, cachePath, cleanup := suite.setupMockFileCacheForFlush(mockCtrl)
+			defer cleanup()
+
+			// Storage has 8 bytes of "src", and its local copy was shortened to 3, whose upload failed.
+			localPath := filepath.Join(cachePath, "src")
+			suite.Require().NoError(os.WriteFile(localPath, []byte("ori"), 0644))
+			stored := &internal.ObjAttr{Path: "src", Name: "src", Size: 8, Mode: 0644}
+			mockComponent.EXPECT().GetAttr(internal.GetAttrOptions{Name: "src"}).Return(stored, nil).AnyTimes()
+			srcAttr, err := fc.GetAttr(internal.GetAttrOptions{Name: "src"}) // as libfuse does before it renames a file
+			suite.Require().NoError(err)
+			suite.Require().EqualValues(3, srcAttr.Size)
+			if evicted {
+				suite.Require().NoError(os.Remove(localPath))
+			}
+
+			var passed *internal.ObjAttr
+			mockComponent.EXPECT().RenameFile(gomock.Any()).DoAndReturn(func(o internal.RenameFileOptions) error {
+				passed = o.SrcAttr
+				return nil
+			})
+			suite.Require().NoError(fc.RenameFile(internal.RenameFileOptions{Src: "src", Dst: "dst", SrcAttr: srcAttr}))
+			suite.Require().NotNil(passed)
+			suite.EqualValues(8, passed.Size, "RenameFile must pass storage's size, not the local copy's")
+			suite.NotSame(stored, passed, "storage changes SrcAttr, so it must not be the attributes that the next component keeps")
+		})
+	}
+}
+
+// While a new file uploads, attr_cache can report that the file doesn't exist after storage has committed it and
+// lists it. StreamDir must not add the local copy of a file that storage listed in the same page.
+func (suite *fileCacheTestSuite) TestStreamDirListsCommittedFileOnce() {
+	mockCtrl := gomock.NewController(suite.T())
+	defer mockCtrl.Finish()
+	fc, mockComponent, cachePath, cleanup := suite.setupMockFileCacheForFlush(mockCtrl)
+	defer cleanup()
+
+	for _, name := range []string{"committed", "local-only"} {
+		suite.Require().NoError(os.WriteFile(filepath.Join(cachePath, name), []byte("data"), 0644))
+	}
+	mockComponent.EXPECT().StreamDir(internal.StreamDirOptions{Name: ""}).
+		Return([]*internal.ObjAttr{{Path: "committed", Name: "committed", Size: 4}}, "", nil)
+	mockComponent.EXPECT().GetAttr(gomock.Any()).Return(nil, syscall.ENOENT).AnyTimes()
+
+	attrs, _, err := fc.StreamDir(internal.StreamDirOptions{Name: ""})
+	suite.Require().NoError(err)
+	var listed []string
+	for _, a := range attrs {
+		listed = append(listed, a.Path)
+	}
+	suite.ElementsMatch([]string{"committed", "local-only"}, listed)
+}
+
+// DeleteFile, RenameFile and TruncateFile change a file in storage before they change its local copy to match. Until
+// they're done, the local copy is stale, so that GetAttr, ReadDir and StreamDir don't use it.
+func (suite *fileCacheTestSuite) TestLocalCopyStaleWhileStorageChanges() {
+	for _, tc := range []struct {
+		op    string
+		stale []string // the files whose local copies are stale during the operation
+		block func(m *internal.MockComponent, wait func() error)
+		run   func(fc *FileCache) error
+	}{
+		{
+			op:    "DeleteFile",
+			stale: []string{"file"},
+			block: func(m *internal.MockComponent, wait func() error) {
+				m.EXPECT().DeleteFile(gomock.Any()).DoAndReturn(func(internal.DeleteFileOptions) error { return wait() })
+			},
+			run: func(fc *FileCache) error { return fc.DeleteFile(internal.DeleteFileOptions{Name: "file"}) },
+		},
+		{
+			op:    "RenameFile",
+			stale: []string{"file", "renamed"},
+			block: func(m *internal.MockComponent, wait func() error) {
+				// RenameFile looks the source up in storage before it renames it.
+				m.EXPECT().GetAttr(gomock.Any()).Return(&internal.ObjAttr{Path: "file", Name: "file", Size: 4}, nil).AnyTimes()
+				m.EXPECT().RenameFile(gomock.Any()).DoAndReturn(func(internal.RenameFileOptions) error { return wait() })
+			},
+			run: func(fc *FileCache) error {
+				return fc.RenameFile(internal.RenameFileOptions{Src: "file", Dst: "renamed"})
+			},
+		},
+		{
+			op:    "TruncateFile",
+			stale: []string{"file"},
+			block: func(m *internal.MockComponent, wait func() error) {
+				m.EXPECT().TruncateFile(gomock.Any()).DoAndReturn(func(internal.TruncateFileOptions) error { return wait() })
+			},
+			run: func(fc *FileCache) error {
+				return fc.TruncateFile(internal.TruncateFileOptions{Name: "file", NewSize: 2})
+			},
+		},
+	} {
+		suite.Run(tc.op, func() {
+			mockCtrl := gomock.NewController(suite.T())
+			defer mockCtrl.Finish()
+			fc, mockComponent, cachePath, cleanup := suite.setupMockFileCacheForFlush(mockCtrl)
+			defer cleanup()
+			suite.Require().NoError(os.WriteFile(filepath.Join(cachePath, "file"), []byte("data"), 0644))
+			// An open handle keeps the file's entry after the operation, so that unlock has to clear the flag.
+			addOpenHandle(fc, "file")
+
+			started := make(chan struct{})
+			finish := make(chan struct{})
+			var release sync.Once
+			tc.block(mockComponent, func() error {
+				close(started)
+				<-finish
+				return nil
+			})
+			var wg sync.WaitGroup
+			var runErr error
+			defer func() {
+				release.Do(func() { close(finish) })
+				wg.Wait()
+			}()
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				runErr = tc.run(fc)
+			}()
+			select {
+			case <-started:
+			case <-time.After(5 * time.Second):
+				suite.FailNow(tc.op + " didn't call storage")
+			}
+
+			for _, name := range tc.stale {
+				suite.True(fc.files.localStale(name), "%s: the local copy of %s must be stale", tc.op, name)
+			}
+			release.Do(func() { close(finish) })
+			wg.Wait()
+			suite.Require().NoError(runErr)
+			// Eviction, which the operation can schedule, also marks a copy stale while it deletes it.
+			for _, name := range tc.stale {
+				suite.Eventually(func() bool { return !fc.files.localStale(name) }, 5*time.Second, 10*time.Millisecond,
+					"%s: %s must not stay stale", tc.op, name)
+			}
+		})
 	}
 }
 

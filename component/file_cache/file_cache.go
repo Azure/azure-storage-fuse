@@ -24,17 +24,16 @@ import (
 type FileCache struct {
 	internal.BaseComponent
 
-	tmpPath   string
-	local     *localStore
-	fileLocks *common.LockMap
-	policy    cachePolicy
-	statsMgr  *stats_manager.StatsCollector
+	tmpPath  string
+	local    *localStore
+	files    *fileTable
+	policy   cachePolicy
+	statsMgr *stats_manager.StatsCollector
 
 	createEmptyFile bool
 	allowNonEmpty   bool
 	cacheTimeout    float64
 	policyTrace     bool
-	missedChmodList sync.Map
 	mountPath       string
 	allowOther      bool
 	offloadIO       bool
@@ -207,7 +206,7 @@ func (fc *FileCache) FileUsed(name string) error {
 // << DO NOT DELETE ANY AUTO GENERATED CODE HERE >>
 func NewFileCacheComponent() internal.Component {
 	comp := &FileCache{
-		fileLocks: common.NewLockMap(),
+		files: newFileTable(),
 	}
 	comp.SetName(compName)
 	config.AddConfigChangeEventListener(comp)
