@@ -854,6 +854,88 @@ func (suite *fileCacheTestSuite) TestRenameDir() {
 	suite.assert.False(suite.fileCache.policy.IsCached(src)) // Directory should not be cached
 }
 
+func (suite *fileCacheTestSuite) TestPartialRenameDirPreservesUnuploadedCopies() {
+	fc, next, cachePath, cleanup := suite.setupMockFileCacheForFlush(gomock.NewController(suite.T()))
+	defer cleanup()
+
+	const retained = "src/retained"
+	const open = "src/open"
+	required := suite.Require()
+	for _, dir := range []string{"src", "dst", "src-other"} {
+		required.NoError(os.Mkdir(filepath.Join(cachePath, dir), 0700))
+	}
+	for _, name := range []string{"src/moved", "dst/moved", "src-other/file"} {
+		required.NoError(os.WriteFile(filepath.Join(cachePath, name), []byte("cached"), 0600))
+	}
+	failedHandle, err := fc.CreateFile(internal.CreateFileOptions{Name: retained, Mode: common.DefaultFilePermissionBits})
+	required.NoError(err)
+	_, err = failedHandle.GetFileObject().WriteString("failed upload")
+	required.NoError(err)
+	next.EXPECT().CopyFromFile(gomock.Any()).Return(syscall.EIO)
+	required.ErrorIs(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: failedHandle}), syscall.EIO)
+
+	openHandle, err := fc.CreateFile(internal.CreateFileOptions{Name: open, Mode: common.DefaultFilePermissionBits})
+	required.NoError(err)
+	defer openHandle.GetFileObject().Close()
+	_, err = openHandle.GetFileObject().WriteString("pending write")
+	required.NoError(err)
+
+	options := internal.RenameDirOptions{Src: "src", Dst: "dst"}
+	next.EXPECT().RenameDir(options).Return(syscall.EACCES)
+	required.ErrorIs(fc.RenameDir(options), syscall.EACCES)
+	required.FileExists(filepath.Join(cachePath, "src/moved"))
+	required.FileExists(filepath.Join(cachePath, "dst/moved"))
+
+	next.EXPECT().RenameDir(options).Return(fmt.Errorf("%w: %w", internal.ErrPartialDirectoryRename, syscall.EIO))
+	required.ErrorIs(fc.RenameDir(options), syscall.EIO)
+	for _, name := range []string{"src/moved", "dst/moved"} {
+		_, err := os.Stat(filepath.Join(cachePath, name))
+		required.ErrorIs(err, fs.ErrNotExist)
+	}
+	for name, want := range map[string]string{retained: "failed upload", open: "pending write", "src-other/file": "cached"} {
+		data, err := os.ReadFile(filepath.Join(cachePath, name))
+		required.NoError(err)
+		suite.assert.Equal(want, string(data))
+	}
+}
+
+func (suite *fileCacheTestSuite) TestReuseCacheRefreshesNewFilesAndPreservesUnverifiedCopies() {
+	cfg := fmt.Sprintf("file_cache:\n  path: %q\n  allow-non-empty-temp: true\n  create-empty-file: true\n  timeout-sec: 3600\n  refresh-sec: 3600\n\nloopbackfs:\n  path: %q",
+		suite.cache_path, suite.fake_storage_path)
+	suite.setupTestHelper(cfg)
+	fc := suite.fileCache
+	required := suite.Require()
+	required.NoError(fc.CreateDir(internal.CreateDirOptions{Name: "src", Mode: 0755}))
+	for _, name := range []string{"src/empty", "src/uploaded", "src/clean"} {
+		h, err := fc.CreateFile(internal.CreateFileOptions{Name: name, Mode: common.DefaultFilePermissionBits})
+		required.NoError(err)
+		if name == "src/uploaded" {
+			_, err := fc.WriteFile(&internal.WriteFileOptions{Handle: h, Data: []byte("uploaded")})
+			required.NoError(err)
+		}
+		required.NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: h}))
+	}
+
+	for _, name := range []string{"src/empty", "src/uploaded"} {
+		want := []byte("changed in storage")
+		required.NoError(os.WriteFile(filepath.Join(suite.fake_storage_path, name), want, 0644))
+		h, err := fc.OpenFile(internal.OpenFileOptions{Name: name, Flags: os.O_RDONLY, Mode: 0644})
+		required.NoError(err)
+		got, err := io.ReadAll(h.GetFileObject())
+		required.NoError(err)
+		suite.Equal(want, got, "the next open should refresh %s", name)
+		required.NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: h}))
+	}
+
+	reused := filepath.Join(suite.cache_path, "src/reused")
+	required.NoError(os.WriteFile(reused, []byte("unverified local data"), 0644))
+	fc.invalidateCleanDirectoryCopies("src")
+	required.NoFileExists(filepath.Join(suite.cache_path, "src/clean"))
+	got, err := os.ReadFile(reused)
+	required.NoError(err)
+	suite.Equal("unverified local data", string(got))
+}
+
 func (suite *fileCacheTestSuite) TestCreateFile() {
 	defer suite.cleanupTest()
 	// Default is to not create empty files on create file to support immutable storage.

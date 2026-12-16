@@ -15,6 +15,7 @@ import (
 	"reflect"
 	"sort"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -436,6 +437,15 @@ func (bb *BlockBlob) RenameDirectory(source string, target string) error {
 	log.Trace("BlockBlob::RenameDirectory : %s -> %s", source, target)
 
 	srcDirPresent := false
+
+	// Rename the blobs in parallel, up to max-concurrency at a time. Skip blobs deleted since listing;
+	// other failures leave the source directory marker in place.
+	var renames sync.WaitGroup
+	var renameErr error
+	var renameErrLock sync.Mutex
+	slots := make(chan struct{}, max(1, int(bb.Config.maxConcurrency)))
+	defer renames.Wait()
+
 	pager := bb.Container.NewListBlobsFlatPager(&container.ListBlobsFlatOptions{
 		Prefix: to.Ptr(filepath.Join(bb.Config.prefixPath, source) + "/"),
 	})
@@ -443,6 +453,9 @@ func (bb *BlockBlob) RenameDirectory(source string, target string) error {
 		listBlobResp, err := pager.NextPage(context.Background())
 		if err != nil {
 			log.Err("BlockBlob::RenameDirectory : Failed to get list of blobs %s", err.Error())
+			if srcDirPresent {
+				return fmt.Errorf("%w: %w", internal.ErrPartialDirectoryRename, err)
+			}
 			return err
 		}
 
@@ -450,11 +463,26 @@ func (bb *BlockBlob) RenameDirectory(source string, target string) error {
 		for _, blobInfo := range listBlobResp.Segment.BlobItems {
 			srcDirPresent = true
 			srcPath := removePrefixPath(bb.Config.prefixPath, *blobInfo.Name)
-			err = bb.RenameFile(srcPath, strings.Replace(srcPath, source, target, 1), nil)
-			if err != nil {
-				log.Err("BlockBlob::RenameDirectory : Failed to rename file %s [%s]", srcPath, err.Error())
-			}
+			dstPath := target + strings.TrimPrefix(srcPath, source)
+
+			slots <- struct{}{}
+			renames.Go(func() {
+				defer func() { <-slots }()
+				if err := bb.RenameFile(srcPath, dstPath, nil); err != nil && !errors.Is(err, syscall.ENOENT) {
+					log.Err("BlockBlob::RenameDirectory : Failed to rename file %s [%s]", srcPath, err.Error())
+					renameErrLock.Lock()
+					if renameErr == nil {
+						renameErr = fmt.Errorf("failed to rename %s to %s: %w", srcPath, dstPath, err)
+					}
+					renameErrLock.Unlock()
+				}
+			})
 		}
+	}
+
+	renames.Wait()
+	if renameErr != nil {
+		return fmt.Errorf("%w: %w", internal.ErrPartialDirectoryRename, renameErr)
 	}
 
 	// To rename source marker blob check its properties before calling rename on it.
@@ -472,11 +500,17 @@ func (bb *BlockBlob) RenameDirectory(source string, target string) error {
 			return syscall.ENOENT
 		} else {
 			log.Err("BlockBlob::RenameDirectory : Failed to get source directory marker blob properties for %s [%s]", source, err.Error())
+			if srcDirPresent {
+				return fmt.Errorf("%w: %w", internal.ErrPartialDirectoryRename, err)
+			}
 			return err
 		}
 	}
 
-	return bb.RenameFile(source, target, nil)
+	if err := bb.RenameFile(source, target, nil); err != nil {
+		return fmt.Errorf("%w: %w", internal.ErrPartialDirectoryRename, err)
+	}
+	return nil
 }
 
 func (bb *BlockBlob) getAttrUsingRest(name string) (attr *internal.ObjAttr, err error) {
@@ -1242,13 +1276,14 @@ func (bb *BlockBlob) WriteFromFile(name string, metadata map[string]*string, fi 
 	// Compute md5 of this file is requested by user
 	// If file is uploaded in one shot (no blocks created) then server is populating md5 on upload automatically.
 	// hence we take cost of calculating md5 only for files which are bigger in size and which will be converted to blocks.
-	md5sum := []byte{}
+	// A nil sum sends no MD5, an empty one would send an empty header.
+	var md5sum []byte
 	if bb.Config.updateMD5 && stat.Size() >= blockblob.MaxUploadBlobBytes {
 		md5sum, err = common.GetMD5(fi)
 		if err != nil {
 			// Md5 sum generation failed so set nil while uploading
 			log.Warn("BlockBlob::WriteFromFile : Failed to generate md5 of %s", name)
-			md5sum = []byte{0}
+			md5sum = nil
 		}
 	}
 

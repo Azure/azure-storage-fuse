@@ -51,6 +51,9 @@ func (fc *FileCache) CreateFile(options internal.CreateFileOptions) (*handlemap.
 		log.Err("FileCache::CreateFile : error creating local file %s [%s]", options.Name, err.Error())
 		return nil, err
 	}
+	entry.uploadFailed = false
+	entry.downloadTime = time.Time{}
+	entry.persistedThisMount = fc.allowNonEmpty && fc.createEmptyFile
 	// The user might change permissions WHILE creating the file therefore we need to account for that
 	if options.Mode != common.DefaultFilePermissionBits {
 		entry.chmodPending.Store(true)
@@ -278,6 +281,7 @@ func (fc *FileCache) download(entry *fileEntry, options internal.OpenFileOptions
 
 	// Update the last download time of this file
 	entry.downloadTime = time.Now()
+	entry.uploadFailed = false
 
 	log.Debug("FileCache::OpenFile : Download of %s is complete", options.Name)
 	_ = f.Close()
@@ -377,6 +381,7 @@ func (fc *FileCache) ReleaseFile(options internal.ReleaseFileOptions) error {
 
 	if err != nil {
 		// upload failed, so don't invalidate the local file
+		entry.uploadFailed = true
 		return err
 	}
 
@@ -586,6 +591,8 @@ func (fc *FileCache) FlushFile(options internal.FlushFileOptions) error {
 		return err
 	}
 
+	entry.uploadFailed = false
+	entry.persistedThisMount = fc.allowNonEmpty
 	fc.applyPendingChmod(entry, options.Handle.Path)
 	return nil
 }

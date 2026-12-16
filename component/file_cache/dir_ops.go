@@ -309,6 +309,10 @@ func (fc *FileCache) RenameDir(options internal.RenameDirOptions) error {
 	err := fc.NextComponent().RenameDir(options)
 	if err != nil {
 		log.Err("FileCache::RenameDir : error %s [%s]", options.Src, err.Error())
+		if errors.Is(err, internal.ErrPartialDirectoryRename) {
+			fc.invalidateCleanDirectoryCopies(options.Src)
+			fc.invalidateCleanDirectoryCopies(options.Dst)
+		}
 		return err
 	}
 
@@ -316,4 +320,34 @@ func (fc *FileCache) RenameDir(options internal.RenameDirOptions) error {
 	// TLDR: Dst is guaranteed to be non-existent or empty.
 	// Note: We do not need to invalidate Dst due to the logic in our FUSE connector, see comments there.
 	return nil
+}
+
+// invalidateCleanDirectoryCopies drops cached data, but leaves open files, unsynced changes and unverified reused
+// copies alone. A partial rename does not tell us which files still exist in storage.
+func (fc *FileCache) invalidateCleanDirectoryCopies(name string) {
+	err := fc.local.walk(name, func(path string, d fs.DirEntry, err error) error {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			return nil
+		}
+
+		entry := fc.files.lock(path)
+		defer fc.files.unlock(entry)
+		if entry.handles > 0 || entry.uploadFailed || entry.chmodPending.Load() ||
+			(fc.allowNonEmpty && entry.downloadTime.IsZero() && !entry.persistedThisMount) {
+			return nil
+		}
+		if err := fc.files.deleteLocalCopy(entry, fc.local); err != nil {
+			log.Err("FileCache::invalidateCleanDirectoryCopies : failed to remove %s [%s]", path, err.Error())
+		}
+		return nil
+	})
+	if err != nil {
+		log.Err("FileCache::invalidateCleanDirectoryCopies : failed to walk %s [%s]", name, err.Error())
+	}
 }

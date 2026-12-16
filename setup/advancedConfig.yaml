@@ -120,7 +120,7 @@ file_cache:
   # Optional 
   timeout-sec: <default cache eviction timeout (in sec). Default - 120 sec>
   max-size-mb: <maximum cache size allowed. Default - 80% of free disk space>
-  allow-non-empty-temp: true|false <allow a non-empty cache directory at startup; logs whether it is empty or being reused>
+  allow-non-empty-temp: true|false <allow a non-empty cache directory at startup; logs whether it is empty or being reused. Partial directory renames preserve unverified reused files>
   cleanup-on-start: true|false <clear the cache directory at startup; also enabled by --cleanup-on-start=true. Default - false>
   sync-to-flush: true|false <sync call to a file will force upload of the contents to storage account>
   refresh-sec: <number of seconds after which compare lmt of file in local cache and container and refresh file if container has the latest copy>
@@ -196,7 +196,7 @@ azstorage:
   cpk-encryption-key: <customer provided base64-encoded AES-256 encryption key value>
   cpk-encryption-key-sha256:  <customer provided base64-encoded sha256 of the encryption key>
   preserve-acl: true|false <preserve ACLs and Permissions set on file during updates>
-  cap-mbps-read: <Limit the throughput of downloads from your storage account. Value measured in megabits per second. Default is -1 (no limit)>
+  cap-mbps-read: <Limit blob download throughput as response data is read. Value measured in megabits per second. Default is -1 (no limit)>
   cap-iops: <Limit the total storage operations per second. Default is -1 (no limit)>
 
 # Mount all configuration

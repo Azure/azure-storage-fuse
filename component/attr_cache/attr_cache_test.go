@@ -440,7 +440,29 @@ func (suite *attrCacheTestSuite) TestReadDirError() {
 	}
 }
 
-// Tests Rename Directory
+func (suite *attrCacheTestSuite) TestPartialRenameDirRefreshesBothSubtrees() {
+	options := internal.RenameDirOptions{Src: "src/", Dst: "dst/"}
+	suite.attrCache.lru.cachePositiveEntry("src", &internal.ObjAttr{Path: "src"})
+	suite.attrCache.lru.cachePositiveEntry("src/moved", &internal.ObjAttr{Path: "src/moved"})
+	suite.attrCache.lru.cachePositiveEntry("src/remaining", &internal.ObjAttr{Path: "src/remaining"})
+	suite.attrCache.lru.cacheNegativeEntry("dst")
+	suite.attrCache.lru.cacheNegativeEntry("dst/moved")
+	suite.attrCache.lru.cachePositiveEntry("src-other/file", &internal.ObjAttr{Path: "src-other/file"})
+
+	suite.mock.EXPECT().RenameDir(options).Return(syscall.EACCES)
+	suite.Require().ErrorIs(suite.attrCache.RenameDir(options), syscall.EACCES)
+	suite.assert.True(suite.attrCache.lru.Has("src/moved"))
+	suite.assert.True(suite.attrCache.lru.Has("dst/moved"))
+
+	partialErr := errors.Join(internal.ErrPartialDirectoryRename, syscall.EIO)
+	suite.mock.EXPECT().RenameDir(options).Return(partialErr)
+	suite.Require().ErrorIs(suite.attrCache.RenameDir(options), syscall.EIO)
+	for _, path := range []string{"src", "src/moved", "src/remaining", "dst", "dst/moved"} {
+		suite.assert.False(suite.attrCache.lru.Has(path), path)
+	}
+	suite.assert.True(suite.attrCache.lru.Has("src-other/file"))
+}
+
 func (suite *attrCacheTestSuite) TestRenameDir() {
 	defer suite.cleanupTest()
 	var inputs = []struct {
