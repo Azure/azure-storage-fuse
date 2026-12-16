@@ -1083,6 +1083,97 @@ func (suite *fileCacheTestSuite) TestDeleteFileError() {
 	suite.assert.EqualValues(syscall.ENOENT, err)
 }
 
+// isDownloadRequired decides whether OpenFile downloads a file: when it has no local copy, when the cache policy
+// doesn't know the local copy or timeout-sec has passed, and, once refresh-sec has passed since the download, when
+// storage has a newer time or another size. A file with open handles keeps its local copy. Storage is asked only when
+// a download may follow, and the local copy counts as stale when it is to be replaced.
+func (suite *fileCacheTestSuite) TestIsDownloadRequired() {
+	const name = "file"
+	localData := []byte("local copy")
+	localTime := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	storageAttr := func(mtime time.Time, size int64) *internal.ObjAttr {
+		return &internal.ObjAttr{Path: name, Name: name, Mtime: mtime, Size: size, Mode: 0644}
+	}
+	unchanged := storageAttr(localTime, int64(len(localData)))
+
+	tests := []struct {
+		name          string
+		local         bool          // the file has a local copy
+		notInPolicy   bool          // the cache policy doesn't know the file
+		expired       bool          // timeout-sec has passed since the local copy changed
+		handles       int           // open handles
+		refreshSec    uint32        // refresh-sec
+		sinceDownload time.Duration // time since the local copy was downloaded; zero: it has no download time
+		asksStorage   bool          // isDownloadRequired calls GetAttr, which returns storageAttr and storageErr
+		storageAttr   *internal.ObjAttr
+		storageErr    error
+		required      bool
+	}{
+		{name: "no local copy", asksStorage: true, storageAttr: unchanged, required: true},
+		{name: "local copy", local: true},
+		{name: "local copy not in cache policy", local: true, notInPolicy: true, asksStorage: true, storageAttr: unchanged, required: true},
+		{name: "expired local copy", local: true, expired: true, asksStorage: true, storageAttr: unchanged, required: true},
+		{name: "expired local copy with open handles", local: true, expired: true, handles: 1},
+		{name: "refresh not due", local: true, refreshSec: 60, sinceDownload: time.Second},
+		{name: "refresh due, unchanged in storage", local: true, refreshSec: 60, sinceDownload: time.Hour, asksStorage: true,
+			storageAttr: unchanged},
+		{name: "refresh due, newer in storage", local: true, refreshSec: 60, sinceDownload: time.Hour, asksStorage: true,
+			storageAttr: storageAttr(localTime.Add(time.Minute), int64(len(localData))), required: true},
+		{name: "refresh due, other size in storage", local: true, refreshSec: 60, sinceDownload: time.Hour, asksStorage: true,
+			storageAttr: storageAttr(localTime, 2*int64(len(localData))), required: true},
+		{name: "refresh due with open handles", local: true, handles: 1, refreshSec: 60, sinceDownload: time.Hour},
+		{name: "refresh due without download time", local: true, refreshSec: 60, asksStorage: true, storageAttr: unchanged},
+		{name: "storage lookup fails", asksStorage: true, storageErr: syscall.EIO, required: true},
+		{name: "storage denies access", local: true, expired: true, asksStorage: true, storageErr: syscall.EACCES, required: true},
+		{name: "refresh lookup fails", local: true, refreshSec: 60, sinceDownload: time.Hour, asksStorage: true,
+			storageErr: syscall.EIO},
+	}
+
+	for _, tt := range tests {
+		suite.Run(tt.name, func() {
+			mockCtrl := gomock.NewController(suite.T())
+			fc, mockComponent, cachePath, cleanup := suite.setupMockFileCacheForFlush(mockCtrl)
+			defer cleanup()
+			fc.cacheTimeout = 3600
+			if tt.expired {
+				fc.cacheTimeout = 0
+			}
+			fc.refreshSec = tt.refreshSec
+
+			// Hold the file's lock, as OpenFile does.
+			entry := fc.files.lock(name)
+			defer fc.files.unlock(entry)
+			if tt.local {
+				path := filepath.Join(cachePath, name)
+				suite.Require().NoError(os.WriteFile(path, localData, 0644))
+				suite.Require().NoError(os.Chtimes(path, localTime, localTime))
+			}
+			if !tt.notInPolicy {
+				fc.policy.CacheValid(name)
+			}
+			entry.handles = tt.handles
+			if tt.sinceDownload != 0 {
+				entry.downloadTime = time.Now().Add(-tt.sinceDownload)
+			}
+			// gomock fails the test on a GetAttr that the case doesn't expect.
+			if tt.asksStorage {
+				mockComponent.EXPECT().GetAttr(internal.GetAttrOptions{Name: name}).Return(tt.storageAttr, tt.storageErr)
+			}
+
+			decision, err := fc.isDownloadRequired(name, entry)
+			if tt.storageErr != nil {
+				suite.ErrorIs(err, tt.storageErr)
+			} else {
+				suite.NoError(err)
+			}
+			suite.Equal(tt.required, decision.required, "required")
+			suite.Equal(tt.local, decision.localExists, "localExists")
+			suite.Same(tt.storageAttr, decision.attr, "attr")
+			suite.Equal(tt.required, entry.localStale.Load(), "localStale")
+		})
+	}
+}
+
 func (suite *fileCacheTestSuite) TestOpenFileNotInCache() {
 	defer suite.cleanupTest()
 	path := "file7"

@@ -76,8 +76,16 @@ func (fc *FileCache) CreateFile(options internal.CreateFileOptions) (*handlemap.
 	return handle, nil
 }
 
-// isDownloadRequired reports whether the file needs to be downloaded to local cache.
-func (fc *FileCache) isDownloadRequired(name string, entry *fileEntry) (bool, bool, *internal.ObjAttr, error) {
+// downloadDecision is what isDownloadRequired decided for a file that OpenFile opens.
+type downloadDecision struct {
+	required    bool              // the file must be downloaded, because its local copy is missing or stale
+	localExists bool              // the file has a local copy, which the download replaces
+	attr        *internal.ObjAttr // what storage's GetAttr returned, if isDownloadRequired asked it
+}
+
+// isDownloadRequired reports whether the file needs to be downloaded to local cache. The error is the one that
+// storage's GetAttr returned, if isDownloadRequired asked it.
+func (fc *FileCache) isDownloadRequired(name string, entry *fileEntry) (downloadDecision, error) {
 	fileExists := false
 	downloadRequired := false
 	lmt := time.Time{}
@@ -163,7 +171,7 @@ func (fc *FileCache) isDownloadRequired(name string, entry *fileEntry) (bool, bo
 	if !downloadRequired {
 		entry.localStale.Store(false) // the local copy stays
 	}
-	return downloadRequired, fileExists, attr, err
+	return downloadDecision{required: downloadRequired, localExists: fileExists, attr: attr}, err
 }
 
 // OpenFile: Makes the file available in the local cache for further file operations.
@@ -182,23 +190,23 @@ func (fc *FileCache) OpenFile(options internal.OpenFileOptions) (*handlemap.Hand
 	defer fc.files.unlock(entry)
 
 	fc.policy.CacheValid(options.Name)
-	downloadRequired, fileExists, attr, err := fc.isDownloadRequired(options.Name, entry)
+	decision, err := fc.isDownloadRequired(options.Name, entry)
 
 	// return err in case of authorization permission mismatch
 	if errors.Is(err, syscall.EACCES) {
 		return nil, err
 	}
 
-	if downloadRequired {
+	if decision.required {
 		log.Debug("FileCache::OpenFile : Need to re-download %s", options.Name)
 		entry.localStale.Store(true) // the local copy is incomplete until the download is done
 
 		fileSize := int64(0)
-		if attr != nil {
-			fileSize = attr.Size
+		if decision.attr != nil {
+			fileSize = decision.attr.Size
 		}
 
-		if fileExists {
+		if decision.localExists {
 			log.Debug("FileCache::OpenFile : Delete cached file %s", options.Name)
 
 			err := fc.files.deleteLocalCopy(entry, fc.local)
@@ -259,8 +267,8 @@ func (fc *FileCache) OpenFile(options internal.OpenFileOptions) (*handlemap.Hand
 
 		// After downloading the file, update the modified times and mode of the file.
 		fileMode := fc.defaultPermission
-		if attr != nil && !attr.IsModeDefault() {
-			fileMode = attr.Mode
+		if decision.attr != nil && !decision.attr.IsModeDefault() {
+			fileMode = decision.attr.Mode
 		}
 
 		// If user has selected some non default mode in config then every local file shall be created with that mode only
@@ -270,9 +278,9 @@ func (fc *FileCache) OpenFile(options internal.OpenFileOptions) (*handlemap.Hand
 		}
 		// TODO: When chown is supported should we update that?
 
-		if attr != nil {
+		if decision.attr != nil {
 			// chtimes shall be the last api otherwise calling chmod/chown will update the last change time
-			err = fc.local.chtimes(options.Name, attr.Atime, attr.Mtime)
+			err = fc.local.chtimes(options.Name, decision.attr.Atime, decision.attr.Mtime)
 			if err != nil {
 				log.Err("FileCache::OpenFile : Failed to change times of file %s [%s]", options.Name, err.Error())
 			}
