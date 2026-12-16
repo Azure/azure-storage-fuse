@@ -1085,8 +1085,9 @@ func (suite *fileCacheTestSuite) TestDeleteFileError() {
 
 // isDownloadRequired decides whether OpenFile downloads a file: when it has no local copy, when the cache policy
 // doesn't know the local copy or timeout-sec has passed, and, once refresh-sec has passed since the download, when
-// storage has a newer time or another size. A file with open handles keeps its local copy. Storage is asked only when
-// a download may follow, and the local copy counts as stale when it is to be replaced.
+// storage has a newer time or another size; when storage has the same, refresh-sec starts over. A file with open
+// handles keeps its local copy, and so does a file that storage doesn't have. Storage is asked only when a download may
+// follow, and the local copy counts as stale when it is to be replaced.
 func (suite *fileCacheTestSuite) TestIsDownloadRequired() {
 	const name = "file"
 	localData := []byte("local copy")
@@ -1108,6 +1109,7 @@ func (suite *fileCacheTestSuite) TestIsDownloadRequired() {
 		storageAttr   *internal.ObjAttr
 		storageErr    error
 		required      bool
+		restarts      bool // refresh-sec starts over: the local copy counts as downloaded now
 	}{
 		{name: "no local copy", asksStorage: true, storageAttr: unchanged, required: true},
 		{name: "local copy", local: true},
@@ -1116,13 +1118,14 @@ func (suite *fileCacheTestSuite) TestIsDownloadRequired() {
 		{name: "expired local copy with open handles", local: true, expired: true, handles: 1},
 		{name: "refresh not due", local: true, refreshSec: 60, sinceDownload: time.Second},
 		{name: "refresh due, unchanged in storage", local: true, refreshSec: 60, sinceDownload: time.Hour, asksStorage: true,
-			storageAttr: unchanged},
+			storageAttr: unchanged, restarts: true},
 		{name: "refresh due, newer in storage", local: true, refreshSec: 60, sinceDownload: time.Hour, asksStorage: true,
 			storageAttr: storageAttr(localTime.Add(time.Minute), int64(len(localData))), required: true},
 		{name: "refresh due, other size in storage", local: true, refreshSec: 60, sinceDownload: time.Hour, asksStorage: true,
 			storageAttr: storageAttr(localTime, 2*int64(len(localData))), required: true},
 		{name: "refresh due with open handles", local: true, handles: 1, refreshSec: 60, sinceDownload: time.Hour},
-		{name: "refresh due without download time", local: true, refreshSec: 60, asksStorage: true, storageAttr: unchanged},
+		{name: "refresh due without download time", local: true, refreshSec: 60, asksStorage: true, storageAttr: unchanged,
+			restarts: true},
 		{name: "storage lookup fails", asksStorage: true, storageErr: syscall.EIO, required: true},
 		{name: "storage denies access", local: true, expired: true, asksStorage: true, storageErr: syscall.EACCES, required: true},
 		{name: "refresh lookup fails", local: true, refreshSec: 60, sinceDownload: time.Hour, asksStorage: true,
@@ -1161,6 +1164,7 @@ func (suite *fileCacheTestSuite) TestIsDownloadRequired() {
 			if tt.sinceDownload != 0 {
 				entry.downloadTime = time.Now().Add(-tt.sinceDownload)
 			}
+			downloadTime := entry.downloadTime
 			// gomock fails the test on a GetAttr that the case doesn't expect.
 			if tt.asksStorage {
 				mockComponent.EXPECT().GetAttr(internal.GetAttrOptions{Name: name}).Return(tt.storageAttr, tt.storageErr)
@@ -1178,6 +1182,11 @@ func (suite *fileCacheTestSuite) TestIsDownloadRequired() {
 			suite.Equal(tt.local, decision.localExists, "localExists")
 			suite.Same(wantAttr, decision.attr, "attr")
 			suite.Equal(tt.required, entry.localStale.Load(), "localStale")
+			if tt.restarts {
+				suite.WithinDuration(time.Now(), entry.downloadTime, time.Minute, "downloadTime")
+			} else {
+				suite.Equal(downloadTime, entry.downloadTime, "downloadTime")
+			}
 		})
 	}
 }

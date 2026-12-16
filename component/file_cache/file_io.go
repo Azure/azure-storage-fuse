@@ -160,11 +160,11 @@ func (fc *FileCache) isDownloadRequired(name string, entry *fileEntry) (download
 			log.Info("FileCache::isDownloadRequired : File is modified in container, so forcing redownload %s [A-%v : L-%v] [A-%v : L-%v]",
 				name, attr.Mtime, lmt, attr.Size, stat.Size)
 			downloadRequired = true
+		} else {
+			log.Info("FileCache::isDownloadRequired : File in container is not latest, skip redownload %s [A-%v : L-%v]", name, attr.Mtime, lmt)
 
 			// As we have decided to continue using old file, we reset the timer to check again after refresh time interval
 			entry.downloadTime = time.Now()
-		} else {
-			log.Info("FileCache::isDownloadRequired : File in container is not latest, skip redownload %s [A-%v : L-%v]", name, attr.Mtime, lmt)
 		}
 	}
 
