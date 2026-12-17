@@ -615,11 +615,12 @@ func parseRangeHeader(rangeHeader string) (int64, error) {
 		return 0, fmt.Errorf("empty x-ms-range header")
 	}
 
-	if !strings.HasPrefix(rangeHeader, "bytes=") {
+	unit, ranges, ok := strings.Cut(rangeHeader, "=")
+	if !ok || !strings.EqualFold(unit, "bytes") {
 		return 0, fmt.Errorf("invalid x-ms-range header format %s", rangeHeader)
 	}
 
-	parts := strings.Split(strings.TrimPrefix(rangeHeader, "bytes="), "-")
+	parts := strings.Split(ranges, "-")
 	if len(parts) != 2 {
 		return 0, fmt.Errorf("invalid x-ms-range header format %s", rangeHeader)
 	}
