@@ -488,6 +488,8 @@ func (s *utilsTestSuite) TestStoreDatalakeErrToErr() {
 		{name: "LeaseIDMissing", code: datalakeerror.LeaseIDMissing, expected: BlobIsUnderLease},
 		{name: "AuthorizationPermissionMismatch", code: datalakeerror.AuthorizationPermissionMismatch, expected: InvalidPermission},
 		{name: "PathIsTooDeep", code: datalakeerror.PathIsTooDeep, expected: ErrPathTooDeep},
+		{name: "DirectoryNotEmpty", code: directoryNotEmpty, expected: ErrDirectoryNotEmpty},
+		{name: "DirectoryIsNotEmpty", code: directoryIsNotEmpty, expected: ErrDirectoryNotEmpty},
 		{name: "InvalidURI", code: datalakeerror.InvalidURI, expected: ErrInvalidArgument},
 		{name: "InvalidQueryParameterValue", code: datalakeerror.InvalidQueryParameterValue, expected: ErrInvalidArgument},
 		{name: "Unknown", code: datalakeerror.StorageErrorCode("UnknownCode"), expected: ErrUnknown},

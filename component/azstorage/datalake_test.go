@@ -445,8 +445,25 @@ func (s *datalakeTestSuite) TestDeleteDirHierarchy() {
 	base := generateDirectoryName()
 	a, ab, ac := s.setupHierarchy(base)
 
+	// A directory with children is not deleted, and neither are its children
 	err := s.az.DeleteDir(internal.DeleteDirOptions{Name: base})
+	s.assert.ErrorIs(err, syscall.ENOTEMPTY)
+	for p := a.Front(); p != nil; p = p.Next() {
+		_, err = s.containerClient.NewDirectoryClient(p.Value.(string)).GetProperties(ctx, nil)
+		s.assert.NoError(err)
+	}
 
+	// An empty subdirectory still makes its parent non-empty.
+	s.Require().NoError(s.az.DeleteFile(internal.DeleteFileOptions{Name: base + "/c1/gc1"}))
+	s.Require().NoError(s.az.DeleteFile(internal.DeleteFileOptions{Name: base + "/c2"}))
+	err = s.az.DeleteDir(internal.DeleteDirOptions{Name: base})
+	s.Require().ErrorIs(err, syscall.ENOTEMPTY)
+	_, err = s.containerClient.NewDirectoryClient(base+"/c1").GetProperties(ctx, nil)
+	s.Require().NoError(err)
+
+	// Removing the parent succeeds once its last child has been explicitly deleted.
+	s.Require().NoError(s.az.DeleteDir(internal.DeleteDirOptions{Name: base + "/c1"}))
+	err = s.az.DeleteDir(internal.DeleteDirOptions{Name: base})
 	s.assert.NoError(err)
 
 	// a paths should be deleted
@@ -467,9 +484,16 @@ func (s *datalakeTestSuite) TestDeleteSubDirPrefixPath() {
 	base := generateDirectoryName()
 	a, ab, ac := s.setupHierarchy(base)
 
-	_ = s.az.storage.SetPrefixPath(base)
+	s.Require().NoError(s.az.storage.SetPrefixPath(base))
 
 	err := s.az.DeleteDir(internal.DeleteDirOptions{Name: "c1"})
+	s.Require().ErrorIs(err, syscall.ENOTEMPTY)
+	_, err = s.containerClient.NewFileClient(base+"/c1/gc1").GetProperties(ctx, nil)
+	s.Require().NoError(err)
+
+	// Remove the child explicitly before retrying the directory delete.
+	s.Require().NoError(s.az.DeleteFile(internal.DeleteFileOptions{Name: "c1/gc1"}))
+	err = s.az.DeleteDir(internal.DeleteDirOptions{Name: "c1"})
 	s.assert.NoError(err)
 
 	// a paths under c1 should be deleted
