@@ -288,7 +288,7 @@ func (suite *mountSuite) TestEnvVarMount() {
 	err = os.Mkdir(mntDir, 0777)
 	suite.NoError(err)
 
-	err = os.Mkdir(tempCachePath, 0777)
+	err = os.Mkdir(tempCachePath, 0700)
 	suite.NoError(err)
 
 	os.Unsetenv("AZURE_STORAGE_ACCOUNT")

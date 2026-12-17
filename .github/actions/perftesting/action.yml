@@ -115,7 +115,7 @@ runs:
       run: |
         set -euo pipefail
         sudo -n mkdir -p /mnt/localssd
-        sudo -n chmod 0777 /mnt/localssd
+        sudo -n chmod 0755 /mnt/localssd
         minimum_free_bytes=$((200 * 1024 * 1024 * 1024))
         cache_root=""
         for candidate in /mnt/localssd /mnt/azure_nvme_temp /mnt/resource; do
@@ -136,6 +136,7 @@ runs:
           echo "Selected local cache root: $cache_root"
           df -h "$cache_root"
         else
+          sudo -n install -d -m 0755 -o "$(id -u)" -g "$(id -g)" /mnt/localssd/blobfuse-benchmark-cache
           echo "::warning::No non-root local filesystem with at least 200 GiB free was found; file-cache profiles will be rejected"
         fi
 

@@ -160,7 +160,7 @@ jobs:
           suffix="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-compare"
           echo "PERF_CONFIG=${RUNNER_TEMP}/blobfuse-${suffix}.yaml" >> "$GITHUB_ENV"
           sudo -n mkdir -p /mnt/localssd
-          sudo -n chmod 0777 /mnt/localssd
+          sudo -n chmod 0755 /mnt/localssd
           minimum_free_bytes=$((200 * 1024 * 1024 * 1024))
           cache_root=""
           for candidate in /mnt/localssd /mnt/azure_nvme_temp /mnt/resource; do
@@ -185,7 +185,7 @@ jobs:
         working-directory: benchmark-harness
         run: |
           set -euo pipefail
-          (umask 077; mkdir -p "$PERF_ROOT/cache")
+          (umask 077; mkdir -- "$PERF_ROOT/cache")
           if [[ "$CACHE_MODE_INPUT" == "block_cache" ]]; then
             "$RUNNER_TEMP/blobfuse2-baseline" gen-test-config \
               --config-file=azure_block_benchmark.yaml \
@@ -212,7 +212,7 @@ jobs:
             --config "$PERF_CONFIG" \
             --suite quick \
             --mount-dir "/mnt/blobfuse-benchmark-${GITHUB_RUN_ID}-fixture-setup" \
-            --cache-dir "$PERF_ROOT/cache-fixture-setup" \
+            --cache-dir "$PERF_ROOT/cache" \
             --output-dir "$PERF_ROOT/results/fixture-setup" \
             --run-id "${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
             --label fixture-setup \
@@ -242,7 +242,7 @@ jobs:
               --config "$PERF_CONFIG" \
               --suite quick \
               --mount-dir "/mnt/blobfuse-benchmark-${GITHUB_RUN_ID}-${label}" \
-              --cache-dir "$PERF_ROOT/cache-${label}" \
+              --cache-dir "$PERF_ROOT/cache" \
               --output-dir "$PERF_ROOT/results/${label}" \
               --run-id "${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
               --label "$label" \

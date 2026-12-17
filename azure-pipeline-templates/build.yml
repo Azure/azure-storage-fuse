@@ -122,8 +122,10 @@ steps:
       mount_dir: $(MOUNT_DIR)
 
   - script: |
-      (umask 077; mkdir -p -- "$(TEMP_DIR)")
-      echo "Creating temp dir " $(TEMP_DIR)
+      set -e
+      cache_dir=$(mktemp -d -- "$(TEMP_DIR).XXXXXXXX")
+      echo "Creating cache directory $cache_dir"
+      printf '##vso[task.setvariable variable=TEMP_DIR]%s\n' "$cache_dir"
     displayName: "Create Cache directory"
     env:
       temp_dir: $(TEMP_DIR)
