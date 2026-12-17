@@ -39,10 +39,10 @@ This release includes all changes of [2.5.7-preview.1](https://github.com/Azure/
 - With `file_cache` above `attr_cache`, `stat` of a cached file wrote the local copy's size and modification time into the storage attributes that `attr_cache` keeps. `file_cache` then used them when opening the file to decide whether `refresh-sec` required downloading it again, and how many bytes to download. ([PR #2556](https://github.com/Azure/azure-storage-fuse/pull/2556))
 - With `file_cache` above `attr_cache`, renaming a cached file whose local copy didn't match storage made `attr_cache` keep a wrong size for the new name: the local copy's size, for example after the upload of a shortened file failed, or the size from before an upload that the rename waited for. After the local copy was evicted, opening the renamed file downloaded only that many bytes, and saving a change to it lost the rest of the file. ([PR #2556](https://github.com/Azure/azure-storage-fuse/pull/2556))
 
-- Fix flat-namespace directory renames reporting success after some files failed to move. With `virtual-directory: false`, markers keep moved and remaining files reachable after a partial failure. BlobFuse2 invalidates affected caches without discarding open, unuploaded, or unverified reused files. ([PR #2594](https://github.com/Azure/azure-storage-fuse/pull/2594))
+- Fix flat-namespace directory renames reporting success after some files failed to move. With `virtual-directory: false`, markers keep moved and remaining files reachable after a partial failure. BlobFuse2 invalidates affected caches without discarding open, unuploaded, or unverified reused files. ([PR #2605](https://github.com/Azure/azure-storage-fuse/pull/2605))
 
 **Other Changes**
-- Rename the files of a directory on a flat namespace account in parallel, up to `max-concurrency` at a time. ([PR #2594](https://github.com/Azure/azure-storage-fuse/pull/2594))
+- Rename the files of a directory on a flat namespace account in parallel, up to `max-concurrency` at a time. ([PR #2605](https://github.com/Azure/azure-storage-fuse/pull/2605))
 
 ## 2.5.7-preview.1 (2026-12-01)
 **Breaking Changes**
