@@ -28,7 +28,7 @@ type fileEntry struct {
 	handles      int       // open handles
 	downloadTime time.Time // when the local copy was downloaded, or last found to match storage; zero without one
 	uploadFailed bool      // last dirty close did not persist this copy
-	// On reuse mounts, distinguish newly persisted copies from files carried over from a previous mount.
+	// On reuse mounts, track copies confirmed by creation, upload or download, not a refresh check.
 	persistedThisMount bool
 
 	// copyMu serializes deleting the local copy with recording a pending chmod for it, see setChmodPending, and

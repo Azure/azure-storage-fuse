@@ -33,6 +33,8 @@ type fakeDirectory struct {
 	nextMarker  string
 	failListing bool
 	hasMarker   bool
+	markers     map[string]bool
+	failMarker  string
 	copyGate    <-chan struct{}
 	copied      []string
 	deleted     []string
@@ -55,6 +57,19 @@ func (f *fakeDirectory) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		w.Header().Set("Content-Type", "application/xml")
 		_, _ = fmt.Fprintf(w, "<EnumerationResults><Blobs>%s</Blobs><NextMarker>%s</NextMarker></EnumerationResults>", blobs.String(), f.nextMarker)
+	case r.Method == http.MethodPut && r.Header.Get("If-None-Match") == "*":
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if name == f.failMarker {
+			w.Header().Set("x-ms-error-code", "AuthorizationFailure")
+			w.WriteHeader(http.StatusForbidden)
+		} else if f.markers[name] {
+			w.Header().Set("x-ms-error-code", "ConditionNotMet")
+			w.WriteHeader(http.StatusPreconditionFailed)
+		} else {
+			f.markers[name] = strings.Join(r.Header["x-ms-meta-"+folderKey], "") == "true"
+			w.WriteHeader(http.StatusCreated)
+		}
 	case r.Method == http.MethodPut:
 		f.mu.Lock()
 		f.inFlight++
@@ -88,7 +103,10 @@ func (f *fakeDirectory) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.mu.Unlock()
 		w.WriteHeader(http.StatusAccepted)
 	case r.Method == http.MethodHead:
-		if name == "src" && f.hasMarker {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if name == "src" && f.hasMarker || f.markers[name] {
+			w.Header().Set("x-ms-meta-hdi_isfolder", "true")
 			w.WriteHeader(http.StatusOK)
 			return
 		}
@@ -116,7 +134,7 @@ func newFakeDirectoryStorage(t *testing.T, handler http.Handler) *BlockBlob {
 	require.NoError(t, err)
 
 	bb := &BlockBlob{}
-	require.NoError(t, bb.Configure(AzStorageConfig{maxConcurrency: 8}))
+	require.NoError(t, bb.Configure(AzStorageConfig{maxConcurrency: 8, virtualDirectory: true}))
 	bb.Container = client
 	return bb
 }
@@ -195,6 +213,41 @@ func TestRenameDirectoryListingFailureSignalsPartialChanges(t *testing.T) {
 		require.ErrorIs(t, err, internal.ErrPartialDirectoryRename)
 		assert.Equal(t, []string{"src/file"}, dir.deleted)
 	})
+}
+
+func TestRenameDirectoryPartialMoveKeepsDestinationReachable(t *testing.T) {
+	dir := &fakeDirectory{
+		blobs:      []string{"src/sub/moved", "src/sub/failed"},
+		failCopies: map[string]bool{"dst/sub/failed": true},
+		hasMarker:  true,
+		markers:    make(map[string]bool),
+	}
+	bb := newFakeDirectoryStorage(t, dir)
+	bb.Config.virtualDirectory = false
+
+	require.ErrorIs(t, bb.RenameDirectory("src", "dst"), internal.ErrPartialDirectoryRename)
+	for _, name := range []string{"src", "dst", "dst/sub"} {
+		attr, err := bb.GetAttr(name)
+		require.NoError(t, err, name)
+		assert.True(t, attr.IsDir(), name)
+	}
+	assert.Equal(t, []string{"src/sub/moved"}, dir.deleted)
+}
+
+func TestRenameDirectoryKeepsSourceWhenDestinationMarkerFails(t *testing.T) {
+	dir := &fakeDirectory{
+		blobs:      []string{"src/sub/file"},
+		hasMarker:  true,
+		markers:    map[string]bool{"dst": true},
+		failMarker: "dst/sub",
+	}
+	bb := newFakeDirectoryStorage(t, dir)
+	bb.Config.virtualDirectory = false
+
+	err := bb.RenameDirectory("src", "dst")
+	require.ErrorIs(t, err, internal.ErrPartialDirectoryRename)
+	assert.ErrorContains(t, err, `ensure destination directory marker "dst/sub"`)
+	assert.Empty(t, dir.deleted, "the source must remain accessible")
 }
 
 func TestWriteFromFileSendsNoEmptyMD5(t *testing.T) {

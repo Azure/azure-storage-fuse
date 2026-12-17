@@ -927,13 +927,28 @@ func (suite *fileCacheTestSuite) TestReuseCacheRefreshesNewFilesAndPreservesUnve
 		required.NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: h}))
 	}
 
-	reused := filepath.Join(suite.cache_path, "src/reused")
-	required.NoError(os.WriteFile(reused, []byte("unverified local data"), 0644))
-	fc.invalidateCleanDirectoryCopies("src")
-	required.NoFileExists(filepath.Join(suite.cache_path, "src/clean"))
-	got, err := os.ReadFile(reused)
+	const reusedName = "src/reused"
+	reused := filepath.Join(suite.cache_path, reusedName)
+	stored := filepath.Join(suite.fake_storage_path, reusedName)
+	required.NoError(os.WriteFile(reused, []byte("final"), 0644))
+	required.NoError(os.WriteFile(stored, []byte("draft"), 0644))
+	older := time.Now().Add(-time.Hour)
+	required.NoError(os.Chtimes(stored, older, older))
+
+	h, err := fc.OpenFile(internal.OpenFileOptions{Name: reusedName, Flags: os.O_RDONLY, Mode: 0644})
 	required.NoError(err)
-	suite.Equal("unverified local data", string(got))
+	got, err := io.ReadAll(h.GetFileObject())
+	required.NoError(err)
+	required.Equal("final", string(got))
+	required.NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: h}))
+
+	fc.invalidateCleanDirectoryCopies("src")
+	for _, name := range []string{"src/clean", "src/empty", "src/uploaded"} {
+		required.NoFileExists(filepath.Join(suite.cache_path, name))
+	}
+	got, err = os.ReadFile(reused)
+	required.NoError(err)
+	suite.Equal("final", string(got))
 }
 
 func (suite *fileCacheTestSuite) TestCreateFile() {

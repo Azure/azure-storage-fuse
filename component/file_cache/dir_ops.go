@@ -339,7 +339,7 @@ func (fc *FileCache) invalidateCleanDirectoryCopies(name string) {
 		entry := fc.files.lock(path)
 		defer fc.files.unlock(entry)
 		if entry.handles > 0 || entry.uploadFailed || entry.chmodPending.Load() ||
-			(fc.allowNonEmpty && entry.downloadTime.IsZero() && !entry.persistedThisMount) {
+			(fc.allowNonEmpty && !entry.persistedThisMount) {
 			return nil
 		}
 		if err := fc.files.deleteLocalCopy(entry, fc.local); err != nil {

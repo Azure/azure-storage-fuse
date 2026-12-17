@@ -360,6 +360,10 @@ func (bb *BlockBlob) DeleteDirectory(name string) (err error) {
 // Copy the LMT to the src attr if the copy is success.
 // https://learn.microsoft.com/en-us/rest/api/storageservices/copy-blob?tabs=microsoft-entra-id
 func (bb *BlockBlob) RenameFile(source string, target string, srcAttr *internal.ObjAttr) error {
+	return bb.renameFile(source, target, srcAttr, nil)
+}
+
+func (bb *BlockBlob) renameFile(source, target string, srcAttr *internal.ObjAttr, beforeDelete func() error) error {
 	log.Trace("BlockBlob::RenameFile : %s -> %s", source, target)
 
 	blobClient := bb.Container.NewBlockBlobClient(filepath.Join(bb.Config.prefixPath, source))
@@ -410,6 +414,12 @@ func (bb *BlockBlob) RenameFile(source string, target string, srcAttr *internal.
 		modifyLMTandEtag(srcAttr, dstLMT, dstETag)
 	}
 
+	if beforeDelete != nil {
+		if err := beforeDelete(); err != nil {
+			return err
+		}
+	}
+
 	log.Trace("BlockBlob::RenameFile : %s -> %s done", source, target)
 
 	// Copy of the file is done so now delete the older file
@@ -432,11 +442,33 @@ func (bb *BlockBlob) RenameFile(source string, target string, srcAttr *internal.
 	return err
 }
 
+func (bb *BlockBlob) ensureDirectoryMarker(name string) error {
+	_, err := bb.uploadBuffer(name, map[string]*string{folderKey: to.Ptr("true")}, nil, &blob.AccessConditions{
+		ModifiedAccessConditions: &blob.ModifiedAccessConditions{IfNoneMatch: to.Ptr(azcore.ETagAny)},
+	})
+	if !bloberror.HasCode(err, bloberror.BlobAlreadyExists, bloberror.ConditionNotMet) {
+		return err
+	}
+
+	client := bb.Container.NewBlobClient(filepath.Join(bb.Config.prefixPath, name))
+	props, err := client.GetProperties(context.Background(), &blob.GetPropertiesOptions{CPKInfo: bb.blobCPKOpt})
+	if err != nil {
+		return err
+	}
+	var attr internal.ObjAttr
+	parseMetadata(&attr, props.Metadata)
+	if !attr.IsDir() {
+		return syscall.ENOTDIR
+	}
+	return nil
+}
+
 // RenameDirectory : Rename the directory
 func (bb *BlockBlob) RenameDirectory(source string, target string) error {
 	log.Trace("BlockBlob::RenameDirectory : %s -> %s", source, target)
 
 	srcDirPresent := false
+	dstRoot := filepath.Clean(target)
 
 	// Rename the blobs in parallel, up to max-concurrency at a time. Skip blobs deleted since listing;
 	// other failures leave the source directory marker in place.
@@ -445,6 +477,29 @@ func (bb *BlockBlob) RenameDirectory(source string, target string) error {
 	var renameErrLock sync.Mutex
 	slots := make(chan struct{}, max(1, int(bb.Config.maxConcurrency)))
 	defer renames.Wait()
+
+	// Share marker creation across workers. Only the destination root and its descendants are new;
+	// the destination's parent already exists.
+	var markers sync.Map // directory name -> func() error
+	var ensureMarker func(string) error
+	ensureMarker = func(name string) error {
+		ensure, _ := markers.LoadOrStore(name, sync.OnceValue(func() error {
+			if name != dstRoot {
+				parent := filepath.Dir(name)
+				if parent == name {
+					return fmt.Errorf("destination directory %q is outside %q", name, dstRoot)
+				}
+				if err := ensureMarker(parent); err != nil {
+					return err
+				}
+			}
+			if err := bb.ensureDirectoryMarker(name); err != nil {
+				return fmt.Errorf("ensure destination directory marker %q: %w", name, err)
+			}
+			return nil
+		}))
+		return ensure.(func() error)()
+	}
 
 	pager := bb.Container.NewListBlobsFlatPager(&container.ListBlobsFlatOptions{
 		Prefix: to.Ptr(filepath.Join(bb.Config.prefixPath, source) + "/"),
@@ -468,7 +523,11 @@ func (bb *BlockBlob) RenameDirectory(source string, target string) error {
 			slots <- struct{}{}
 			renames.Go(func() {
 				defer func() { <-slots }()
-				if err := bb.RenameFile(srcPath, dstPath, nil); err != nil && !errors.Is(err, syscall.ENOENT) {
+				var beforeDelete func() error
+				if !bb.Config.virtualDirectory {
+					beforeDelete = func() error { return ensureMarker(filepath.Dir(dstPath)) }
+				}
+				if err := bb.renameFile(srcPath, dstPath, nil, beforeDelete); err != nil && !errors.Is(err, syscall.ENOENT) {
 					log.Err("BlockBlob::RenameDirectory : Failed to rename file %s [%s]", srcPath, err.Error())
 					renameErrLock.Lock()
 					if renameErr == nil {

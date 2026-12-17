@@ -282,6 +282,7 @@ func (fc *FileCache) download(entry *fileEntry, options internal.OpenFileOptions
 	// Update the last download time of this file
 	entry.downloadTime = time.Now()
 	entry.uploadFailed = false
+	entry.persistedThisMount = fc.allowNonEmpty && decision.attr != nil && options.Flags&os.O_TRUNC == 0
 
 	log.Debug("FileCache::OpenFile : Download of %s is complete", options.Name)
 	_ = f.Close()
