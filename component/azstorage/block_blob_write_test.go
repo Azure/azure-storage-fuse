@@ -52,9 +52,15 @@ func (f *fakeDirectory) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		var blobs strings.Builder
+		f.mu.Lock()
 		for _, blob := range f.blobs {
-			fmt.Fprintf(&blobs, "<Blob><Name>%s</Name><Properties><Content-Length>1</Content-Length></Properties></Blob>", blob)
+			fmt.Fprintf(&blobs, "<Blob><Name>%s</Name><Properties><Content-Length>1</Content-Length></Properties>", blob)
+			if f.markers[blob] && r.URL.Query().Get("include") == "metadata" {
+				blobs.WriteString("<Metadata><hdi_isfolder>true</hdi_isfolder></Metadata>")
+			}
+			blobs.WriteString("</Blob>")
 		}
+		f.mu.Unlock()
 		w.Header().Set("Content-Type", "application/xml")
 		_, _ = fmt.Fprintf(w, "<EnumerationResults><Blobs>%s</Blobs><NextMarker>%s</NextMarker></EnumerationResults>", blobs.String(), f.nextMarker)
 	case r.Method == http.MethodPut && r.Header.Get("If-None-Match") == "*":
@@ -93,6 +99,14 @@ func (f *fakeDirectory) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusInternalServerError)
 			return
 		}
+		if src := r.Header["x-ms-copy-source"]; len(src) != 0 {
+			_, srcName, _ := strings.Cut(src[0], "/account/container/")
+			f.mu.Lock()
+			if f.markers[srcName] {
+				f.markers[name] = true
+			}
+			f.mu.Unlock()
+		}
 		w.Header().Set("x-ms-copy-status", "success")
 		w.Header().Set("ETag", `"0x8D1"`)
 		w.Header().Set("Last-Modified", "Mon, 01 Jan 2024 00:00:00 GMT")
@@ -100,6 +114,7 @@ func (f *fakeDirectory) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodDelete:
 		f.mu.Lock()
 		f.deleted = append(f.deleted, name)
+		delete(f.markers, name)
 		f.mu.Unlock()
 		w.WriteHeader(http.StatusAccepted)
 	case r.Method == http.MethodHead:
@@ -217,21 +232,34 @@ func TestRenameDirectoryListingFailureSignalsPartialChanges(t *testing.T) {
 
 func TestRenameDirectoryPartialMoveKeepsDestinationReachable(t *testing.T) {
 	dir := &fakeDirectory{
-		blobs:      []string{"src/sub/moved", "src/sub/failed"},
+		blobs:      []string{"src/sub", "src/sub/moved", "src/sub/failed"},
 		failCopies: map[string]bool{"dst/sub/failed": true},
 		hasMarker:  true,
-		markers:    make(map[string]bool),
+		markers:    map[string]bool{"src/sub": true},
 	}
 	bb := newFakeDirectoryStorage(t, dir)
 	bb.Config.virtualDirectory = false
 
 	require.ErrorIs(t, bb.RenameDirectory("src", "dst"), internal.ErrPartialDirectoryRename)
-	for _, name := range []string{"src", "dst", "dst/sub"} {
+	for _, name := range []string{"src", "src/sub", "dst", "dst/sub"} {
 		attr, err := bb.GetAttr(name)
 		require.NoError(t, err, name)
 		assert.True(t, attr.IsDir(), name)
 	}
 	assert.Equal(t, []string{"src/sub/moved"}, dir.deleted)
+}
+
+func TestRenameDirectoryMovesNestedMarkersAfterTheirContents(t *testing.T) {
+	dir := &fakeDirectory{
+		blobs:     []string{"src/sub", "src/sub/nested", "src/sub/nested/file"},
+		hasMarker: true,
+		markers:   map[string]bool{"src/sub": true, "src/sub/nested": true},
+	}
+	bb := newFakeDirectoryStorage(t, dir)
+	bb.Config.virtualDirectory = false
+
+	require.NoError(t, bb.RenameDirectory("src", "dst"))
+	assert.Equal(t, []string{"src/sub/nested/file", "src/sub/nested", "src/sub", "src"}, dir.deleted)
 }
 
 func TestRenameDirectoryKeepsSourceWhenDestinationMarkerFails(t *testing.T) {

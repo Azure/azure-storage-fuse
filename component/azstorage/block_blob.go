@@ -501,8 +501,25 @@ func (bb *BlockBlob) RenameDirectory(source string, target string) error {
 		return ensure.(func() error)()
 	}
 
+	moveBlob := func(srcPath string) error {
+		dstPath := target + strings.TrimPrefix(srcPath, source)
+		var beforeDelete func() error
+		if !bb.Config.virtualDirectory {
+			beforeDelete = func() error { return ensureMarker(filepath.Dir(dstPath)) }
+		}
+		if err := bb.renameFile(srcPath, dstPath, nil, beforeDelete); err != nil && !errors.Is(err, syscall.ENOENT) {
+			log.Err("BlockBlob::RenameDirectory : Failed to rename %s to %s [%s]", srcPath, dstPath, err.Error())
+			return fmt.Errorf("failed to rename %s to %s: %w", srcPath, dstPath, err)
+		}
+		return nil
+	}
+
+	var sourceMarkers []string
 	pager := bb.Container.NewListBlobsFlatPager(&container.ListBlobsFlatOptions{
 		Prefix: to.Ptr(filepath.Join(bb.Config.prefixPath, source) + "/"),
+		Include: container.ListBlobsInclude{
+			Metadata: !bb.Config.virtualDirectory,
+		},
 	})
 	for pager.More() {
 		listBlobResp, err := pager.NextPage(context.Background())
@@ -518,20 +535,22 @@ func (bb *BlockBlob) RenameDirectory(source string, target string) error {
 		for _, blobInfo := range listBlobResp.Segment.BlobItems {
 			srcDirPresent = true
 			srcPath := removePrefixPath(bb.Config.prefixPath, *blobInfo.Name)
-			dstPath := target + strings.TrimPrefix(srcPath, source)
+			if !bb.Config.virtualDirectory {
+				var attr internal.ObjAttr
+				parseMetadata(&attr, blobInfo.Metadata)
+				if attr.IsDir() {
+					sourceMarkers = append(sourceMarkers, srcPath)
+					continue
+				}
+			}
 
 			slots <- struct{}{}
 			renames.Go(func() {
 				defer func() { <-slots }()
-				var beforeDelete func() error
-				if !bb.Config.virtualDirectory {
-					beforeDelete = func() error { return ensureMarker(filepath.Dir(dstPath)) }
-				}
-				if err := bb.renameFile(srcPath, dstPath, nil, beforeDelete); err != nil && !errors.Is(err, syscall.ENOENT) {
-					log.Err("BlockBlob::RenameDirectory : Failed to rename file %s [%s]", srcPath, err.Error())
+				if err := moveBlob(srcPath); err != nil {
 					renameErrLock.Lock()
 					if renameErr == nil {
-						renameErr = fmt.Errorf("failed to rename %s to %s: %w", srcPath, dstPath, err)
+						renameErr = err
 					}
 					renameErrLock.Unlock()
 				}
@@ -542,6 +561,15 @@ func (bb *BlockBlob) RenameDirectory(source string, target string) error {
 	renames.Wait()
 	if renameErr != nil {
 		return fmt.Errorf("%w: %w", internal.ErrPartialDirectoryRename, renameErr)
+	}
+
+	// With explicit directories, a source marker must remain reachable until everything below it has moved.
+	// Reverse path order puts each nested marker before its ancestors.
+	sort.Sort(sort.Reverse(sort.StringSlice(sourceMarkers)))
+	for _, name := range sourceMarkers {
+		if err := moveBlob(name); err != nil {
+			return fmt.Errorf("%w: %w", internal.ErrPartialDirectoryRename, err)
+		}
 	}
 
 	// To rename source marker blob check its properties before calling rename on it.
