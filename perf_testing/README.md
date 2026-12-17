@@ -129,7 +129,7 @@ Generate the normal-mount block-cache configuration. Mount-wide direct I/O must 
 ! grep -q 'direct-io:' "$CONFIG"
 ```
 
-Before transferring data, append `--validate-only` to a runner command to check the binary, config, FIO jobs, network interface, and direct-I/O contract without mounting or performing Azure I/O. Use `--prepare-only` instead to create or validate persistent read fixtures without producing `summary.json`. A normal run automatically prepares missing fixtures, so both stages are optional.
+Before transferring data, append `--validate-only` to a runner command to check the binary, config, FIO jobs, network interface, direct-I/O contract, and permissions on any existing cache directory without mounting or performing Azure I/O. Validation does not create or clear the cache. Use `--prepare-only` instead to create or validate persistent read fixtures without producing `summary.json`. A normal run automatically prepares missing fixtures, so both stages are optional.
 
 If you invoke the public read FIO files directly instead of using `run_benchmark.py`, prepare their immutable files once in the same directory that will be passed to the read jobs:
 

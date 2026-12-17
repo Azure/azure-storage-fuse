@@ -7,6 +7,7 @@ import json
 import os
 import platform
 import shutil
+import stat
 import statistics
 import subprocess
 import sys
@@ -339,6 +340,24 @@ def validate_cache_path(
         )
 
 
+def validate_private_cache(cache_dir: Path, *, allow_missing: bool = False) -> None:
+    try:
+        cache_stat = cache_dir.stat()
+    except FileNotFoundError:
+        if allow_missing:
+            return
+        raise
+    if (
+        not stat.S_ISDIR(cache_stat.st_mode)
+        or cache_stat.st_uid != os.geteuid()
+        or cache_stat.st_mode & 0o077
+    ):
+        raise ValueError(
+            f"Cache directory {cache_dir} is not private; use a fresh directory "
+            "owned by the benchmark account with mode 0700"
+        )
+
+
 class BenchmarkRunner:
     def __init__(self, args: argparse.Namespace) -> None:
         self.args = args
@@ -371,6 +390,7 @@ class BenchmarkRunner:
             binary=self.binary,
             config=self.config,
         )
+        validate_private_cache(self.cache_dir, allow_missing=True)
         if not self.binary.is_file():
             raise FileNotFoundError(f"Blobfuse2 binary not found: {self.binary}")
         if not self.config.is_file():
@@ -443,9 +463,7 @@ class BenchmarkRunner:
             config=self.config,
         )
         self.cache_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        cache_stat = self.cache_dir.stat()
-        if cache_stat.st_uid != os.geteuid() or cache_stat.st_mode & 0o077:
-            raise ValueError(f"Cache directory {self.cache_dir} is not private; use a fresh directory owned by the benchmark account with mode 0700")
+        validate_private_cache(self.cache_dir)
         for child in self.cache_dir.iterdir():
             if child.is_dir() and not child.is_symlink():
                 shutil.rmtree(child)
