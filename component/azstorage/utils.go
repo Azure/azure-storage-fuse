@@ -211,6 +211,15 @@ const (
 	InvalidPermission
 	ErrPathTooDeep
 	ErrInvalidArgument
+	ErrDirectoryNotEmpty
+)
+
+// Error codes of a non-recursive delete of a directory that has children, which the SDK has no constants for.
+// DeleteDirectory sends its request to the DFS endpoint, which answers with directoryNotEmpty. The Blob endpoint
+// answers with directoryIsNotEmpty, which is mapped too in case a request ever goes there.
+const (
+	directoryNotEmpty   datalakeerror.StorageErrorCode = "DirectoryNotEmpty"
+	directoryIsNotEmpty datalakeerror.StorageErrorCode = "DirectoryIsNotEmpty"
 )
 
 // For detailed error list refer below link,
@@ -260,6 +269,8 @@ func storeDatalakeErrToErr(err error) uint16 {
 			return InvalidPermission
 		case datalakeerror.PathIsTooDeep:
 			return ErrPathTooDeep
+		case directoryNotEmpty, directoryIsNotEmpty:
+			return ErrDirectoryNotEmpty
 		case datalakeerror.InvalidURI, datalakeerror.InvalidQueryParameterValue:
 			return ErrInvalidArgument
 		default:

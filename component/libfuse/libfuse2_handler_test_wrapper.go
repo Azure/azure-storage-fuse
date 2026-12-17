@@ -287,6 +287,20 @@ func testRmDirError(suite *libfuseTestSuite) {
 	suite.assert.Equal(C.int(-C.EIO), err)
 }
 
+func testRmDirNotEmptyInStorage(suite *libfuseTestSuite) {
+	defer suite.cleanupTest()
+	name := "path"
+	path := C.CString("/" + name)
+	defer C.free(unsafe.Pointer(path))
+	isDirEmptyOptions := internal.IsDirEmptyOptions{Name: name}
+	suite.mock.EXPECT().IsDirEmpty(isDirEmptyOptions).Return(true)
+	deleteDirOptions := internal.DeleteDirOptions{Name: name}
+	suite.mock.EXPECT().DeleteDir(deleteDirOptions).Return(syscall.ENOTEMPTY)
+
+	err := libfuse_rmdir(path)
+	suite.assert.Equal(C.int(-C.ENOTEMPTY), err)
+}
+
 func testRmDirInvalidPath(suite *libfuseTestSuite) {
 	defer suite.cleanupTest()
 	path := C.CString("/../escape")

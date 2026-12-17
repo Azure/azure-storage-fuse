@@ -6,6 +6,12 @@ updates:
       interval: "daily"
     cooldown:
       default-days: 7
+    # One PR for all action updates, so actions that must share a version,
+    # such as github/codeql-action/init, autobuild and analyze, move together.
+    groups:
+      github-actions:
+        patterns:
+          - "*"
   - package-ecosystem: "gomod"
     directory: "/"
     schedule:

@@ -72,10 +72,14 @@ func (fc *FileCache) DeleteDir(options internal.DeleteDirOptions) error {
 	}
 
 	err := fc.NextComponent().DeleteDir(options)
+	// A directory without a marker in storage fails with ENOENT but can still have a local copy to clean up. Any other
+	// failure, such as ENOTEMPTY or EACCES, leaves the directory and its children in storage, so keep their local copies.
+	if err != nil && !errors.Is(err, syscall.ENOENT) {
+		log.Err("FileCache::DeleteDir : %s failed [%s]", options.Name, err.Error())
+		return err
+	}
 	if err != nil {
-		log.Err("FileCache::DeleteDir : %s failed", options.Name)
-		// There is a chance that meta file for directory was not created in which case
-		// rest api delete will fail while we still need to cleanup the local cache for the same
+		log.Err("FileCache::DeleteDir : %s does not exist in storage", options.Name)
 	}
 
 	fc.scheduleInvalidateDir(options.Name)
