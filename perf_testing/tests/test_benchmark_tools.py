@@ -518,6 +518,15 @@ class FioResultTests(unittest.TestCase):
 
                 config.write_text("file_cache:\n  path: /tmp/cache\n  sync-to-flush: true\n")
                 benchmark_runner.validate()
+                self.assertFalse(benchmark_runner.cache_dir.exists())
+
+                benchmark_runner.cache_dir.mkdir(mode=0o700, parents=True)
+                benchmark_runner.validate()
+
+                benchmark_runner.cache_dir.chmod(0o755)
+                with self.assertRaisesRegex(ValueError, "is not private"):
+                    benchmark_runner.validate()
+                self.assertEqual(benchmark_runner.cache_dir.stat().st_mode & 0o777, 0o755)
 
     def test_durable_workload_validation_requires_end_fsync(self):
         with tempfile.TemporaryDirectory() as temporary:

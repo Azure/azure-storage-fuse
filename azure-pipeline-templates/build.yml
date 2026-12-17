@@ -122,7 +122,7 @@ steps:
       mount_dir: $(MOUNT_DIR)
 
   - script: |
-      mkdir -p $(TEMP_DIR)
+      (umask 077; mkdir -p -- "$(TEMP_DIR)")
       echo "Creating temp dir " $(TEMP_DIR)
     displayName: "Create Cache directory"
     env:

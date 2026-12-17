@@ -184,7 +184,8 @@ runs:
         set -euo pipefail
         sudo -n install -d -m 0755 -o "$(id -u)" -g "$(id -g)" "$PERF_MOUNT_DIR"
         mkdir -p "$PERF_RESULTS"
-        (umask 077; mkdir -p "$PERF_CACHE_DIR")
+        (umask 077; mkdir -p -- "$(dirname -- "$PERF_CACHE_DIR")" && mkdir -- "$PERF_CACHE_DIR")
+        printf 'PERF_CREATED_CACHE_DIR=%s\n' "$PERF_CACHE_DIR" >> "$GITHUB_ENV"
         if [[ "${{ inputs.CACHE_MODE }}" == "block_cache" ]]; then
           ./blobfuse2 gen-test-config \
             --config-file=azure_block_benchmark.yaml \
@@ -297,5 +298,8 @@ runs:
         ./blobfuse2 unmount "$PERF_MOUNT_DIR" >/dev/null 2>&1
         fusermount3 -u -z "$PERF_MOUNT_DIR" >/dev/null 2>&1
         rm -f "$PERF_CONFIG"
-        rm -rf "$PERF_CACHE_DIR"
+        if [[ -n "${PERF_CREATED_CACHE_DIR:-}" && "$PERF_CREATED_CACHE_DIR" == "$PERF_CACHE_DIR" ]]; then
+          rm -rf --one-file-system -- "$PERF_CREATED_CACHE_DIR" ||
+            echo "::warning::Could not fully remove the benchmark cache directory"
+        fi
         rmdir "$PERF_MOUNT_DIR" >/dev/null 2>&1 || true
