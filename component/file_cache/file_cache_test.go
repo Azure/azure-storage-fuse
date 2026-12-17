@@ -3132,31 +3132,36 @@ func (suite *fileCacheTestSuite) TestCachePathSymlink() {
 	}
 }
 
-func (suite *fileCacheTestSuite) TestSharedCacheRootRejectedWithAllowOther() {
-	cache := filepath.Join(filepath.Dir(suite.cache_path), "shared")
-	suite.Require().NoError(os.Mkdir(cache, 0700))
-	suite.Require().NoError(os.Chmod(cache, 0755))
-	cfg := fmt.Sprintf("allow-other: true\nfile_cache:\n  path: %s", cache)
-	suite.Require().NoError(config.ReadConfigFromReader(strings.NewReader(cfg)))
-	suite.ErrorIs(NewFileCacheComponent().Configure(true), os.ErrPermission)
-}
+func (suite *fileCacheTestSuite) TestSharedCacheRootRejected() {
+	for _, tc := range []struct {
+		name              string
+		allowOther, reuse bool
+	}{
+		{"allow-other", true, false},
+		{"reuse", false, true},
+	} {
+		suite.Run(tc.name, func() {
+			cache := filepath.Join(filepath.Dir(suite.cache_path), tc.name)
+			suite.Require().NoError(os.Mkdir(cache, 0700))
+			cached := filepath.Join(cache, "cached")
+			if tc.reuse {
+				suite.Require().NoError(os.WriteFile(cached, []byte("keep"), 0600))
+			}
+			suite.Require().NoError(os.Chmod(cache, 0755))
+			cfg := fmt.Sprintf("allow-other: %t\nfile_cache:\n  path: %s\n  allow-non-empty-temp: %t\n", tc.allowOther, cache, tc.reuse)
+			suite.Require().NoError(config.ReadConfigFromReader(strings.NewReader(cfg)))
 
-func (suite *fileCacheTestSuite) TestSharedCacheRootRejectedWithReuseEnabled() {
-	cache := filepath.Join(filepath.Dir(suite.cache_path), "shared")
-	suite.Require().NoError(os.Mkdir(cache, 0700))
-	cached := filepath.Join(cache, "cached")
-	suite.Require().NoError(os.WriteFile(cached, []byte("keep"), 0600))
-	suite.Require().NoError(os.Chmod(cache, 0755))
-	cfg := fmt.Sprintf("allow-other: false\nfile_cache:\n  path: %s\n  allow-non-empty-temp: true\n", cache)
-	suite.Require().NoError(config.ReadConfigFromReader(strings.NewReader(cfg)))
-
-	suite.Require().ErrorIs(NewFileCacheComponent().Configure(true), os.ErrPermission)
-	info, err := os.Stat(cache)
-	suite.Require().NoError(err)
-	suite.Equal(os.FileMode(0755), info.Mode().Perm())
-	data, err := os.ReadFile(cached)
-	suite.Require().NoError(err)
-	suite.Equal("keep", string(data))
+			suite.Require().ErrorIs(NewFileCacheComponent().Configure(true), os.ErrPermission)
+			info, err := os.Stat(cache)
+			suite.Require().NoError(err)
+			suite.Equal(os.FileMode(0755), info.Mode().Perm())
+			if tc.reuse {
+				data, err := os.ReadFile(cached)
+				suite.Require().NoError(err)
+				suite.Equal("keep", string(data))
+			}
+		})
+	}
 }
 
 func (suite *fileCacheTestSuite) TestLateReleaseClosesHandleAfterCleanup() {
