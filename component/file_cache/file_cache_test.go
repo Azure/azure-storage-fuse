@@ -981,6 +981,13 @@ func (suite *fileCacheTestSuite) TestPartialRenameDirPreservesOpenFileAfterFileR
 	got, err := os.ReadFile(filepath.Join(cachePath, dst))
 	required.NoError(err, "the renamed pathname must survive while the original handle is open")
 	suite.Equal("unuploaded", string(got))
+
+	required.ErrorIs(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: h}), fs.ErrNotExist)
+	next.EXPECT().RenameDir(dirRename).Return(internal.ErrPartialDirectoryRename)
+	required.ErrorIs(fc.RenameDir(dirRename), internal.ErrPartialDirectoryRename)
+	got, err = os.ReadFile(filepath.Join(cachePath, dst))
+	required.NoError(err, "the renamed pathname must survive after its upload fails on close")
+	suite.Equal("unuploaded", string(got))
 }
 
 func (suite *fileCacheTestSuite) TestReuseCacheRefreshesNewFilesAndPreservesUnverifiedCopies() {

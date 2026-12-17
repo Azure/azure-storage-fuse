@@ -52,7 +52,6 @@ func (fc *FileCache) CreateFile(options internal.CreateFileOptions) (*handlemap.
 		return nil, err
 	}
 	entry.uploadFailed = false
-	entry.downloadTime = time.Time{}
 	entry.persistedThisMount = fc.allowNonEmpty && fc.createEmptyFile
 	// The user might change permissions WHILE creating the file therefore we need to account for that
 	if options.Mode != common.DefaultFilePermissionBits {
@@ -341,7 +340,7 @@ func (fc *FileCache) newHandle(entry *fileEntry, f *os.File) (*handlemap.Handle,
 		log.Err("FileCache::newHandle : failed to stat local file %s [%s]", entry.name, err.Error())
 		return nil, err
 	}
-	fc.files.recordOpen(f, info)
+	fc.files.recordOpen(entry.name, f, info)
 	entry.handles++
 	handle := handlemap.NewHandle(entry.name)
 	handle.Size = info.Size()
@@ -367,17 +366,23 @@ func (fc *FileCache) ReleaseFile(options internal.ReleaseFileOptions) error {
 		log.Err("FileCache::releaseFileInternal : failed to flush file %s", options.Handle.Path)
 	}
 
-	// Take lock and decrement the handle count for this file.
-	// We need to take lock here to make sure that cache policy does not delete
-	// the file while we are in the middle of closing it and updating handle count.
-	entry := fc.files.lock(options.Handle.Path)
-	defer fc.files.unlock(entry)
-
 	f := options.Handle.GetFileObject()
 	if f == nil {
 		log.Err("FileCache::releaseFileInternal : error [missing fd in handle object] %s", options.Handle.Path)
 		return syscall.EBADF
 	}
+	if err != nil {
+		if retainErr := fc.files.retainFailedUpload(f, options.Handle.Path, fc.local); retainErr != nil {
+			log.Err("FileCache::releaseFileInternal : failed to retain local copy of %s [%s]", options.Handle.Path, retainErr.Error())
+			err = errors.Join(err, retainErr)
+		}
+	}
+
+	// Take lock and decrement the handle count for this file.
+	// We need to take lock here to make sure that cache policy does not delete
+	// the file while we are in the middle of closing it and updating handle count.
+	entry := fc.files.lock(options.Handle.Path)
+	defer fc.files.unlock(entry)
 
 	closeErr := f.Close()
 	if closeErr != nil {
@@ -389,7 +394,6 @@ func (fc *FileCache) ReleaseFile(options internal.ReleaseFileOptions) error {
 
 	if err != nil {
 		// upload failed, so don't invalidate the local file
-		entry.uploadFailed = true
 		return err
 	}
 
@@ -399,10 +403,7 @@ func (fc *FileCache) ReleaseFile(options internal.ReleaseFileOptions) error {
 
 		// Another handle may still use this path, possibly for a new file created after a rename.
 		// In that case, leave deletion to the cache policy, which skips files with open handles.
-		inUse, checkErr := fc.files.localCopyOpen(entry, fc.local)
-		if checkErr != nil {
-			log.Err("FileCache::releaseFileInternal : failed to check local file %s [%s]", entry.name, checkErr.Error())
-		} else if !inUse {
+		if entry.handles == 0 {
 			err = fc.files.deleteLocalCopy(entry, fc.local)
 			if err != nil && !errors.Is(err, fs.ErrNotExist) {
 				log.Err("FileCache::releaseFileInternal : failed to delete local file %s [%s]", options.Handle.Path, err.Error())

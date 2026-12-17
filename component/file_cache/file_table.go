@@ -29,7 +29,7 @@ type fileEntry struct {
 	// Guarded by mu.
 	handles      int       // open handles
 	downloadTime time.Time // when the local copy was downloaded, or last found to match storage; zero without one
-	uploadFailed bool      // last dirty close did not persist this copy
+	uploadFailed bool      // a dirty close failed to persist this copy, possibly through its old name
 	// On reuse mounts, track copies confirmed by creation, upload or download, not a refresh check.
 	persistedThisMount bool
 
@@ -57,7 +57,12 @@ type fileTable struct {
 
 	openMu     sync.Mutex
 	openFiles  map[*os.File]fileIdentity
-	openCounts map[fileIdentity]int
+	openCopies map[fileIdentity]openCopy
+}
+
+type openCopy struct {
+	name    string
+	handles int
 }
 
 // A local rename changes the name, not the identity used by existing handles.
@@ -66,7 +71,7 @@ type fileIdentity struct {
 }
 
 func newFileTable() *fileTable {
-	return &fileTable{openFiles: make(map[*os.File]fileIdentity), openCounts: make(map[fileIdentity]int)}
+	return &fileTable{openFiles: make(map[*os.File]fileIdentity), openCopies: make(map[fileIdentity]openCopy)}
 }
 
 func identityOf(info fs.FileInfo) fileIdentity {
@@ -74,12 +79,15 @@ func identityOf(info fs.FileInfo) fileIdentity {
 	return fileIdentity{device: uint64(stat.Dev), inode: uint64(stat.Ino)}
 }
 
-func (t *fileTable) recordOpen(f *os.File, info fs.FileInfo) {
+func (t *fileTable) recordOpen(name string, f *os.File, info fs.FileInfo) {
 	id := identityOf(info)
 	t.openMu.Lock()
 	defer t.openMu.Unlock()
 	t.openFiles[f] = id
-	t.openCounts[id]++
+	copy := t.openCopies[id]
+	copy.name = name
+	copy.handles++
+	t.openCopies[id] = copy
 }
 
 func (t *fileTable) recordClose(f *os.File) {
@@ -87,10 +95,71 @@ func (t *fileTable) recordClose(f *os.File) {
 	defer t.openMu.Unlock()
 	if id, ok := t.openFiles[f]; ok {
 		delete(t.openFiles, f)
-		t.openCounts[id]--
-		if t.openCounts[id] == 0 {
-			delete(t.openCounts, id)
+		copy := t.openCopies[id]
+		copy.handles--
+		if copy.handles == 0 {
+			delete(t.openCopies, id)
+		} else {
+			t.openCopies[id] = copy
 		}
+	}
+}
+
+// recordRename is called with both pathname locks held after a successful local rename.
+func (t *fileTable) recordRename(src, dst string) {
+	t.openMu.Lock()
+	defer t.openMu.Unlock()
+	for id, copy := range t.openCopies {
+		if copy.name == dst {
+			copy.name = "" // The overwritten copy has no pathname.
+		} else if copy.name == src {
+			copy.name = dst
+		} else {
+			continue
+		}
+		t.openCopies[id] = copy
+	}
+}
+
+// retainFailedUpload marks the current pathname before closing the handle drops inode protection.
+// Lock only one pathname at a time: a rename may already hold the original path and be waiting for this one.
+func (t *fileTable) retainFailedUpload(f *os.File, originalName string, local *localStore) error {
+	for {
+		t.openMu.Lock()
+		id, tracked := t.openFiles[f]
+		name := t.openCopies[id].name
+		t.openMu.Unlock()
+		if !tracked {
+			name = originalName
+		} else if name == "" {
+			return nil
+		}
+
+		entry := t.lock(name)
+		if tracked {
+			t.openMu.Lock()
+			current := t.openCopies[id].name
+			t.openMu.Unlock()
+			if current != name {
+				t.unlock(entry)
+				continue
+			}
+			info, err := local.lstat(name)
+			if err != nil {
+				t.unlock(entry)
+				if errors.Is(err, fs.ErrNotExist) {
+					return nil
+				}
+				return err
+			}
+			if identityOf(info) != id {
+				t.unlock(entry)
+				return nil
+			}
+		}
+		entry.uploadFailed = true
+		t.unlock(entry)
+		return nil
 	}
 }
 
@@ -109,7 +178,7 @@ func (t *fileTable) localCopyOpen(e *fileEntry, local *localStore) (bool, error)
 	}
 	t.openMu.Lock()
 	defer t.openMu.Unlock()
-	return t.openCounts[identityOf(info)] > 0, nil
+	return t.openCopies[identityOf(info)].handles > 0, nil
 }
 
 // lock waits until no other operation holds the named file's lock, takes it and returns the file's entry.
