@@ -168,7 +168,7 @@ func (suite *fileTableTestSuite) TestDeletingLocalCopyMakesItStale() {
 	suite.Require().NoError(os.WriteFile(filepath.Join(local.dir, "file"), nil, 0600))
 
 	e := t.lock("file")
-	e.handles++ // keeps the entry after unlock
+	e.addHandle(&openFile{}) // keeps the entry after unlock
 	suite.Require().NoError(t.deleteLocalCopy(e, local))
 	suite.True(t.localStale("file"))
 	t.unlock(e)

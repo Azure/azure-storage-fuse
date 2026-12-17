@@ -459,7 +459,7 @@ func (suite *lruPolicyTestSuite) TestShutdownDoesNotHangWhenValidateQueueFull() 
 	suite.Require().NoError(os.WriteFile(filepath.Join(suite.cachePath, busy), []byte("content"), 0600))
 
 	entry := p.files.lock(busy)
-	entry.handles++ // an open handle keeps the file from being deleted
+	entry.addHandle(&openFile{}) // an open handle keeps the file from being deleted
 	p.files.unlock(entry)
 
 	// Ensure busy is already in nodeMap so CacheValid takes the validateChan path.

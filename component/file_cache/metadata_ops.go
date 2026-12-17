@@ -6,6 +6,9 @@ package file_cache
 import (
 	"errors"
 	"io/fs"
+	"path/filepath"
+	"strconv"
+	"strings"
 	"syscall"
 
 	"github.com/Azure/azure-storage-fuse/v2/common"
@@ -70,6 +73,8 @@ func (fc *FileCache) DeleteFile(options internal.DeleteFileOptions) error {
 	err = fc.files.deleteLocalCopy(entry, fc.local)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		log.Err("FileCache::DeleteFile : failed to delete local file %s [%s]", options.Name, err.Error())
+	} else {
+		entry.dropHandles() // they keep the deleted copy open, without a name
 	}
 
 	fc.policy.CachePurge(options.Name)
@@ -194,17 +199,23 @@ func (fc *FileCache) RenameFile(options internal.RenameFileOptions) error {
 		err = fc.files.deleteLocalCopy(dstEntry, fc.local)
 		if err != nil && !errors.Is(err, fs.ErrNotExist) {
 			log.Err("FileCache::RenameFile : failed to delete local file %s [%s]", options.Dst, err.Error())
+		} else {
+			dstEntry.dropHandles() // they keep the deleted copy open, without a name
 		}
 
 		fc.policy.CachePurge(options.Dst)
 	} else {
-		// The local copy has the new name now, and so does what file_cache knows about it: when it was downloaded, and
-		// that storage doesn't have its mode yet. A pending chmod of the destination stays, because a Chmod of the
-		// destination can record one for the renamed copy before this runs.
+		// The local copy has the new name now, and so does what file_cache knows about it: when it was downloaded,
+		// that storage doesn't have its mode yet, and its open handles, which upload it under the new name. A pending
+		// chmod of the destination stays, because a Chmod of the destination can record one for the renamed copy
+		// before this runs. The handles of the destination's copy, which the rename replaced, keep that copy open
+		// without a name.
 		dstEntry.downloadTime = srcEntry.downloadTime
 		if srcEntry.chmodPending.Load() {
 			dstEntry.chmodPending.Store(true)
 		}
+		dstEntry.dropHandles()
+		dstEntry.moveHandles(srcEntry)
 	}
 
 	err = fc.files.deleteLocalCopy(srcEntry, fc.local)
@@ -223,6 +234,18 @@ func (fc *FileCache) RenameFile(options internal.RenameFileOptions) error {
 	}
 
 	return nil
+}
+
+// isFuseHiddenName reports whether name is one that libfuse's high-level API gives a file that is deleted, or replaced
+// by a rename, while it is open: ".fuse_hidden" and 16 hex digits, in the file's directory. libfuse renames the file
+// to it, and deletes it when the last handle closes. See hidden_name in libfuse's fuse.c.
+func isFuseHiddenName(name string) bool {
+	digits, ok := strings.CutPrefix(filepath.Base(name), ".fuse_hidden")
+	if !ok || len(digits) != 16 {
+		return false
+	}
+	_, err := strconv.ParseUint(digits, 16, 64)
+	return err == nil && strings.ToLower(digits) == digits
 }
 
 // TruncateFile: Update the file with its new size.

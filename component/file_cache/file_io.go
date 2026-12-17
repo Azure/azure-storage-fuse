@@ -56,9 +56,7 @@ func (fc *FileCache) CreateFile(options internal.CreateFileOptions) (*handlemap.
 		entry.chmodPending.Store(true)
 	}
 
-	entry.handles++
-
-	handle := fc.newHandle(options.Name, f)
+	handle := fc.newHandle(entry, f)
 	log.Info("FileCache::CreateFile : file=%s, fd=%d", options.Name, f.Fd())
 
 	// If an empty file is created in storage then there is no need to upload if FlushFile is called immediately after CreateFile.
@@ -120,7 +118,7 @@ func (fc *FileCache) isDownloadRequired(name string, entry *fileEntry) (download
 		downloadRequired = true
 	}
 
-	if fileExists && entry.handles > 0 {
+	if fileExists && len(entry.handles) > 0 {
 		// file exists in local cache and there is already a handle open for it
 		// In this case we cannot redownload the file from container
 		log.Info("FileCache::isDownloadRequired : Need to re-download %s, but skipping as handle is already open", name)
@@ -129,7 +127,7 @@ func (fc *FileCache) isDownloadRequired(name string, entry *fileEntry) (download
 
 	// A file with open handles isn't downloaded again, see above: that would replace the local copy that the handles
 	// use, and lose what they wrote. So refresh-sec doesn't apply to it either.
-	refreshDue := fc.refreshSec != 0 && entry.handles == 0 &&
+	refreshDue := fc.refreshSec != 0 && len(entry.handles) == 0 &&
 		time.Since(entry.downloadTime).Seconds() > float64(fc.refreshSec)
 
 	err = nil // reset err variable
@@ -306,8 +304,7 @@ func (fc *FileCache) download(entry *fileEntry, options internal.OpenFileOptions
 	return nil
 }
 
-// openLocalCopy opens the file's local copy for a new handle of OpenFile, and counts the handle in the entry. The
-// caller holds the entry's lock.
+// openLocalCopy opens the file's local copy for a new handle of OpenFile. The caller holds the entry's lock.
 func (fc *FileCache) openLocalCopy(entry *fileEntry, options internal.OpenFileOptions) (*handlemap.Handle, error) {
 	// Open the file and grab a shared lock to prevent deletion by the cache policy.
 	f, err := fc.local.openFile(options.Name, options.Flags, options.Mode)
@@ -316,9 +313,7 @@ func (fc *FileCache) openLocalCopy(entry *fileEntry, options internal.OpenFileOp
 		return nil, err
 	}
 
-	entry.handles++
-
-	handle := fc.newHandle(options.Name, f)
+	handle := fc.newHandle(entry, f)
 	if options.Flags&os.O_TRUNC != 0 {
 		handle.Flags.Set(handlemap.HandleFlagDirty)
 	}
@@ -331,15 +326,41 @@ func (fc *FileCache) openLocalCopy(entry *fileEntry, options internal.OpenFileOp
 	return handle, nil
 }
 
-// newHandle returns a handle for f, an open local copy of the named file.
-func (fc *FileCache) newHandle(name string, f *os.File) *handlemap.Handle {
-	handle := handlemap.NewHandle(name)
+// newHandle returns a handle for f, an open local copy of the entry's file, and counts it in the entry. The caller holds
+// the entry's lock.
+func (fc *FileCache) newHandle(entry *fileEntry, f *os.File) *handlemap.Handle {
+	handle := handlemap.NewHandle(entry.name)
 	handle.UnixFD = uint64(f.Fd())
 	if !fc.offloadIO {
 		handle.Flags.Set(handlemap.HandleFlagCached) // libfuse reads and writes the descriptor itself
 	}
 	handle.SetFileObject(f)
+	of := &openFile{}
+	entry.addHandle(of)
+	handle.SetValue(openFileKey, of)
 	return handle
+}
+
+// openFileKey is the key of the openFile in the values of a handle that newHandle returned.
+const openFileKey = "file_cache.openFile"
+
+// openFileOf returns what file_cache keeps for an open handle.
+func openFileOf(handle *handlemap.Handle) *openFile {
+	if v, ok := handle.GetValue(openFileKey); ok {
+		return v.(*openFile)
+	}
+	// A handle that file_cache didn't return counts as open on the file of its name.
+	of := &openFile{}
+	name := handle.Path
+	of.name.Store(&name)
+	return of
+}
+
+// cacheValid marks the local copy that a handle has open as recently used, unless the copy has no name anymore.
+func (fc *FileCache) cacheValid(handle *handlemap.Handle) {
+	if name, ok := openFileOf(handle).currentName(); ok {
+		fc.policy.CacheValid(name)
+	}
 }
 
 // ReleaseFile: Flush the file and invalidate it from the cache.
@@ -356,16 +377,19 @@ func (fc *FileCache) ReleaseFile(options internal.ReleaseFileOptions) error {
 		log.Err("FileCache::releaseFileInternal : failed to flush file %s", options.Handle.Path)
 	}
 
-	// Take lock and decrement the handle count for this file.
-	// We need to take lock here to make sure that cache policy does not delete
-	// the file while we are in the middle of closing it and updating handle count.
-	entry := fc.files.lock(options.Handle.Path)
-	defer fc.files.unlock(entry)
-
 	f := options.Handle.GetFileObject()
 	if f == nil {
 		log.Err("FileCache::releaseFileInternal : error [missing fd in handle object] %s", options.Handle.Path)
 		return syscall.EBADF
+	}
+
+	// Take lock and decrement the handle count for this file.
+	// We need to take lock here to make sure that cache policy does not delete
+	// the file while we are in the middle of closing it and updating handle count.
+	of := openFileOf(options.Handle)
+	entry, name, named := fc.files.lockOpen(of)
+	if named {
+		defer fc.files.unlock(entry)
 	}
 
 	closeErr := f.Close()
@@ -373,7 +397,11 @@ func (fc *FileCache) ReleaseFile(options internal.ReleaseFileOptions) error {
 		log.Err("FileCache::releaseFileInternal : error closing file %s(%d) [%s]", options.Handle.Path, int(f.Fd()), closeErr.Error())
 	}
 
-	entry.handles--
+	if !named {
+		// The local copy was deleted or replaced while the handle had it open, so no file counts the handle anymore.
+		return err
+	}
+	entry.removeHandle(of)
 
 	if err != nil {
 		// upload failed, so don't invalidate the local file
@@ -382,29 +410,29 @@ func (fc *FileCache) ReleaseFile(options internal.ReleaseFileOptions) error {
 
 	// If it is an fsync op then purge the file
 	if options.Handle.Fsynced() {
-		log.Trace("FileCache::releaseFileInternal : fsync/sync op, purging %s", options.Handle.Path)
+		log.Trace("FileCache::releaseFileInternal : fsync/sync op, purging %s", name)
 
-		// Another handle may still use this path, possibly for a new file created after a rename.
-		// In that case, leave deletion to the cache policy, which skips files with open handles.
-		if entry.handles == 0 {
+		// Another handle may still have the local copy open. In that case, leave deletion to the cache policy, which
+		// skips files with open handles.
+		if len(entry.handles) == 0 {
 			err = fc.files.deleteLocalCopy(entry, fc.local)
 			if err != nil && !errors.Is(err, fs.ErrNotExist) {
-				log.Err("FileCache::releaseFileInternal : failed to delete local file %s [%s]", options.Handle.Path, err.Error())
+				log.Err("FileCache::releaseFileInternal : failed to delete local file %s [%s]", name, err.Error())
 			}
 		}
 
-		fc.policy.CachePurge(options.Handle.Path)
+		fc.policy.CachePurge(name)
 		return nil
 	}
 
-	fc.policy.CacheInvalidate(options.Handle.Path) // Invalidate the file from the local cache.
+	fc.policy.CacheInvalidate(name) // Invalidate the file from the local cache.
 	return nil
 }
 
 // ReadFile: Read the local file
 func (fc *FileCache) ReadFile(options internal.ReadFileOptions) ([]byte, error) {
 	// The file should already be in the cache since CreateFile/OpenFile was called before and a shared lock was acquired.
-	fc.policy.CacheValid(options.Handle.Path)
+	fc.cacheValid(options.Handle)
 
 	f := options.Handle.GetFileObject()
 	if f == nil {
@@ -444,7 +472,7 @@ func (fc *FileCache) ReadInBuffer(options *internal.ReadInBufferOptions) (int, e
 	// Update cache policy every 100 operations (includes both read and write) instead
 	options.Handle.OptCnt++
 	if (options.Handle.OptCnt % defaultCacheUpdateCount) == 0 {
-		fc.policy.CacheValid(options.Handle.Path)
+		fc.cacheValid(options.Handle)
 	}
 
 	// Removing f.ReadAt as it involves lot of house keeping and then calls syscall.Pread
@@ -477,7 +505,7 @@ func (fc *FileCache) WriteFile(options *internal.WriteFileOptions) (int, error) 
 	// Update cache policy every 100 operations (includes both read and write) instead
 	options.Handle.OptCnt++
 	if (options.Handle.OptCnt % defaultCacheUpdateCount) == 0 {
-		fc.policy.CacheValid(options.Handle.Path)
+		fc.cacheValid(options.Handle)
 	}
 
 	// Removing f.WriteAt as it involves lot of house keeping and then calls syscall.Pwrite
@@ -529,7 +557,7 @@ func (fc *FileCache) FlushFile(options internal.FlushFileOptions) error {
 	log.Trace("FileCache::FlushFile : handle=%d, path=%s", options.Handle.ID, options.Handle.Path)
 
 	// The file should already be in the cache since CreateFile/OpenFile was called before and a shared lock was acquired.
-	fc.policy.CacheValid(options.Handle.Path)
+	fc.cacheValid(options.Handle)
 
 	// Fast-path: skip the lock entirely when no upload will happen.
 	// libfuse calls flush on every close() of a file descriptor, even when nothing was written,
@@ -548,8 +576,24 @@ func (fc *FileCache) FlushFile(options internal.FlushFileOptions) error {
 	// Acquire per-file lock to serialize concurrent upload operations for the same file.
 	// Multiple libfuse_flush calls (from dup'd fds) can arrive in parallel and each would
 	// attempt PutBlock + PutBlockList, causing InvalidBlockList errors on the storage side.
-	entry := fc.files.lock(options.Handle.Path)
+	entry, name, named := fc.files.lockOpen(openFileOf(options.Handle))
+	if !named {
+		// The local copy was deleted or replaced, so what the handle wrote belongs to no file, as on a local file
+		// system.
+		log.Info("FileCache::FlushFile : handle %d of %s has a local copy without a name, skipping upload",
+			options.Handle.ID, options.Handle.Path)
+		return nil
+	}
 	defer fc.files.unlock(entry)
+
+	if isFuseHiddenName(name) {
+		// libfuse renamed the file to a hidden name, because it was deleted, or replaced by a rename, while it was open.
+		// What the handle wrote belongs to no file, as on a local file system, and libfuse deletes the file after the
+		// last handle closed.
+		log.Info("FileCache::FlushFile : %s was deleted or replaced while handle %d had it open, skipping upload",
+			name, options.Handle.ID)
+		return nil
+	}
 
 	// Re-check Dirty() after acquiring the lock.
 	// Another goroutine that held the lock before us may have already uploaded the file
@@ -557,17 +601,17 @@ func (fc *FileCache) FlushFile(options internal.FlushFileOptions) error {
 	// PutBlockList could race with the next write sequence, producing InvalidBlockList).
 	if !options.Handle.Dirty() {
 		log.Debug("FileCache::FlushFile : %s handle %d is no longer dirty after acquiring lock, skipping upload",
-			options.Handle.Path, options.Handle.ID)
+			name, options.Handle.ID)
 		return nil
 	}
 
 	f := options.Handle.GetFileObject()
 	if f == nil {
-		log.Err("FileCache::FlushFile : error [couldn't find fd in handle] %s", options.Handle.Path)
+		log.Err("FileCache::FlushFile : error [couldn't find fd in handle] %s", name)
 		return syscall.EBADF
 	}
 
-	if err := flushWrites(f, options.Handle.Path); err != nil {
+	if err := flushWrites(f, name); err != nil {
 		return err
 	}
 
@@ -581,12 +625,12 @@ func (fc *FileCache) FlushFile(options internal.FlushFileOptions) error {
 	options.Handle.Flags.Clear(handlemap.HandleFlagDirty)
 	defer options.Handle.Flags.Clear(handlemap.HandleFlagFlushing)
 
-	if err := fc.upload(entry, options.Handle.Path, f); err != nil {
+	if err := fc.upload(entry, name, f); err != nil {
 		options.Handle.Flags.Set(handlemap.HandleFlagDirty) // the next flush or close retries the upload
 		return err
 	}
 
-	fc.applyPendingChmod(entry, options.Handle.Path)
+	fc.applyPendingChmod(entry, name)
 	return nil
 }
 

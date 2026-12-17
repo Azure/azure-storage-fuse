@@ -1217,7 +1217,9 @@ func (suite *fileCacheTestSuite) TestIsDownloadRequired() {
 			if !tt.notInPolicy {
 				fc.policy.CacheValid(name)
 			}
-			entry.handles = tt.handles
+			for range tt.handles {
+				entry.addHandle(&openFile{})
+			}
 			if tt.sinceDownload != 0 {
 				entry.downloadTime = time.Now().Add(-tt.sinceDownload)
 			}
@@ -1723,7 +1725,16 @@ func (suite *fileCacheTestSuite) setupMockFileCacheForFlush(mockCtrl *gomock.Con
 // addOpenHandle makes fc count one more open handle for the named file, as OpenFile does.
 func addOpenHandle(fc *FileCache, name string) {
 	entry := fc.files.lock(name)
-	entry.handles++
+	entry.addHandle(&openFile{})
+	fc.files.unlock(entry)
+}
+
+// trackHandle makes fc count a handle that the test made for the file of its name, as if OpenFile had returned it.
+func trackHandle(fc *FileCache, handle *handlemap.Handle) {
+	entry := fc.files.lock(handle.Path)
+	of := &openFile{}
+	entry.addHandle(of)
+	handle.SetValue(openFileKey, of)
 	fc.files.unlock(entry)
 }
 
@@ -1731,7 +1742,7 @@ func addOpenHandle(fc *FileCache, name string) {
 func openHandles(fc *FileCache, name string) int {
 	entry := fc.files.lock(name)
 	defer fc.files.unlock(entry)
-	return entry.handles
+	return len(entry.handles)
 }
 
 // chmodPending reports whether fc has to set the named file's mode in storage after its next upload.
@@ -1778,7 +1789,7 @@ func (suite *fileCacheTestSuite) TestFlushFileConcurrent() {
 	handle.UnixFD = uint64(f.Fd())
 	handle.SetFileObject(f)
 	handle.Flags.Set(handlemap.HandleFlagDirty)
-	addOpenHandle(fc, path)
+	trackHandle(fc, handle)
 
 	// Track concurrent in-flight CopyFromFile calls.
 	var inFlight atomic.Int32
@@ -1864,7 +1875,7 @@ func (suite *fileCacheTestSuite) TestFlushFileConcurrentWithRelease() {
 	handle.UnixFD = uint64(f.Fd())
 	handle.SetFileObject(f)
 	handle.Flags.Set(handlemap.HandleFlagDirty)
-	addOpenHandle(fc, path)
+	trackHandle(fc, handle)
 
 	var inFlight atomic.Int32
 	var maxInFlight atomic.Int32
@@ -1933,7 +1944,7 @@ func (suite *fileCacheTestSuite) TestFlushFileSyncFileConcurrent() {
 	handle.UnixFD = uint64(f.Fd())
 	handle.SetFileObject(f)
 	handle.Flags.Set(handlemap.HandleFlagDirty)
-	addOpenHandle(fc, path)
+	trackHandle(fc, handle)
 
 	var inFlight atomic.Int32
 	var maxInFlight atomic.Int32
@@ -2710,6 +2721,233 @@ func (suite *fileCacheTestSuite) TestLateFsyncedReleaseKeepsReusedFile() {
 		data, err := os.ReadFile(filepath.Join(suite.fake_storage_path, name))
 		suite.NoError(err)
 		suite.Equal(want, string(data), name)
+	}
+}
+
+// A handle keeps its local copy open when RenameFile renames the copy, and closing the handle uploads what it wrote
+// under the new name, also when a new file has reused the old name meanwhile, as when a log is rotated.
+func (suite *fileCacheTestSuite) TestWritesAfterRenameReachNewName() {
+	defer suite.cleanupTest()
+	fc := suite.fileCache
+
+	rotated, err := fc.CreateFile(internal.CreateFileOptions{Name: "log", Mode: 0644})
+	suite.Require().NoError(err)
+	_, err = fc.WriteFile(&internal.WriteFileOptions{Handle: rotated, Data: []byte("before ")})
+	suite.Require().NoError(err)
+	suite.Require().NoError(fc.FlushFile(internal.FlushFileOptions{Handle: rotated}))
+	suite.Require().NoError(fc.RenameFile(internal.RenameFileOptions{Src: "log", Dst: "log.1"}))
+
+	reused, err := fc.CreateFile(internal.CreateFileOptions{Name: "log", Mode: 0644})
+	suite.Require().NoError(err)
+	_, err = fc.WriteFile(&internal.WriteFileOptions{Handle: reused, Data: []byte("new log")})
+	suite.Require().NoError(err)
+	_, err = fc.WriteFile(&internal.WriteFileOptions{Handle: rotated, Offset: 7, Data: []byte("after rename")})
+	suite.Require().NoError(err)
+	suite.Require().NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: rotated}))
+	suite.Require().NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: reused}))
+
+	for name, want := range map[string]string{"log.1": "before after rename", "log": "new log"} {
+		data, err := os.ReadFile(filepath.Join(suite.fake_storage_path, name))
+		suite.NoError(err)
+		suite.Equal(want, string(data), name)
+	}
+}
+
+// A file can be renamed into a directory that the cache has no local directory for, because none of its files are
+// cached: the local copy moves there with its open handles, which upload what they write under the new name.
+func (suite *fileCacheTestSuite) TestRenameIntoUncachedDirectory() {
+	defer suite.cleanupTest()
+	fc := suite.fileCache
+	suite.Require().NoError(os.Mkdir(filepath.Join(suite.fake_storage_path, "archive"), 0755))
+
+	h, err := fc.CreateFile(internal.CreateFileOptions{Name: "log", Mode: 0644})
+	suite.Require().NoError(err)
+	_, err = fc.WriteFile(&internal.WriteFileOptions{Handle: h, Data: []byte("before ")})
+	suite.Require().NoError(err)
+	suite.Require().NoError(fc.FlushFile(internal.FlushFileOptions{Handle: h}))
+	suite.Require().NoError(fc.RenameFile(internal.RenameFileOptions{Src: "log", Dst: "archive/log.1"}))
+	_, err = fc.WriteFile(&internal.WriteFileOptions{Handle: h, Offset: 7, Data: []byte("after rename")})
+	suite.Require().NoError(err)
+	suite.Require().NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: h}))
+
+	data, err := os.ReadFile(filepath.Join(suite.fake_storage_path, "archive", "log.1"))
+	suite.Require().NoError(err)
+	suite.Equal("before after rename", string(data))
+}
+
+// libfuse doesn't delete a file that is open, or replace it with a rename: it renames the file to a hidden name in its
+// directory, and deletes that name after the last handle closed. The handles follow the copy to the hidden name, which
+// keeps it from eviction and lets GetAttr report its size, but what they write isn't uploaded under that name.
+func (suite *fileCacheTestSuite) TestHandleOfHiddenCopyUploadsNothing() {
+	defer suite.cleanupTest()
+	fc := suite.fileCache
+	const hidden = ".fuse_hidden0000000200000001"
+
+	h, err := fc.CreateFile(internal.CreateFileOptions{Name: "file", Mode: 0644})
+	suite.Require().NoError(err)
+	_, err = fc.WriteFile(&internal.WriteFileOptions{Handle: h, Data: []byte("uploaded")})
+	suite.Require().NoError(err)
+	suite.Require().NoError(fc.FlushFile(internal.FlushFileOptions{Handle: h}))
+
+	// What libfuse does for unlink("file") while h is open:
+	suite.Require().NoError(fc.RenameFile(internal.RenameFileOptions{Src: "file", Dst: hidden}))
+	suite.Equal(1, openHandles(fc, hidden))
+	_, err = fc.WriteFile(&internal.WriteFileOptions{Handle: h, Offset: 8, Data: []byte(" and more")})
+	suite.Require().NoError(err)
+	attr, err := fc.GetAttr(internal.GetAttrOptions{Name: hidden})
+	suite.Require().NoError(err)
+	suite.EqualValues(len("uploaded and more"), attr.Size)
+	suite.Require().NoError(fc.FlushFile(internal.FlushFileOptions{Handle: h}))
+	suite.Require().NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: h}))
+
+	data, err := os.ReadFile(filepath.Join(suite.fake_storage_path, hidden))
+	suite.Require().NoError(err)
+	suite.Equal("uploaded", string(data), "the hidden file must not get what the handle wrote after the deletion")
+	suite.NoError(fc.DeleteFile(internal.DeleteFileOptions{Name: hidden}))
+}
+
+// Only libfuse's own hidden names count as hidden, so that files with similar names are uploaded as usual.
+func (suite *fileCacheTestSuite) TestIsFuseHiddenName() {
+	for name, hidden := range map[string]bool{
+		".fuse_hidden0000000200000001":       true,
+		"dir/.fuse_hidden000000020000000a":   true,
+		".fuse_hidden":                       false,
+		".fuse_hidden00000002000000011":      false,
+		".fuse_hidden000000020000000A":       false, // libfuse writes lowercase hex digits
+		".fuse_hidden00000002000000g1":       false,
+		"report.fuse_hidden0000000200000001": false,
+	} {
+		suite.Equal(hidden, isFuseHiddenName(name), name)
+	}
+}
+
+// setupReplacedLocalCopy opens report.txt for writing, and then renames new-report.txt over it. new-report.txt has a
+// local copy too if srcCached is set. It returns the handle, which keeps report.txt's replaced copy open.
+func (suite *fileCacheTestSuite) setupReplacedLocalCopy(srcCached bool) *handlemap.Handle {
+	cfg := fmt.Sprintf("file_cache:\n  path: %s\n  offload-io: true\n  timeout-sec: 3600\n  refresh-sec: 60\n\nloopbackfs:\n  path: %s",
+		suite.cache_path, suite.fake_storage_path)
+	suite.setupTestHelper(cfg)
+	fc := suite.fileCache
+
+	for name, data := range map[string]string{"report.txt": "old", "new-report.txt": "new"} {
+		suite.Require().NoError(os.WriteFile(filepath.Join(suite.fake_storage_path, name), []byte(data), 0644))
+	}
+	replaced, err := fc.OpenFile(internal.OpenFileOptions{Name: "report.txt", Flags: os.O_RDWR, Mode: 0644})
+	suite.Require().NoError(err)
+	_, err = fc.WriteFile(&internal.WriteFileOptions{Handle: replaced, Data: []byte("changed")})
+	suite.Require().NoError(err)
+	if srcCached {
+		h, err := fc.OpenFile(internal.OpenFileOptions{Name: "new-report.txt", Flags: os.O_RDONLY, Mode: 0644})
+		suite.Require().NoError(err)
+		suite.Require().NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: h}))
+	}
+
+	suite.Require().NoError(fc.RenameFile(internal.RenameFileOptions{Src: "new-report.txt", Dst: "report.txt"}))
+	return replaced
+}
+
+// A handle of a local copy that a rename replaced doesn't count for the name: refresh-sec applies to the replacement
+// while the handle is open. libfuse hides an open destination before such a rename, see
+// TestHandleOfHiddenCopyUploadsNothing, but other callers replace it.
+func (suite *fileCacheTestSuite) TestHandleOfReplacedCopyDoesntCount() {
+	defer suite.cleanupTest()
+	replaced := suite.setupReplacedLocalCopy(true)
+	fc := suite.fileCache
+	suite.Zero(openHandles(fc, "report.txt"))
+
+	// Another client changes the file, and refresh-sec has passed since the replacement was downloaded.
+	update := []byte("from another client")
+	suite.Require().NoError(os.WriteFile(filepath.Join(suite.fake_storage_path, "report.txt"), update, 0644))
+	entry := fc.files.lock("report.txt")
+	entry.downloadTime = time.Now().Add(-time.Hour)
+	fc.files.unlock(entry)
+
+	h, err := fc.OpenFile(internal.OpenFileOptions{Name: "report.txt", Flags: os.O_RDONLY, Mode: 0644})
+	suite.Require().NoError(err)
+	data := make([]byte, 2*len(update))
+	n, err := fc.ReadInBuffer(&internal.ReadInBufferOptions{Handle: h, Data: data})
+	suite.Require().NoError(err)
+	suite.Equal(update, data[:n])
+	suite.Require().NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: h}))
+	suite.NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: replaced}))
+}
+
+// Closing a handle of a local copy that a rename replaced uploads nothing: what it wrote belongs to no file, as on a
+// local file system, and uploading the file of the name would replace what another client wrote since.
+func (suite *fileCacheTestSuite) TestHandleOfReplacedCopyUploadsNothing() {
+	defer suite.cleanupTest()
+	replaced := suite.setupReplacedLocalCopy(true)
+
+	update := []byte("from another client")
+	suite.Require().NoError(os.WriteFile(filepath.Join(suite.fake_storage_path, "report.txt"), update, 0644))
+	suite.Require().NoError(suite.fileCache.ReleaseFile(internal.ReleaseFileOptions{Handle: replaced}))
+	data, err := os.ReadFile(filepath.Join(suite.fake_storage_path, "report.txt"))
+	suite.Require().NoError(err)
+	suite.Equal(update, data)
+}
+
+// When RenameFile can't rename the source's local copy, because the source has none, it deletes the destination's
+// instead. A handle of the deleted copy doesn't count for the name either, and closing it uploads nothing.
+func (suite *fileCacheTestSuite) TestHandleOfCopyDeletedByRenameUploadsNothing() {
+	defer suite.cleanupTest()
+	replaced := suite.setupReplacedLocalCopy(false)
+	suite.Zero(openHandles(suite.fileCache, "report.txt"))
+
+	suite.Require().NoError(suite.fileCache.ReleaseFile(internal.ReleaseFileOptions{Handle: replaced}))
+	data, err := os.ReadFile(filepath.Join(suite.fake_storage_path, "report.txt"))
+	suite.Require().NoError(err)
+	suite.Equal("new", string(data))
+}
+
+// Closing a handle of a deleted file uploads nothing and succeeds, as on a local file system. libfuse hides an open
+// file instead of deleting it, see TestHandleOfHiddenCopyUploadsNothing, but other callers delete it.
+func (suite *fileCacheTestSuite) TestHandleOfDeletedCopyUploadsNothing() {
+	defer suite.cleanupTest()
+	fc := suite.fileCache
+
+	h, err := fc.CreateFile(internal.CreateFileOptions{Name: "file", Mode: 0644})
+	suite.Require().NoError(err)
+	_, err = fc.WriteFile(&internal.WriteFileOptions{Handle: h, Data: []byte("uploaded")})
+	suite.Require().NoError(err)
+	suite.Require().NoError(fc.FlushFile(internal.FlushFileOptions{Handle: h}))
+	suite.Require().NoError(fc.DeleteFile(internal.DeleteFileOptions{Name: "file"}))
+
+	_, err = fc.WriteFile(&internal.WriteFileOptions{Handle: h, Offset: 8, Data: []byte(" and more")})
+	suite.Require().NoError(err)
+	suite.NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: h}))
+	_, err = os.Stat(filepath.Join(suite.fake_storage_path, "file"))
+	suite.ErrorIs(err, fs.ErrNotExist)
+}
+
+// ReleaseFile can wait for the lock of a handle's name while RenameFile renames the handle's local copy. It then
+// stops counting the handle under the new name, so that no handle stays counted after it closed.
+func (suite *fileCacheTestSuite) TestReleaseRacingRename() {
+	defer suite.cleanupTest()
+	fc := suite.fileCache
+
+	for round := 0; round < 200; round++ {
+		src, dst := fmt.Sprintf("src-%d", round), fmt.Sprintf("dst-%d", round)
+		h, err := fc.CreateFile(internal.CreateFileOptions{Name: src, Mode: 0644})
+		suite.Require().NoError(err)
+		suite.Require().NoError(fc.FlushFile(internal.FlushFileOptions{Handle: h})) // storage can rename only what it has
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			suite.NoError(fc.RenameFile(internal.RenameFileOptions{Src: src, Dst: dst}))
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			suite.NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: h}))
+		}()
+		close(start)
+		wg.Wait()
+		suite.Require().Zero(openHandles(fc, src), "round %d", round)
+		suite.Require().Zero(openHandles(fc, dst), "round %d", round)
 	}
 }
 
@@ -4128,7 +4366,7 @@ func (suite *fileCacheTestSuite) TestAttributesWhileUploading() {
 		h.UnixFD = uint64(f.Fd())
 		h.SetFileObject(f)
 		h.Flags.Set(handlemap.HandleFlagDirty)
-		addOpenHandle(fc, name)
+		trackHandle(fc, h)
 		handles = append(handles, h)
 	}
 
