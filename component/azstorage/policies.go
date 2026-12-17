@@ -123,14 +123,10 @@ func (p *rateLimitingPolicy) Do(req *policy.Request) (*http.Response, error) {
 	// Limit ingress bandwidth for blob downloads (Azure egress: data leaving Azure Storage).
 	// This policy intentionally applies only to GET requests, which represent download operations.
 	if p.ingressBandwidthLimiter != nil && req.Raw().Method == http.MethodGet {
-		// Check for x-ms-range header
-		// We are not using req.Raw().Header.Get() as it canonicalizes the header name.
-		// Whereas SDK stores the header in the request is stored in lower case.
-		// So we directly access the header map with lower case key.
-		// NOTE: using strings.ToLower to ignore the lint error regarding canonicalized headers.
-		rangeHeader := req.Raw().Header[strings.ToLower(X_Ms_Range)]
+		// Header map keys are case-sensitive even though HTTP header names are not.
+		rangeHeader := headerValuesIgnoreCase(req.Raw().Header, X_Ms_Range)
 		if len(rangeHeader) == 0 {
-			rangeHeader = req.Raw().Header[RangeHeader]
+			rangeHeader = headerValuesIgnoreCase(req.Raw().Header, RangeHeader)
 		}
 
 		if len(rangeHeader) > 0 {
@@ -151,4 +147,13 @@ func (p *rateLimitingPolicy) Do(req *policy.Request) (*http.Response, error) {
 	}
 
 	return req.Next()
+}
+
+func headerValuesIgnoreCase(header http.Header, name string) []string {
+	for key, values := range header {
+		if strings.EqualFold(key, name) {
+			return values
+		}
+	}
+	return nil
 }

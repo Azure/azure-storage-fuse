@@ -145,6 +145,23 @@ func (s *policiesTestSuite) TestRateLimitingPolicy_BandwidthLimit_XMsRange() {
 	assert.GreaterOrEqual(duration, 900*time.Millisecond, "Expected delay of ~1s, got %v", duration)
 }
 
+func (s *policiesTestSuite) TestRateLimitingPolicy_BandwidthLimit_XMsRangeCanonicalCase() {
+	assert := assert.New(s.T())
+
+	p := newRateLimitingPolicy(100, -1)
+	pipeline := runtime.NewPipeline("test", "v1", runtime.PipelineOptions{
+		PerRetry: []policy.Policy{p},
+	}, &policy.ClientOptions{Transport: &mockTransport{}, Retry: policy.RetryOptions{MaxRetries: -1}})
+
+	req, err := runtime.NewRequest(context.Background(), http.MethodGet, "http://localhost")
+	s.Require().NoError(err)
+	// A 1001-byte range should exceed the 1000-byte burst.
+	req.Raw().Header.Set(X_Ms_Range, "bytes=0-1000")
+
+	_, err = pipeline.Do(req)
+	assert.ErrorContains(err, "exceeds limiter's burst")
+}
+
 func (s *policiesTestSuite) TestRateLimitingPolicy_BandwidthLimit_SkipNonGet() {
 	assert := assert.New(s.T())
 
