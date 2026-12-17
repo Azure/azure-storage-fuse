@@ -9,7 +9,7 @@ This release includes all changes of [2.5.7-preview.1](https://github.com/Azure/
 - Add the `--max-fuse-threads` mount option, which sets `libfuse.max-fuse-threads` on the command line, for example in the mount options of the Azure Blob CSI driver. ([PR #2531](https://github.com/Azure/azure-storage-fuse/pull/2531))
 
 **Bug Fixes**
-- Fix `update-md5` storing an invalid 1-byte MD5 for a file whose MD5 could not be computed, and uploads sending an empty `x-ms-blob-content-md5` header. ([PR #2594](https://github.com/Azure/azure-storage-fuse/pull/2594))
+- Fix `update-md5` storing an invalid 1-byte MD5 for a file whose MD5 could not be computed, and uploads sending an empty `x-ms-blob-content-md5` header. ([PR #2603](https://github.com/Azure/azure-storage-fuse/pull/2603))
 - Fix `rmdir` on ADLS accounts deleting a directory together with its children when they were created after the directory was found empty, or were missing from a cached listing. `rmdir` now fails with `ENOTEMPTY` if the directory has children, leaving them intact in storage. With `file_cache`, a directory delete that storage refuses, for example with `ENOTEMPTY` or `EACCES`, also no longer removes the cached copies of its files. ([PR #2523](https://github.com/Azure/azure-storage-fuse/pull/2523))
 - Preserve cached attributes when closing files on read-only `xload` mounts. Flushes now stop in `xload` instead of needlessly invalidating downstream attribute-cache entries and causing storage lookups before their TTL expires. ([PR #2576](https://github.com/Azure/azure-storage-fuse/pull/2576))
 - Improve stability when handling malformed input and error conditions. ([PR #2573](https://github.com/Azure/azure-storage-fuse/pull/2573))
