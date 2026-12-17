@@ -554,6 +554,8 @@ func (s *utilsTestSuite) TestParseRangeHeader() {
 		hasError bool
 	}{
 		{"bytes=0-100", 101, false},
+		{"Bytes=0-100", 101, false},
+		{"BYTES=100-200", 101, false},
 		{"bytes=100-200", 101, false},
 		{"bytes=0-0", 1, false},
 		{"bytes=0-", 0, true}, // open ended range not supported
