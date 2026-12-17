@@ -29,7 +29,7 @@ type fileEntry struct {
 	// Guarded by mu.
 	handles      int       // open handles
 	downloadTime time.Time // when the local copy was downloaded, or last found to match storage; zero without one
-	uploadFailed bool      // a dirty close failed to persist this copy, possibly through its old name
+	uploadFailed bool      // a dirty close did not confirm persistence of this copy
 	// On reuse mounts, track copies confirmed by creation, upload or download, not a refresh check.
 	persistedThisMount bool
 
@@ -61,8 +61,9 @@ type fileTable struct {
 }
 
 type openCopy struct {
-	name    string
-	handles int
+	name             string
+	handles          int
+	uploadUnverified bool
 }
 
 // A local rename changes the name, not the identity used by existing handles.
@@ -121,9 +122,28 @@ func (t *fileTable) recordRename(src, dst string) {
 	}
 }
 
-// retainFailedUpload marks the current pathname before closing the handle drops inode protection.
+// recordUpload notes when a pathname-based upload could not have persisted this renamed copy.
+// The caller holds the lock for the pathname used for the upload.
+func (t *fileTable) recordUpload(f *os.File, name string) {
+	t.openMu.Lock()
+	defer t.openMu.Unlock()
+	if id, ok := t.openFiles[f]; ok {
+		copy := t.openCopies[id]
+		copy.uploadUnverified = copy.name != name
+		t.openCopies[id] = copy
+	}
+}
+
+func (t *fileTable) uploadUnverified(f *os.File) bool {
+	t.openMu.Lock()
+	defer t.openMu.Unlock()
+	id, ok := t.openFiles[f]
+	return ok && t.openCopies[id].uploadUnverified
+}
+
+// retainUnpersistedCopy marks the current pathname before closing the handle drops inode protection.
 // Lock only one pathname at a time: a rename may already hold the original path and be waiting for this one.
-func (t *fileTable) retainFailedUpload(f *os.File, originalName string, local *localStore) error {
+func (t *fileTable) retainUnpersistedCopy(f *os.File, originalName string, local *localStore) error {
 	for {
 		t.openMu.Lock()
 		id, tracked := t.openFiles[f]

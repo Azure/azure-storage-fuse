@@ -371,8 +371,8 @@ func (fc *FileCache) ReleaseFile(options internal.ReleaseFileOptions) error {
 		log.Err("FileCache::releaseFileInternal : error [missing fd in handle object] %s", options.Handle.Path)
 		return syscall.EBADF
 	}
-	if err != nil {
-		if retainErr := fc.files.retainFailedUpload(f, options.Handle.Path, fc.local); retainErr != nil {
+	if err != nil || fc.files.uploadUnverified(f) {
+		if retainErr := fc.files.retainUnpersistedCopy(f, options.Handle.Path, fc.local); retainErr != nil {
 			log.Err("FileCache::releaseFileInternal : failed to retain local copy of %s [%s]", options.Handle.Path, retainErr.Error())
 			err = errors.Join(err, retainErr)
 		}
@@ -603,6 +603,7 @@ func (fc *FileCache) FlushFile(options internal.FlushFileOptions) error {
 		return err
 	}
 
+	fc.files.recordUpload(f, options.Handle.Path)
 	entry.uploadFailed = false
 	entry.persistedThisMount = fc.allowNonEmpty
 	fc.applyPendingChmod(entry, options.Handle.Path)

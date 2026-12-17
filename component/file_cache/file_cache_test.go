@@ -990,6 +990,50 @@ func (suite *fileCacheTestSuite) TestPartialRenameDirPreservesOpenFileAfterFileR
 	suite.Equal("unuploaded", string(got))
 }
 
+func (suite *fileCacheTestSuite) TestPartialRenameDirPreservesRenamedCopyAfterOldNameIsReused() {
+	for _, flushBeforeRelease := range []bool{false, true} {
+		suite.Run(fmt.Sprintf("flush-before-release=%t", flushBeforeRelease), func() {
+			fc, next, cachePath, cleanup := suite.setupMockFileCacheForFlush(gomock.NewController(suite.T()))
+			defer cleanup()
+			fc.cacheTimeout = 3600
+
+			const src, dst = "src/a", "src/b"
+			required := suite.Require()
+			h, err := fc.CreateFile(internal.CreateFileOptions{Name: src, Mode: common.DefaultFilePermissionBits})
+			required.NoError(err)
+			defer h.GetFileObject().Close()
+			_, err = fc.WriteFile(&internal.WriteFileOptions{Handle: h, Data: []byte("unuploaded")})
+			required.NoError(err)
+
+			next.EXPECT().GetAttr(internal.GetAttrOptions{Name: src}).Return(nil, syscall.ENOENT)
+			fileRename := internal.RenameFileOptions{Src: src, Dst: dst}
+			next.EXPECT().RenameFile(fileRename).Return(nil)
+			required.NoError(fc.RenameFile(fileRename))
+			required.NoError(os.WriteFile(filepath.Join(cachePath, src), []byte("replacement"), 0600))
+
+			next.EXPECT().CopyFromFile(gomock.Any()).DoAndReturn(func(opts internal.CopyFromFileOptions) error {
+				data, err := io.ReadAll(opts.File)
+				required.NoError(err)
+				required.Equal(src, opts.Name)
+				required.Equal("replacement", string(data))
+				return nil
+			})
+			if flushBeforeRelease {
+				required.NoError(fc.FlushFile(internal.FlushFileOptions{Handle: h}))
+			}
+			required.NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: h}))
+
+			dirRename := internal.RenameDirOptions{Src: "src", Dst: "dst"}
+			next.EXPECT().RenameDir(dirRename).Return(internal.ErrPartialDirectoryRename)
+			required.ErrorIs(fc.RenameDir(dirRename), internal.ErrPartialDirectoryRename)
+			got, err := os.ReadFile(filepath.Join(cachePath, dst))
+			required.NoError(err)
+			required.Equal("unuploaded", string(got))
+			required.NoFileExists(filepath.Join(cachePath, src))
+		})
+	}
+}
+
 func (suite *fileCacheTestSuite) TestReuseCacheRefreshesNewFilesAndPreservesUnverifiedCopies() {
 	cfg := fmt.Sprintf("file_cache:\n  path: %q\n  allow-non-empty-temp: true\n  create-empty-file: true\n  timeout-sec: 3600\n  refresh-sec: 3600\n\nloopbackfs:\n  path: %q",
 		suite.cache_path, suite.fake_storage_path)
