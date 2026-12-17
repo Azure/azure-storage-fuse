@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"container/list"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -1810,6 +1811,13 @@ func (bc *BlockCache) RenameDir(options internal.RenameDirOptions) error {
 	err := bc.NextComponent().RenameDir(options)
 	if err != nil {
 		log.Err("BlockCache::RenameDir : error %s [%s]", options.Src, err.Error())
+		if errors.Is(err, internal.ErrPartialDirectoryRename) {
+			for _, name := range []string{options.Src, options.Dst} {
+				if common.IsValidObjectName(name) && filepath.Clean(name) != "." {
+					bc.invalidateDirectory(name)
+				}
+			}
+		}
 		return err
 	}
 

@@ -6,8 +6,10 @@ package file_cache
 import (
 	"errors"
 	"io/fs"
+	"os"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -27,6 +29,9 @@ type fileEntry struct {
 	// Guarded by mu.
 	handles      int       // open handles
 	downloadTime time.Time // when the local copy was downloaded, or last found to match storage; zero without one
+	uploadFailed bool      // last dirty close did not persist this copy
+	// On reuse mounts, track copies confirmed by creation, upload or download, not a refresh check.
+	persistedThisMount bool
 
 	// copyMu serializes deleting the local copy with recording a pending chmod for it, see setChmodPending, and
 	// Chmod's change of the copy's mode with the upload's, see chmodLocalCopy. Taken after mu.
@@ -43,16 +48,68 @@ type fileEntry struct {
 }
 
 // fileTable holds the entries of the files that file_cache works on, by object name. A file keeps its entry while
-// an operation holds or waits for its lock, while it has open handles, and while its local copy has a download time,
-// which refresh-sec needs, or a mode that storage doesn't have yet. unlock removes the entry when none of these holds
-// anymore.
+// an operation holds or waits for its lock, while it has open handles, or while its local copy has a download time
+// (needed by refresh-sec), was persisted on a reuse mount, or has data or mode that storage doesn't have yet.
+// unlock removes the entry when none apply.
 type fileTable struct {
 	mu      sync.Mutex // serializes adding and removing entries and changing their refs
 	entries sync.Map   // object name -> *fileEntry; localStale reads it without mu
+
+	openMu     sync.Mutex
+	openFiles  map[*os.File]fileIdentity
+	openCounts map[fileIdentity]int
+}
+
+// A local rename changes the name, not the identity used by existing handles.
+type fileIdentity struct {
+	device, inode uint64
 }
 
 func newFileTable() *fileTable {
-	return &fileTable{}
+	return &fileTable{openFiles: make(map[*os.File]fileIdentity), openCounts: make(map[fileIdentity]int)}
+}
+
+func identityOf(info fs.FileInfo) fileIdentity {
+	stat := info.Sys().(*syscall.Stat_t)
+	return fileIdentity{device: uint64(stat.Dev), inode: uint64(stat.Ino)}
+}
+
+func (t *fileTable) recordOpen(f *os.File, info fs.FileInfo) {
+	id := identityOf(info)
+	t.openMu.Lock()
+	defer t.openMu.Unlock()
+	t.openFiles[f] = id
+	t.openCounts[id]++
+}
+
+func (t *fileTable) recordClose(f *os.File) {
+	t.openMu.Lock()
+	defer t.openMu.Unlock()
+	if id, ok := t.openFiles[f]; ok {
+		delete(t.openFiles, f)
+		t.openCounts[id]--
+		if t.openCounts[id] == 0 {
+			delete(t.openCounts, id)
+		}
+	}
+}
+
+// localCopyOpen checks both the path's own handles and handles opened under another name.
+// The caller holds the entry's lock so cache renames and opens cannot replace the checked pathname.
+func (t *fileTable) localCopyOpen(e *fileEntry, local *localStore) (bool, error) {
+	if e.handles > 0 {
+		return true, nil
+	}
+	info, err := local.lstat(e.name)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	t.openMu.Lock()
+	defer t.openMu.Unlock()
+	return t.openCounts[identityOf(info)] > 0, nil
 }
 
 // lock waits until no other operation holds the named file's lock, takes it and returns the file's entry.
@@ -80,7 +137,7 @@ func (t *fileTable) tryLock(name string) (*fileEntry, bool) {
 // unlock releases the lock on an entry that lock or tryLock returned, and removes the entry if the file doesn't
 // need one anymore.
 func (t *fileTable) unlock(e *fileEntry) {
-	inUse := e.handles > 0 || !e.downloadTime.IsZero()
+	inUse := e.handles > 0 || !e.downloadTime.IsZero() || e.uploadFailed || e.persistedThisMount
 	e.localStale.Store(false)
 
 	t.mu.Lock()
@@ -111,6 +168,8 @@ func (t *fileTable) deleteLocalCopy(e *fileEntry, local *localStore) error {
 	err := local.deleteFile(e.name)
 	if err == nil {
 		e.downloadTime = time.Time{}
+		e.uploadFailed = false
+		e.persistedThisMount = false
 		e.chmodPending.Store(false)
 	}
 	return err
@@ -163,7 +222,8 @@ func (t *fileTable) release(e *fileEntry) {
 	defer t.mu.Unlock()
 	e.refs--
 	// Without references, no operation holds or waits for the entry's lock, so its fields can be read here.
-	if e.refs == 0 && e.handles == 0 && e.downloadTime.IsZero() && !e.chmodPending.Load() {
+	if e.refs == 0 && e.handles == 0 && e.downloadTime.IsZero() && !e.uploadFailed &&
+		!e.persistedThisMount && !e.chmodPending.Load() {
 		t.entries.Delete(e.name)
 	}
 }

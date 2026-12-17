@@ -51,14 +51,18 @@ func (fc *FileCache) CreateFile(options internal.CreateFileOptions) (*handlemap.
 		log.Err("FileCache::CreateFile : error creating local file %s [%s]", options.Name, err.Error())
 		return nil, err
 	}
+	entry.uploadFailed = false
+	entry.downloadTime = time.Time{}
+	entry.persistedThisMount = fc.allowNonEmpty && fc.createEmptyFile
 	// The user might change permissions WHILE creating the file therefore we need to account for that
 	if options.Mode != common.DefaultFilePermissionBits {
 		entry.chmodPending.Store(true)
 	}
 
-	entry.handles++
-
-	handle := fc.newHandle(options.Name, f)
+	handle, err := fc.newHandle(entry, f)
+	if err != nil {
+		return nil, err
+	}
 	log.Info("FileCache::CreateFile : file=%s, fd=%d", options.Name, f.Fd())
 
 	// If an empty file is created in storage then there is no need to upload if FlushFile is called immediately after CreateFile.
@@ -278,6 +282,8 @@ func (fc *FileCache) download(entry *fileEntry, options internal.OpenFileOptions
 
 	// Update the last download time of this file
 	entry.downloadTime = time.Now()
+	entry.uploadFailed = false
+	entry.persistedThisMount = fc.allowNonEmpty && decision.attr != nil && options.Flags&os.O_TRUNC == 0
 
 	log.Debug("FileCache::OpenFile : Download of %s is complete", options.Name)
 	_ = f.Close()
@@ -316,30 +322,35 @@ func (fc *FileCache) openLocalCopy(entry *fileEntry, options internal.OpenFileOp
 		return nil, err
 	}
 
-	entry.handles++
-
-	handle := fc.newHandle(options.Name, f)
+	handle, err := fc.newHandle(entry, f)
+	if err != nil {
+		return nil, err
+	}
 	if options.Flags&os.O_TRUNC != 0 {
 		handle.Flags.Set(handlemap.HandleFlagDirty)
 	}
-	inf, err := f.Stat()
-	if err == nil {
-		handle.Size = inf.Size()
-	}
-
 	log.Info("FileCache::OpenFile : file=%s, fd=%d", options.Name, f.Fd())
 	return handle, nil
 }
 
 // newHandle returns a handle for f, an open local copy of the named file.
-func (fc *FileCache) newHandle(name string, f *os.File) *handlemap.Handle {
-	handle := handlemap.NewHandle(name)
+func (fc *FileCache) newHandle(entry *fileEntry, f *os.File) (*handlemap.Handle, error) {
+	info, err := f.Stat()
+	if err != nil {
+		err = errors.Join(err, f.Close())
+		log.Err("FileCache::newHandle : failed to stat local file %s [%s]", entry.name, err.Error())
+		return nil, err
+	}
+	fc.files.recordOpen(f, info)
+	entry.handles++
+	handle := handlemap.NewHandle(entry.name)
+	handle.Size = info.Size()
 	handle.UnixFD = uint64(f.Fd())
 	if !fc.offloadIO {
 		handle.Flags.Set(handlemap.HandleFlagCached) // libfuse reads and writes the descriptor itself
 	}
 	handle.SetFileObject(f)
-	return handle
+	return handle, nil
 }
 
 // ReleaseFile: Flush the file and invalidate it from the cache.
@@ -373,10 +384,12 @@ func (fc *FileCache) ReleaseFile(options internal.ReleaseFileOptions) error {
 		log.Err("FileCache::releaseFileInternal : error closing file %s(%d) [%s]", options.Handle.Path, int(f.Fd()), closeErr.Error())
 	}
 
+	fc.files.recordClose(f)
 	entry.handles--
 
 	if err != nil {
 		// upload failed, so don't invalidate the local file
+		entry.uploadFailed = true
 		return err
 	}
 
@@ -386,7 +399,10 @@ func (fc *FileCache) ReleaseFile(options internal.ReleaseFileOptions) error {
 
 		// Another handle may still use this path, possibly for a new file created after a rename.
 		// In that case, leave deletion to the cache policy, which skips files with open handles.
-		if entry.handles == 0 {
+		inUse, checkErr := fc.files.localCopyOpen(entry, fc.local)
+		if checkErr != nil {
+			log.Err("FileCache::releaseFileInternal : failed to check local file %s [%s]", entry.name, checkErr.Error())
+		} else if !inUse {
 			err = fc.files.deleteLocalCopy(entry, fc.local)
 			if err != nil && !errors.Is(err, fs.ErrNotExist) {
 				log.Err("FileCache::releaseFileInternal : failed to delete local file %s [%s]", options.Handle.Path, err.Error())
@@ -586,6 +602,8 @@ func (fc *FileCache) FlushFile(options internal.FlushFileOptions) error {
 		return err
 	}
 
+	entry.uploadFailed = false
+	entry.persistedThisMount = fc.allowNonEmpty
 	fc.applyPendingChmod(entry, options.Handle.Path)
 	return nil
 }

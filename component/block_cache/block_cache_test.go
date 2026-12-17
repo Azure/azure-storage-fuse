@@ -28,6 +28,7 @@ import (
 	"github.com/Azure/azure-storage-fuse/v2/internal"
 	"github.com/pbnjay/memory"
 
+	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/suite"
 )
@@ -1111,6 +1112,23 @@ func (suite *blockCacheTestSuite) TestWriteBlockOutOfRange() {
 
 	err = tobj.blockCache.ReleaseFile(internal.ReleaseFileOptions{Handle: h})
 	suite.assert.NoError(err)
+}
+
+func (suite *blockCacheTestSuite) TestPartialRenameDirClearsDiskBlocks() {
+	next := internal.NewMockComponent(gomock.NewController(suite.T()))
+	bc := &BlockCache{tmpPath: suite.T().TempDir()}
+	bc.SetNextComponent(next)
+	for _, name := range []string{"src", "dst", "src-other"} {
+		suite.Require().NoError(os.Mkdir(filepath.Join(bc.tmpPath, name), 0700))
+		suite.Require().NoError(os.WriteFile(filepath.Join(bc.tmpPath, name, "file::0"), []byte("block"), 0600))
+	}
+
+	options := internal.RenameDirOptions{Src: "src", Dst: "dst"}
+	next.EXPECT().RenameDir(options).Return(fmt.Errorf("%w: %w", internal.ErrPartialDirectoryRename, syscall.EIO))
+	suite.Require().ErrorIs(bc.RenameDir(options), syscall.EIO)
+	suite.assert.NoDirExists(filepath.Join(bc.tmpPath, "src"))
+	suite.assert.NoDirExists(filepath.Join(bc.tmpPath, "dst"))
+	suite.assert.FileExists(filepath.Join(bc.tmpPath, "src-other", "file::0"))
 }
 
 func (suite *blockCacheTestSuite) TestDeleteAndRenameDirAndFile() {
