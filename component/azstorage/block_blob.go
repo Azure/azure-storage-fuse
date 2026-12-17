@@ -15,6 +15,7 @@ import (
 	"reflect"
 	"sort"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -359,6 +360,10 @@ func (bb *BlockBlob) DeleteDirectory(name string) (err error) {
 // Copy the LMT to the src attr if the copy is success.
 // https://learn.microsoft.com/en-us/rest/api/storageservices/copy-blob?tabs=microsoft-entra-id
 func (bb *BlockBlob) RenameFile(source string, target string, srcAttr *internal.ObjAttr) error {
+	return bb.renameFile(source, target, srcAttr, nil)
+}
+
+func (bb *BlockBlob) renameFile(source, target string, srcAttr *internal.ObjAttr, beforeDelete func() error) error {
 	log.Trace("BlockBlob::RenameFile : %s -> %s", source, target)
 
 	blobClient := bb.Container.NewBlockBlobClient(filepath.Join(bb.Config.prefixPath, source))
@@ -409,6 +414,12 @@ func (bb *BlockBlob) RenameFile(source string, target string, srcAttr *internal.
 		modifyLMTandEtag(srcAttr, dstLMT, dstETag)
 	}
 
+	if beforeDelete != nil {
+		if err := beforeDelete(); err != nil {
+			return err
+		}
+	}
+
 	log.Trace("BlockBlob::RenameFile : %s -> %s done", source, target)
 
 	// Copy of the file is done so now delete the older file
@@ -431,18 +442,92 @@ func (bb *BlockBlob) RenameFile(source string, target string, srcAttr *internal.
 	return err
 }
 
+func (bb *BlockBlob) ensureDirectoryMarker(name string) error {
+	_, err := bb.uploadBuffer(name, map[string]*string{folderKey: to.Ptr("true")}, nil, &blob.AccessConditions{
+		ModifiedAccessConditions: &blob.ModifiedAccessConditions{IfNoneMatch: to.Ptr(azcore.ETagAny)},
+	})
+	if !bloberror.HasCode(err, bloberror.BlobAlreadyExists, bloberror.ConditionNotMet) {
+		return err
+	}
+
+	client := bb.Container.NewBlobClient(filepath.Join(bb.Config.prefixPath, name))
+	props, err := client.GetProperties(context.Background(), &blob.GetPropertiesOptions{CPKInfo: bb.blobCPKOpt})
+	if err != nil {
+		return err
+	}
+	var attr internal.ObjAttr
+	parseMetadata(&attr, props.Metadata)
+	if !attr.IsDir() {
+		return syscall.ENOTDIR
+	}
+	return nil
+}
+
 // RenameDirectory : Rename the directory
 func (bb *BlockBlob) RenameDirectory(source string, target string) error {
 	log.Trace("BlockBlob::RenameDirectory : %s -> %s", source, target)
 
 	srcDirPresent := false
+	dstRoot := filepath.Clean(target)
+
+	// Rename the blobs in parallel, up to max-concurrency at a time. Skip blobs deleted since listing;
+	// other failures leave the source directory marker in place.
+	var renames sync.WaitGroup
+	var renameErr error
+	var renameErrLock sync.Mutex
+	slots := make(chan struct{}, max(1, int(bb.Config.maxConcurrency)))
+	defer renames.Wait()
+
+	// Share marker creation across workers. Only the destination root and its descendants are new;
+	// the destination's parent already exists.
+	var markers sync.Map // directory name -> func() error
+	var ensureMarker func(string) error
+	ensureMarker = func(name string) error {
+		ensure, _ := markers.LoadOrStore(name, sync.OnceValue(func() error {
+			if name != dstRoot {
+				parent := filepath.Dir(name)
+				if parent == name {
+					return fmt.Errorf("destination directory %q is outside %q", name, dstRoot)
+				}
+				if err := ensureMarker(parent); err != nil {
+					return err
+				}
+			}
+			if err := bb.ensureDirectoryMarker(name); err != nil {
+				return fmt.Errorf("ensure destination directory marker %q: %w", name, err)
+			}
+			return nil
+		}))
+		return ensure.(func() error)()
+	}
+
+	moveBlob := func(srcPath string) error {
+		dstPath := target + strings.TrimPrefix(srcPath, source)
+		var beforeDelete func() error
+		if !bb.Config.virtualDirectory {
+			beforeDelete = func() error { return ensureMarker(filepath.Dir(dstPath)) }
+		}
+		if err := bb.renameFile(srcPath, dstPath, nil, beforeDelete); err != nil && !errors.Is(err, syscall.ENOENT) {
+			log.Err("BlockBlob::RenameDirectory : Failed to rename %s to %s [%s]", srcPath, dstPath, err.Error())
+			return fmt.Errorf("failed to rename %s to %s: %w", srcPath, dstPath, err)
+		}
+		return nil
+	}
+
+	var sourceMarkers []string
 	pager := bb.Container.NewListBlobsFlatPager(&container.ListBlobsFlatOptions{
 		Prefix: to.Ptr(filepath.Join(bb.Config.prefixPath, source) + "/"),
+		Include: container.ListBlobsInclude{
+			Metadata: !bb.Config.virtualDirectory,
+		},
 	})
 	for pager.More() {
 		listBlobResp, err := pager.NextPage(context.Background())
 		if err != nil {
 			log.Err("BlockBlob::RenameDirectory : Failed to get list of blobs %s", err.Error())
+			if srcDirPresent {
+				return fmt.Errorf("%w: %w", internal.ErrPartialDirectoryRename, err)
+			}
 			return err
 		}
 
@@ -450,10 +535,40 @@ func (bb *BlockBlob) RenameDirectory(source string, target string) error {
 		for _, blobInfo := range listBlobResp.Segment.BlobItems {
 			srcDirPresent = true
 			srcPath := removePrefixPath(bb.Config.prefixPath, *blobInfo.Name)
-			err = bb.RenameFile(srcPath, strings.Replace(srcPath, source, target, 1), nil)
-			if err != nil {
-				log.Err("BlockBlob::RenameDirectory : Failed to rename file %s [%s]", srcPath, err.Error())
+			if !bb.Config.virtualDirectory {
+				var attr internal.ObjAttr
+				parseMetadata(&attr, blobInfo.Metadata)
+				if attr.IsDir() {
+					sourceMarkers = append(sourceMarkers, srcPath)
+					continue
+				}
 			}
+
+			slots <- struct{}{}
+			renames.Go(func() {
+				defer func() { <-slots }()
+				if err := moveBlob(srcPath); err != nil {
+					renameErrLock.Lock()
+					if renameErr == nil {
+						renameErr = err
+					}
+					renameErrLock.Unlock()
+				}
+			})
+		}
+	}
+
+	renames.Wait()
+	if renameErr != nil {
+		return fmt.Errorf("%w: %w", internal.ErrPartialDirectoryRename, renameErr)
+	}
+
+	// With explicit directories, a source marker must remain reachable until everything below it has moved.
+	// Reverse path order puts each nested marker before its ancestors.
+	sort.Sort(sort.Reverse(sort.StringSlice(sourceMarkers)))
+	for _, name := range sourceMarkers {
+		if err := moveBlob(name); err != nil {
+			return fmt.Errorf("%w: %w", internal.ErrPartialDirectoryRename, err)
 		}
 	}
 
@@ -472,11 +587,17 @@ func (bb *BlockBlob) RenameDirectory(source string, target string) error {
 			return syscall.ENOENT
 		} else {
 			log.Err("BlockBlob::RenameDirectory : Failed to get source directory marker blob properties for %s [%s]", source, err.Error())
+			if srcDirPresent {
+				return fmt.Errorf("%w: %w", internal.ErrPartialDirectoryRename, err)
+			}
 			return err
 		}
 	}
 
-	return bb.RenameFile(source, target, nil)
+	if err := bb.RenameFile(source, target, nil); err != nil {
+		return fmt.Errorf("%w: %w", internal.ErrPartialDirectoryRename, err)
+	}
+	return nil
 }
 
 func (bb *BlockBlob) getAttrUsingRest(name string) (attr *internal.ObjAttr, err error) {

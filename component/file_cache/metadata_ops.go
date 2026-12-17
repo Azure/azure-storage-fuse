@@ -198,10 +198,13 @@ func (fc *FileCache) RenameFile(options internal.RenameFileOptions) error {
 
 		fc.policy.CachePurge(options.Dst)
 	} else {
+		fc.files.recordRename(options.Src, options.Dst)
 		// The local copy has the new name now, and so does what file_cache knows about it: when it was downloaded, and
 		// that storage doesn't have its mode yet. A pending chmod of the destination stays, because a Chmod of the
 		// destination can record one for the renamed copy before this runs.
 		dstEntry.downloadTime = srcEntry.downloadTime
+		dstEntry.uploadFailed = srcEntry.uploadFailed
+		dstEntry.persistedThisMount = srcEntry.persistedThisMount
 		if srcEntry.chmodPending.Load() {
 			dstEntry.chmodPending.Store(true)
 		}

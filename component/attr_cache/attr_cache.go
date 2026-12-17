@@ -311,6 +311,9 @@ func (ac *AttrCache) RenameDir(options internal.RenameDirOptions) error {
 		// Note: We do not need to invalidate children of Dst due to the logic in our FUSE
 		// connector, but it is always safer to double-check.
 		ac.lru.invalidateDirectory(options.Dst)
+	} else if errors.Is(err, internal.ErrPartialDirectoryRename) {
+		ac.lru.invalidateDirectory(options.Src)
+		ac.lru.invalidateDirectory(options.Dst)
 	}
 
 	return err

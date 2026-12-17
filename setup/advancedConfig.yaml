@@ -120,7 +120,7 @@ file_cache:
   # Optional 
   timeout-sec: <default cache eviction timeout (in sec). Default - 120 sec>
   max-size-mb: <maximum cache size allowed. Default - 80% of free disk space>
-  allow-non-empty-temp: true|false <allow a non-empty cache directory at startup; logs whether it is empty or being reused>
+  allow-non-empty-temp: true|false <allow a non-empty cache directory at startup; logs whether it is empty or being reused. Partial directory renames preserve unverified reused files>
   cleanup-on-start: true|false <clear the cache directory at startup; also enabled by --cleanup-on-start=true. Default - false>
   sync-to-flush: true|false <sync call to a file will force upload of the contents to storage account>
   refresh-sec: <number of seconds after which compare lmt of file in local cache and container and refresh file if container has the latest copy>
