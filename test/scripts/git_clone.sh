@@ -24,16 +24,12 @@ sudo fusermount3 -u $mntPath
 rm -rf $mntPath
 rm -rf $tmpPath
 mkdir -p $mntPath
-mkdir -p $tmpPath
+(umask 077; mkdir -p -- "$tmpPath") || exit 1
 
 # Mount Blobfuse2
 rm -rf $mntPath/*
-./blobfuse2 mount $mntPath --config-file=$v2configPath &
-if [ $? -ne 0 ]; then
-    exit 1
-fi
-sleep 3
-ps -aux | grep blobfuse2
+./blobfuse2 mount "$mntPath" --config-file="$v2configPath" || exit 1
+mountpoint -q -- "$mntPath" || exit 1
 
 sed_line=3
 blobfuse2_average=0

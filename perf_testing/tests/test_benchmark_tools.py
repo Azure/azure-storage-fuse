@@ -380,6 +380,8 @@ class WorkflowShapeTests(unittest.TestCase):
         self.assertIn('zip -q -r "$bundle" benchmark-results', scheduled)
         self.assertIn("for directory in report results", comparison)
         self.assertNotIn('cp -a "$PERF_ROOT/cache', comparison)
+        self.assertEqual(comparison.count('--cache-dir "$PERF_ROOT/cache"'), 2)
+        self.assertIn('--temp-path="$PERF_ROOT/cache"', comparison)
         self.assertIn("mount-config.redacted.yaml", comparison)
         self.assertIn("<redacted>", comparison)
         self.assertIn("container-name=results", helper)
@@ -473,6 +475,22 @@ class FioResultTests(unittest.TestCase):
             self.assertEqual(cached.read_text(), "keep")
             self.assertEqual(cache.stat().st_mode & 0o777, 0o755)
 
+            cache.chmod(0o700)
+            cache.parent.chmod(0o775)
+            with mock.patch.object(runner, "run_command") as run_command:
+                with self.assertRaisesRegex(ValueError, "untrusted ancestor"):
+                    benchmark_runner.clear_local_state()
+            run_command.assert_not_called()
+            self.assertEqual(cached.read_text(), "keep")
+
+            cache.parent.chmod(0o700)
+            nested = cache / "nested"
+            nested.mkdir()
+            (nested / "entry").touch()
+            with mock.patch.object(runner, "run_command", return_value=mock.Mock(returncode=0)):
+                benchmark_runner.clear_local_state()
+            self.assertEqual(list(cache.iterdir()), [])
+
     def test_run_fio_times_the_complete_fio_process(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -520,7 +538,8 @@ class FioResultTests(unittest.TestCase):
                 benchmark_runner.validate()
                 self.assertFalse(benchmark_runner.cache_dir.exists())
 
-                benchmark_runner.cache_dir.mkdir(mode=0o700, parents=True)
+                benchmark_runner.cache_dir.parent.mkdir(mode=0o700)
+                benchmark_runner.cache_dir.mkdir(mode=0o700)
                 benchmark_runner.validate()
 
                 benchmark_runner.cache_dir.chmod(0o755)

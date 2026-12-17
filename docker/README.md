@@ -93,6 +93,7 @@ docker run -d --name blobfuse2 \
 ```
 
 [baseConfig.yaml](../setup/baseConfig.yaml) describes every setting. The storage account can be in the file or in environment variables, and paths in the file refer to the container. To keep the file cache on a host disk, mount a host directory at `/tmp/blobfuse_temp`, for example with `-v /mnt/blobfuse2cache:/tmp/blobfuse_temp`.
+Use a dedicated cache directory owned by the UID running BlobFuse2 in the container, with no group or other permissions (for example, `0700`). If the old cache was shared, use a fresh directory.
 
 ## Build an image
 

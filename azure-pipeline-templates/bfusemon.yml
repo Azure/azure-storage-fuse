@@ -18,7 +18,6 @@ steps:
 
   - script: |
       mkdir -p $(MOUNT_DIR)
-      (umask 077; mkdir -p -- "$(TEMP_DIR)")
     displayName: "Create directory structure"
 
   - template: 'mount.yml'
