@@ -6,8 +6,10 @@ package file_cache
 import (
 	"errors"
 	"io/fs"
+	"os"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -52,10 +54,62 @@ type fileEntry struct {
 type fileTable struct {
 	mu      sync.Mutex // serializes adding and removing entries and changing their refs
 	entries sync.Map   // object name -> *fileEntry; localStale reads it without mu
+
+	openMu     sync.Mutex
+	openFiles  map[*os.File]fileIdentity
+	openCounts map[fileIdentity]int
+}
+
+// A local rename changes the name, not the identity used by existing handles.
+type fileIdentity struct {
+	device, inode uint64
 }
 
 func newFileTable() *fileTable {
-	return &fileTable{}
+	return &fileTable{openFiles: make(map[*os.File]fileIdentity), openCounts: make(map[fileIdentity]int)}
+}
+
+func identityOf(info fs.FileInfo) fileIdentity {
+	stat := info.Sys().(*syscall.Stat_t)
+	return fileIdentity{device: uint64(stat.Dev), inode: uint64(stat.Ino)}
+}
+
+func (t *fileTable) recordOpen(f *os.File, info fs.FileInfo) {
+	id := identityOf(info)
+	t.openMu.Lock()
+	defer t.openMu.Unlock()
+	t.openFiles[f] = id
+	t.openCounts[id]++
+}
+
+func (t *fileTable) recordClose(f *os.File) {
+	t.openMu.Lock()
+	defer t.openMu.Unlock()
+	if id, ok := t.openFiles[f]; ok {
+		delete(t.openFiles, f)
+		t.openCounts[id]--
+		if t.openCounts[id] == 0 {
+			delete(t.openCounts, id)
+		}
+	}
+}
+
+// localCopyOpen checks both the path's own handles and handles opened under another name.
+// The caller holds the entry's lock so cache renames and opens cannot replace the checked pathname.
+func (t *fileTable) localCopyOpen(e *fileEntry, local *localStore) (bool, error) {
+	if e.handles > 0 {
+		return true, nil
+	}
+	info, err := local.lstat(e.name)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	t.openMu.Lock()
+	defer t.openMu.Unlock()
+	return t.openCounts[identityOf(info)] > 0, nil
 }
 
 // lock waits until no other operation holds the named file's lock, takes it and returns the file's entry.

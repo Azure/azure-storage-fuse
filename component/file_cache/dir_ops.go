@@ -342,8 +342,16 @@ func (fc *FileCache) invalidateCleanDirectoryCopies(name string) {
 
 		entry := fc.files.lock(path)
 		defer fc.files.unlock(entry)
-		if entry.handles > 0 || entry.uploadFailed || entry.chmodPending.Load() ||
+		if entry.uploadFailed || entry.chmodPending.Load() ||
 			(fc.allowNonEmpty && !entry.persistedThisMount) {
+			return nil
+		}
+		inUse, err := fc.files.localCopyOpen(entry, fc.local)
+		if err != nil {
+			log.Err("FileCache::invalidateCleanDirectoryCopies : failed to check %s [%s]", path, err.Error())
+			return nil
+		}
+		if inUse {
 			return nil
 		}
 		if err := fc.files.deleteLocalCopy(entry, fc.local); err != nil {
