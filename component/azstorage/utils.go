@@ -215,6 +215,15 @@ const (
 	InvalidPermission
 	ErrPathTooDeep
 	ErrInvalidArgument
+	ErrDirectoryNotEmpty
+)
+
+// Error codes of a non-recursive delete of a directory that has children, which the SDK has no constants for.
+// DeleteDirectory sends its request to the DFS endpoint, which answers with directoryNotEmpty. The Blob endpoint
+// answers with directoryIsNotEmpty, which is mapped too in case a request ever goes there.
+const (
+	directoryNotEmpty   datalakeerror.StorageErrorCode = "DirectoryNotEmpty"
+	directoryIsNotEmpty datalakeerror.StorageErrorCode = "DirectoryIsNotEmpty"
 )
 
 // For detailed error list refer below link,
@@ -264,6 +273,8 @@ func storeDatalakeErrToErr(err error) uint16 {
 			return InvalidPermission
 		case datalakeerror.PathIsTooDeep:
 			return ErrPathTooDeep
+		case directoryNotEmpty, directoryIsNotEmpty:
+			return ErrDirectoryNotEmpty
 		case datalakeerror.InvalidURI, datalakeerror.InvalidQueryParameterValue:
 			return ErrInvalidArgument
 		default:
@@ -604,11 +615,12 @@ func parseRangeHeader(rangeHeader string) (int64, error) {
 		return 0, fmt.Errorf("empty x-ms-range header")
 	}
 
-	if !strings.HasPrefix(rangeHeader, "bytes=") {
+	unit, ranges, ok := strings.Cut(rangeHeader, "=")
+	if !ok || !strings.EqualFold(unit, "bytes") {
 		return 0, fmt.Errorf("invalid x-ms-range header format %s", rangeHeader)
 	}
 
-	parts := strings.Split(strings.TrimPrefix(rangeHeader, "bytes="), "-")
+	parts := strings.Split(ranges, "-")
 	if len(parts) != 2 {
 		return 0, fmt.Errorf("invalid x-ms-range header format %s", rangeHeader)
 	}

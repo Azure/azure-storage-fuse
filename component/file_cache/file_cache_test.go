@@ -460,6 +460,63 @@ func (suite *fileCacheTestSuite) TestDirectoryOperationsPurgeObjectNames() {
 	}
 }
 
+// deleteDirFailingStorage is storage whose directory deletes fail with err.
+type deleteDirFailingStorage struct {
+	internal.Component
+	err error
+}
+
+func (s *deleteDirFailingStorage) DeleteDir(internal.DeleteDirOptions) error {
+	return s.err
+}
+
+// A directory that storage didn't delete still has its children, so their local copies must stay cached. Only a
+// directory that storage doesn't have is cleaned up locally.
+func (suite *fileCacheTestSuite) TestDeleteDirFailureKeepsCache() {
+	for _, tt := range []struct {
+		name        string
+		err         error
+		invalidated bool
+	}{
+		{name: "not empty", err: syscall.ENOTEMPTY},
+		{name: "permission denied", err: syscall.EACCES},
+		{name: "wrapped I/O error", err: fmt.Errorf("delete failed: %w", syscall.EIO)},
+		{name: "missing in storage", err: syscall.ENOENT, invalidated: true},
+	} {
+		suite.Run(tt.name, func() {
+			cfg := fmt.Sprintf("file_cache:\n  path: %s\n  offload-io: true\n  timeout-sec: 3600\n\nloopbackfs:\n  path: %s",
+				suite.cache_path, suite.fake_storage_path)
+			suite.setupTestHelper(cfg)
+			defer suite.cleanupTest()
+			suite.Require().NoError(suite.fileCache.Stop())
+			suite.fileCache = newTestFileCache(&deleteDirFailingStorage{Component: suite.loopback, err: tt.err})
+			suite.Require().NoError(suite.fileCache.Start(context.Background()))
+
+			suite.Require().NoError(suite.fileCache.CreateDir(internal.CreateDirOptions{Name: "dir", Mode: 0755}))
+			const name = "dir/file"
+			handle, err := suite.fileCache.CreateFile(internal.CreateFileOptions{Name: name, Mode: 0600})
+			suite.Require().NoError(err)
+			suite.Require().NoError(suite.fileCache.ReleaseFile(internal.ReleaseFileOptions{Handle: handle}))
+			path := filepath.Join(suite.cache_path, name)
+			suite.Require().FileExists(path)
+
+			err = suite.fileCache.DeleteDir(internal.DeleteDirOptions{Name: "dir"})
+			suite.Require().ErrorIs(err, tt.err)
+
+			if tt.invalidated {
+				suite.Eventually(func() bool {
+					_, err := os.Stat(path)
+					return !suite.fileCache.policy.IsCached(name) && os.IsNotExist(err)
+				}, 5*time.Second, time.Millisecond)
+				return
+			}
+			suite.fileCache.bgWG.Wait()
+			suite.True(suite.fileCache.policy.IsCached(name))
+			suite.FileExists(path)
+		})
+	}
+}
+
 func (suite *fileCacheTestSuite) TestReadDirCase1() {
 	defer suite.cleanupTest()
 	// Setup
