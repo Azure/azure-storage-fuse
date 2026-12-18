@@ -183,27 +183,49 @@ func (fc *FileCache) RenameFile(options internal.RenameFileOptions) error {
 		return err
 	}
 
+	fc.renameLocalCopy(srcEntry, dstEntry)
+	return nil
+}
+
+// renameLocalCopy gives the source's local copy the destination's name, after storage renamed the file, with what
+// file_cache knows about the copy and its open handles. The caller holds both entries' locks.
+func (fc *FileCache) renameLocalCopy(srcEntry, dstEntry *fileEntry) {
+	src, dst := srcEntry.name, dstEntry.name
+
 	// in case of git clone multiple rename requests come for which destination files already exist in system
 	// if we do not perform rename operation locally and those destination files are cached then next time they are read
 	// we will be serving the wrong content (as we did not rename locally, we still be having older destination files with
 	// stale content). We either need to remove dest file as well from cache or just run rename to replace the content.
-	err = fc.local.rename(options.Src, options.Dst)
+	err := fc.local.rename(src, dst)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		log.Err("FileCache::RenameFile : %s failed to rename local file %s [%s]", options.Src, options.Dst, err.Error())
+		log.Err("FileCache::RenameFile : %s failed to rename local file %s [%s]", src, dst, err.Error())
 	}
 
 	if err != nil {
+		renameErr := err
 		// If there was a problem in local rename then delete the destination file
 		// it might happen that dest file was already there and local rename failed
 		// so deleting local dest file ensures next open of that will get the updated file from container
 		err = fc.files.deleteLocalCopy(dstEntry, fc.local)
 		if err != nil && !errors.Is(err, fs.ErrNotExist) {
-			log.Err("FileCache::RenameFile : failed to delete local file %s [%s]", options.Dst, err.Error())
+			log.Err("FileCache::RenameFile : failed to delete local file %s [%s]", dst, err.Error())
 		} else {
 			dstEntry.dropHandles() // they keep the deleted copy open, without a name
 		}
 
-		fc.policy.CachePurge(options.Dst)
+		fc.policy.CachePurge(dst)
+
+		if len(srcEntry.handles) > 0 {
+			if !isFuseHiddenName(dst) {
+				// Deleting the source's local copy would lose what its open handles wrote and didn't upload yet, so
+				// they keep it under its name, and upload it there.
+				log.Err("FileCache::RenameFile : %s keeps its local copy for its open handles [%s]", src, renameErr.Error())
+				return
+			}
+			// libfuse hides a file that was deleted, or replaced, while it was open: what its handles write belongs
+			// to no file, so they keep the source's copy open without a name.
+			srcEntry.dropHandles()
+		}
 	} else {
 		// The local copy has the new name now, and so does what file_cache knows about it: when it was downloaded,
 		// that storage doesn't have its mode yet, and its open handles, which upload it under the new name. A pending
@@ -220,20 +242,18 @@ func (fc *FileCache) RenameFile(options internal.RenameFileOptions) error {
 
 	err = fc.files.deleteLocalCopy(srcEntry, fc.local)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		log.Err("FileCache::RenameFile : failed to delete local file %s [%s]", options.Src, err.Error())
+		log.Err("FileCache::RenameFile : failed to delete local file %s [%s]", src, err.Error())
 	}
 
-	fc.policy.CachePurge(options.Src)
+	fc.policy.CachePurge(src)
 
 	if fc.cacheTimeout == 0 {
 		// Destination file needs to be deleted immediately
-		fc.policy.CachePurge(options.Dst)
+		fc.policy.CachePurge(dst)
 	} else {
 		// Add destination file to cache, it will be removed on timeout
-		fc.policy.CacheValid(options.Dst)
+		fc.policy.CacheValid(dst)
 	}
-
-	return nil
 }
 
 // isFuseHiddenName reports whether name is one that libfuse's high-level API gives a file that is deleted, or replaced

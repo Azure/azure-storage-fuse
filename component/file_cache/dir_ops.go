@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -297,6 +298,22 @@ func (fc *FileCache) deleteEmptyDirs(options internal.DeleteDirOptions) (bool, e
 	return true, nil
 }
 
+// renameOpenFile gives the local copy of a file that storage renamed with its directory the file's new name, with its
+// open handles, if it has any.
+func (fc *FileCache) renameOpenFile(src, dst string) {
+	srcEntry := fc.files.lock(src)
+	defer fc.files.unlock(srcEntry)
+	if len(srcEntry.handles) == 0 {
+		return
+	}
+
+	dstEntry := fc.files.lock(dst)
+	defer fc.files.unlock(dstEntry)
+	srcEntry.localStale.Store(true)
+	dstEntry.localStale.Store(true)
+	fc.renameLocalCopy(srcEntry, dstEntry)
+}
+
 // RenameDir: Recursively invalidate the source directory and its children
 func (fc *FileCache) RenameDir(options internal.RenameDirOptions) error {
 	log.Trace("FileCache::RenameDir : src=%s, dst=%s", options.Src, options.Dst)
@@ -316,6 +333,11 @@ func (fc *FileCache) RenameDir(options internal.RenameDirOptions) error {
 		return err
 	}
 
+	// The open files in the directory move with it, so that their handles upload them under the new names.
+	// Invalidating the directory deletes the local copies of the others.
+	for _, name := range fc.files.namesIn(options.Src) {
+		fc.renameOpenFile(name, options.Dst+strings.TrimPrefix(name, options.Src))
+	}
 	fc.scheduleInvalidateDir(options.Src)
 	// TLDR: Dst is guaranteed to be non-existent or empty.
 	// Note: We do not need to invalidate Dst due to the logic in our FUSE connector, see comments there.
