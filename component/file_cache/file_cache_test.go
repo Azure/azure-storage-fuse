@@ -4285,7 +4285,13 @@ func (suite *fileCacheTestSuite) TestFailedDownloadForgetsPendingChmod() {
 
 	_, err := fc.OpenFile(internal.OpenFileOptions{Name: name, Flags: os.O_RDONLY, Mode: 0644})
 	suite.Require().ErrorIs(err, syscall.EIO)
-	suite.Zero(tableSize(fc.files), "a failed download must leave no entry behind")
+	suite.False(chmodPending(fc, name), "the pending chmod must go away with the partial copy")
+
+	// OpenFile counted the file as cached before the download. Once it leaves the cache, nothing keeps its entry.
+	fc.policy.CachePurge(name)
+	suite.EventuallyWithT(func(c *assert.CollectT) {
+		assert.Zero(c, tableSize(fc.files), "a failed download must leave no entry behind")
+	}, 5*time.Second, 10*time.Millisecond)
 }
 
 // When DeleteFile can't delete the local copy, the copy keeps its pending chmod: a handle that is still open uploads

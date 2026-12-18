@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/Azure/azure-storage-fuse/v2/common"
 	"github.com/Azure/azure-storage-fuse/v2/common/log"
@@ -173,6 +174,79 @@ func (suite *fileTableTestSuite) TestDeletingLocalCopyMakesItStale() {
 	suite.True(t.localStale("file"))
 	t.unlock(e)
 	suite.False(t.localStale("file"))
+}
+
+// A cached file keeps its entry, and the entry goes away when the file leaves the cache.
+func (suite *fileTableTestSuite) TestCachedFileKeepsEntry() {
+	t := newFileTable()
+	t.used("uncached")
+	t.used("evicted")
+	suite.Equal(2, tableSize(t))
+
+	t.uncache("uncached")
+	suite.Equal([]string{"evicted"}, t.takeUnused(later(time.Now()), 10))
+	suite.Zero(tableSize(t), "files that left the cache must not keep their entries")
+}
+
+// checkCached checks that each cached file is listed once, with the entry that the table has for it.
+func (suite *fileTableTestSuite) checkCached(t *fileTable) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	listed := make(map[string]bool)
+	for elem := t.cached.Front(); elem != nil; elem = elem.Next() {
+		e := elem.Value.(*fileEntry)
+		suite.Require().False(listed[e.name], "%s is listed twice", e.name)
+		listed[e.name] = true
+		suite.Require().Same(elem, e.cached, "%s doesn't know its place in the list", e.name)
+		v, ok := t.entries.Load(e.name)
+		suite.Require().True(ok && v.(*fileEntry) == e, "%s is listed with an entry that the table doesn't have", e.name)
+	}
+	t.entries.Range(func(_, v any) bool {
+		e := v.(*fileEntry)
+		suite.Require().Equal(e.cached != nil, listed[e.name], "%s is cached but not listed", e.name)
+		return true
+	})
+}
+
+// Hits, evictions and operations on the same files can run at the same time: each cached file stays listed once, with
+// its entry, and the entries go away once the files leave the cache.
+func (suite *fileTableTestSuite) TestConcurrentCacheChanges() {
+	t := newFileTable()
+	names := []string{"a", "b", "c", "d"}
+	var wg sync.WaitGroup
+	for w := 0; w < 8; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			for i := 0; i < 5000; i++ {
+				name := names[(w+i)%len(names)]
+				switch (7*w + i) % 5 {
+				case 0:
+					t.used(name)
+				case 1:
+					t.uncache(name)
+				case 2:
+					t.takeUnused(time.Now(), 2)
+				case 3:
+					e := t.lock(name)
+					t.used(name)
+					t.unlock(e)
+				case 4:
+					if e, ok := t.tryLock(name); ok {
+						t.uncache(name)
+						t.unlock(e)
+					}
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+
+	suite.checkCached(t)
+	for _, name := range names {
+		t.uncache(name)
+	}
+	suite.Zero(tableSize(t), "files that left the cache must not keep their entries")
 }
 
 func TestFileTableTestSuite(t *testing.T) {
