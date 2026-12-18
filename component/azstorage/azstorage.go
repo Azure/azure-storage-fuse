@@ -498,7 +498,7 @@ func (az *AzStorage) CopyToFile(options internal.CopyToFileOptions) error {
 
 func (az *AzStorage) CopyFromFile(options internal.CopyFromFileOptions) error {
 	log.Trace("AzStorage::CopyFromFile : Upload file %s", options.Name)
-	return az.storage.WriteFromFile(options.Name, options.Metadata, options.File)
+	return az.storage.WriteFromFile(options.Name, options.Metadata, options.Properties, options.File)
 }
 
 // Symlink operations
@@ -567,7 +567,7 @@ func (az *AzStorage) FlushFile(options internal.FlushFileOptions) error {
 	if options.Handle.CacheObj == nil && !options.Handle.Dirty() {
 		return nil
 	}
-	return az.storage.StageAndCommit(options.Handle.Path, options.Handle.CacheObj.BlockOffsetList)
+	return az.storage.StageAndCommit(options.Handle.Path, options.Handle.CacheObj.BlockOffsetList, nil, nil)
 }
 
 func (az *AzStorage) GetCommittedBlockList(name string) (*internal.CommittedBlockList, error) {
@@ -579,7 +579,7 @@ func (az *AzStorage) StageData(opt internal.StageDataOptions) error {
 }
 
 func (az *AzStorage) CommitData(opt internal.CommitDataOptions) error {
-	return az.storage.CommitBlocks(opt.Name, opt.List, opt.NewETag)
+	return az.storage.CommitBlocks(opt.Name, opt.List, opt.NewETag, opt.Metadata, opt.Properties)
 }
 
 // TODO : Below methods are pending to be implemented

@@ -451,6 +451,8 @@ func (dl *Datalake) GetAttr(name string) (blobAttr *internal.ObjAttr, err error)
 		Crtime: lmt,
 		Flags:  internal.NewFileBitMap(),
 		ETag:   sanitizeEtag(prop.ETag),
+		Properties: newBlobProperties(name, prop.ContentType, prop.ContentEncoding, prop.ContentLanguage,
+			prop.ContentDisposition, prop.CacheControl),
 	}
 	parseMetadata(blobAttr, prop.Metadata)
 
@@ -521,28 +523,27 @@ func (dl *Datalake) ReadInBuffer(name string, offset int64, length int64, data [
 	return dl.BlockBlob.ReadInBuffer(name, offset, length, data, etag)
 }
 
-// WriteFromFile : Upload local file to file
-func (dl *Datalake) WriteFromFile(name string, metadata map[string]*string, fi *os.File) (err error) {
-	// File in DataLake may have permissions and ACL set. Just uploading the file will override them.
-	// So, we need to get the existing permissions and ACL and set them back after uploading the file.
+// keepingACL : Run an upload that replaces the file of the given name. File in DataLake may have permissions and ACL
+// set, and the upload overrides them. So with preserve-acl, get the existing ACL and set it back after the upload.
+// ACL failures are best-effort: callers may have permission to write data but not to set ACLs.
+func (dl *Datalake) keepingACL(name string, upload func() error) error {
+	if !dl.Config.preserveACL {
+		return upload()
+	}
 
 	var acl = ""
-	var fileClient *file.Client = nil
-
-	if dl.Config.preserveACL {
-		fileClient = dl.Filesystem.NewFileClient(filepath.Join(dl.Config.prefixPath, name))
-		resp, err := fileClient.GetAccessControl(context.Background(), nil)
-		if err != nil {
-			log.Err("Datalake::getACL : Failed to get ACLs for file %s [%s]", name, err.Error())
-		} else if resp.ACL != nil {
-			acl = *resp.ACL
-		}
+	fileClient := dl.Filesystem.NewFileClient(filepath.Join(dl.Config.prefixPath, name))
+	resp, err := fileClient.GetAccessControl(context.Background(), nil)
+	if err != nil {
+		log.Err("Datalake::keepingACL : Failed to get ACLs for file %s [%s]", name, err.Error())
+	} else if resp.ACL != nil {
+		acl = *resp.ACL
 	}
 
 	// Upload the file, which will override the permissions and ACL
-	retCode := dl.BlockBlob.WriteFromFile(name, metadata, fi)
+	uploadErr := upload()
 
-	if acl != "" {
+	if uploadErr == nil && acl != "" {
 		// Cannot set both permissions and ACL in one call. ACL includes permission as well so just setting those back
 		// Just setting up the permissions will delete existing ACLs applied on the blob so do not convert this code to
 		// just set the permissions.
@@ -551,12 +552,18 @@ func (dl *Datalake) WriteFromFile(name string, metadata map[string]*string, fi *
 		})
 
 		if err != nil {
-			// Earlier code was ignoring this so it might break customer cases where they do not have auth to update ACL
-			log.Err("Datalake::WriteFromFile : Failed to set ACL for %s [%s]", name, err.Error())
+			log.Err("Datalake::keepingACL : Failed to set ACL for %s [%s]", name, err.Error())
 		}
 	}
 
-	return retCode
+	return uploadErr
+}
+
+// WriteFromFile : Upload local file to file
+func (dl *Datalake) WriteFromFile(name string, metadata map[string]*string, props *internal.BlobProperties, fi *os.File) error {
+	return dl.keepingACL(name, func() error {
+		return dl.BlockBlob.WriteFromFile(name, metadata, props, fi)
+	})
 }
 
 // WriteFromBuffer : Upload from a buffer to a file
@@ -569,16 +576,17 @@ func (dl *Datalake) Write(options *internal.WriteFileOptions) error {
 	return dl.BlockBlob.Write(options)
 }
 
-func (dl *Datalake) StageAndCommit(name string, bol *common.BlockOffsetList) error {
-	return dl.BlockBlob.StageAndCommit(name, bol)
+func (dl *Datalake) StageAndCommit(name string, bol *common.BlockOffsetList, metadata map[string]*string, props *internal.BlobProperties) error {
+	return dl.BlockBlob.StageAndCommit(name, bol, metadata, props)
 }
 
 func (dl *Datalake) GetFileBlockOffsets(name string) (*common.BlockOffsetList, error) {
 	return dl.BlockBlob.GetFileBlockOffsets(name)
 }
 
+// TruncateFile : Truncate a file. Truncates that upload the file again with Put Blob reset its ACL, as file uploads do.
 func (dl *Datalake) TruncateFile(options internal.TruncateFileOptions) error {
-	return dl.BlockBlob.TruncateFile(options)
+	return dl.BlockBlob.truncateFile(options, dl.keepingACL)
 }
 
 // ChangeMod : Change mode of a path
@@ -672,8 +680,9 @@ func (dl *Datalake) StageBlock(name string, data []byte, id string) error {
 }
 
 // CommitBlocks : persists the block list
-func (dl *Datalake) CommitBlocks(name string, blockList []string, newEtag *string) error {
-	return dl.BlockBlob.CommitBlocks(name, blockList, newEtag)
+// CommitBlocks : Commit a block list to a file. Unlike Put Blob, Put Block List keeps the ACL of the file.
+func (dl *Datalake) CommitBlocks(name string, blockList []string, newEtag *string, metadata map[string]*string, props *internal.BlobProperties) error {
+	return dl.BlockBlob.CommitBlocks(name, blockList, newEtag, metadata, props)
 }
 
 func (dl *Datalake) SetFilter(filter string) error {
