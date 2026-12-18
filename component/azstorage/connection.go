@@ -103,7 +103,7 @@ type AzConnection interface {
 	ReadBuffer(name string, offset int64, length int64) ([]byte, error)
 	ReadInBuffer(name string, offset int64, length int64, data []byte, etag *string) (int, error)
 
-	WriteFromFile(name string, metadata map[string]*string, fi *os.File) error
+	WriteFromFile(name string, metadata map[string]*string, props *internal.BlobProperties, fi *os.File) error
 	WriteFromBuffer(name string, metadata map[string]*string, data []byte) error
 	Write(options *internal.WriteFileOptions) error
 	GetFileBlockOffsets(name string) (*common.BlockOffsetList, error)
@@ -111,11 +111,11 @@ type AzConnection interface {
 	ChangeMod(string, os.FileMode) error
 	ChangeOwner(string, int, int) error
 	TruncateFile(options internal.TruncateFileOptions) error
-	StageAndCommit(name string, bol *common.BlockOffsetList) error
+	StageAndCommit(name string, bol *common.BlockOffsetList, metadata map[string]*string, props *internal.BlobProperties) error
 
 	GetCommittedBlockList(string) (*internal.CommittedBlockList, error)
 	StageBlock(string, []byte, string) error
-	CommitBlocks(string, []string, *string) error
+	CommitBlocks(name string, blockList []string, newEtag *string, metadata map[string]*string, props *internal.BlobProperties) error
 
 	UpdateServiceClient(_, _ string) error
 

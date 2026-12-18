@@ -75,7 +75,7 @@ func TestWriteFromFileOmitsUnavailableMD5(t *testing.T) {
 				_, err = file.WriteString("data")
 				require.NoError(t, err)
 			}
-			require.NoError(t, bb.WriteFromFile("f", nil, file))
+			require.NoError(t, bb.WriteFromFile("f", nil, nil, file))
 			assert.Equal(t, 1, uploads)
 		})
 	}

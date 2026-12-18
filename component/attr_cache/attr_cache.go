@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"syscall"
@@ -340,13 +341,18 @@ func (ac *AttrCache) DeleteFile(options internal.DeleteFileOptions) error {
 	return err
 }
 
-// RenameFile copies source attributes to destination and marks the source deleted.
+// RenameFile refreshes or invalidates destination attributes and marks the source deleted.
 func (ac *AttrCache) RenameFile(options internal.RenameFileOptions) error {
 	log.Trace("AttrCache::RenameFile : %s -> %s", options.Src, options.Dst)
 	srcAttr := options.SrcAttr
 	err := ac.NextComponent().RenameFile(options)
 	if err == nil {
-		ac.lru.refreshEntry(options.Dst, srcAttr)
+		// The source's content type may have been omitted because it matched the old extension.
+		if filepath.Ext(options.Src) != filepath.Ext(options.Dst) {
+			ac.lru.invalidatePath(options.Dst)
+		} else {
+			ac.lru.refreshEntry(options.Dst, srcAttr)
+		}
 		ac.lru.deletePath(options.Src, time.Now())
 	}
 
@@ -398,6 +404,7 @@ func (ac *AttrCache) CopyFromFile(options internal.CopyFromFileOptions) error {
 	}
 	if attr != nil {
 		options.Metadata = attr.Metadata
+		options.Properties = attr.Properties
 	}
 
 	err = ac.NextComponent().CopyFromFile(options)

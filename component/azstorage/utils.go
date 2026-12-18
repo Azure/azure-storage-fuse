@@ -21,6 +21,7 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/cloud"
 	azlog "github.com/Azure/azure-sdk-for-go/sdk/azcore/log"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore/to"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/blob"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/bloberror"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/container"
@@ -364,13 +365,63 @@ var ContentTypes = map[string]string{
 	".dll": "application/x-msdownload",
 }
 
+// defaultContentType is the content type of a blob whose type is not known.
+const defaultContentType = "application/octet-stream"
+
 // getContentType : Based on the file extension retrieve the content type to be set
 func getContentType(key string) string {
 	value, found := ContentTypes[strings.ToLower(filepath.Ext(key))]
 	if found {
 		return value
 	}
-	return "application/octet-stream"
+	return defaultContentType
+}
+
+// newBlobProperties omits properties that an upload would reproduce from the name alone.
+func newBlobProperties(name string, contentType, contentEncoding, contentLanguage, contentDisposition, cacheControl *string) *internal.BlobProperties {
+	value := func(s *string) string {
+		if s == nil {
+			return ""
+		}
+		return *s
+	}
+	props := internal.BlobProperties{
+		ContentType:        value(contentType),
+		ContentEncoding:    value(contentEncoding),
+		ContentLanguage:    value(contentLanguage),
+		ContentDisposition: value(contentDisposition),
+		CacheControl:       value(cacheControl),
+	}
+	if props == (internal.BlobProperties{ContentType: props.ContentType}) &&
+		(props.ContentType == "" || props.ContentType == defaultContentType || props.ContentType == getContentType(name)) {
+		return nil
+	}
+	return &props
+}
+
+// blobHTTPHeaders : HTTP properties to upload the content of a blob with. Uploads replace all of them, so a blob keeps
+// the properties that it has, which props holds. A new blob, with nil props, gets the content type of the extension of
+// its name, as does a blob whose content type is empty or the default one.
+func blobHTTPHeaders(name string, props *internal.BlobProperties) *blob.HTTPHeaders {
+	headers := &blob.HTTPHeaders{BlobContentType: to.Ptr(getContentType(name))}
+	if props == nil {
+		return headers
+	}
+
+	optional := func(s string) *string {
+		if s == "" {
+			return nil
+		}
+		return to.Ptr(s)
+	}
+	if props.ContentType != "" && props.ContentType != defaultContentType {
+		headers.BlobContentType = to.Ptr(props.ContentType)
+	}
+	headers.BlobContentEncoding = optional(props.ContentEncoding)
+	headers.BlobContentLanguage = optional(props.ContentLanguage)
+	headers.BlobContentDisposition = optional(props.ContentDisposition)
+	headers.BlobCacheControl = optional(props.CacheControl)
+	return headers
 }
 
 func populateContentType(newSet string) error { //nolint

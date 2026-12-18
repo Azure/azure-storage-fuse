@@ -24,7 +24,7 @@ type flushFileConn struct {
 	err       error
 }
 
-func (f *flushFileConn) StageAndCommit(path string, blockList *common.BlockOffsetList) error {
+func (f *flushFileConn) StageAndCommit(path string, blockList *common.BlockOffsetList, _ map[string]*string, _ *internal.BlobProperties) error {
 	f.calls++
 	f.path = path
 	f.blockList = blockList

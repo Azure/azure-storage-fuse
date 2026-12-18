@@ -842,6 +842,41 @@ func (suite *attrCacheTestSuite) TestCopyFromFileExists() {
 	assertInvalid(suite, path)
 }
 
+// A file_cache upload keeps the metadata and HTTP properties of the blob
+func (suite *attrCacheTestSuite) TestCopyFromFileKeepsMetadataAndProperties() {
+	defer suite.cleanupTest()
+	path := "a"
+	value := "app"
+	attr := getPathAttr(path, defaultSize, fs.FileMode(defaultMode), true)
+	attr.Metadata = map[string]*string{"owner": &value}
+	attr.Properties = &internal.BlobProperties{ContentType: "text/html"}
+	suite.attrCache.lru.cachePositiveEntry(path, attr)
+
+	options := internal.CopyFromFileOptions{Name: path}
+	suite.mock.EXPECT().CopyFromFile(internal.CopyFromFileOptions{Name: path, Metadata: attr.Metadata, Properties: attr.Properties}).Return(nil)
+
+	suite.assert.NoError(suite.attrCache.CopyFromFile(options))
+}
+
+func (suite *attrCacheTestSuite) TestCopyFromFileAfterRenameKeepsProperties() {
+	defer suite.cleanupTest()
+	const src, dst = "page.html", "welcome"
+	attr := getPathAttr(src, defaultSize, fs.FileMode(defaultMode), true)
+	suite.attrCache.lru.cachePositiveEntry(src, attr)
+	suite.attrCache.lru.cacheNegativeEntry(dst)
+	dstAttr := getPathAttr(dst, defaultSize, fs.FileMode(defaultMode), true)
+	dstAttr.Properties = &internal.BlobProperties{ContentType: "text/html"}
+	rename := internal.RenameFileOptions{Src: src, Dst: dst, SrcAttr: attr}
+	gomock.InOrder(
+		suite.mock.EXPECT().RenameFile(rename).Return(nil),
+		suite.mock.EXPECT().GetAttr(internal.GetAttrOptions{Name: dst, RetrieveMetadata: true}).Return(dstAttr, nil),
+		suite.mock.EXPECT().CopyFromFile(internal.CopyFromFileOptions{Name: dst, Properties: dstAttr.Properties}).Return(nil),
+	)
+
+	suite.Require().NoError(suite.attrCache.RenameFile(rename))
+	suite.assert.NoError(suite.attrCache.CopyFromFile(internal.CopyFromFileOptions{Name: dst}))
+}
+
 // GetAttr
 func (suite *attrCacheTestSuite) TestGetAttrExistsDeleted() {
 	defer suite.cleanupTest()

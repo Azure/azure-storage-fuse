@@ -116,6 +116,8 @@ type CopyFromFileOptions struct {
 	Name     string
 	File     *os.File
 	Metadata map[string]*string
+	// HTTP properties of the blob to keep, nil for a new blob
+	Properties *BlobProperties
 }
 
 type FlushFileOptions struct {
@@ -176,6 +178,9 @@ type CommitDataOptions struct {
 	List      []string
 	BlockSize uint64
 	NewETag   *string
+	// Metadata and HTTP properties of the blob to keep, nil for a new blob
+	Metadata   map[string]*string
+	Properties *BlobProperties
 }
 
 type CommittedBlock struct {
