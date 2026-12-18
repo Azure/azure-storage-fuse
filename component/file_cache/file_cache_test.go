@@ -236,7 +236,7 @@ func (suite *fileCacheTestSuite) TestStartupLogging() {
 					assert.NoError(t, log.SetDefaultLogger("silent", common.LogConfig{}))
 				}()
 
-				fc := &FileCache{}
+				fc := &FileCache{files: newFileTable()}
 				require.NoError(t, fc.Configure(true))
 				if tc.missing {
 					require.NoError(t, os.Remove(cachePath))

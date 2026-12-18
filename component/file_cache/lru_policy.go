@@ -7,7 +7,9 @@ import (
 	"errors"
 	"io/fs"
 	"path/filepath"
+	"slices"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/Azure/azure-storage-fuse/v2/common"
@@ -93,6 +95,14 @@ func (p *lruPolicy) StartPolicy() error {
 
 	p.wg.Add(1)
 	go p.clearCache()
+
+	if p.reuse {
+		p.wg.Add(1)
+		go func(start time.Time) {
+			defer p.wg.Done()
+			p.cacheEarlierFiles(p.findEarlierFiles(start))
+		}(p.lastPass)
+	}
 
 	return nil
 
@@ -180,6 +190,62 @@ func (p *lruPolicy) IsCached(name string) bool {
 
 func (p *lruPolicy) Name() string {
 	return "lru"
+}
+
+// earlierFile is a file that the cache directory had when the policy started, from an earlier mount. The cache
+// directory keeps such files after an unclean exit, or when it was filled before the mount.
+type earlierFile struct {
+	name    string
+	changed time.Time
+}
+
+// findEarlierFiles returns the files in the cache directory that last changed before start, most recently changed
+// first.
+func (p *lruPolicy) findEarlierFiles(start time.Time) []earlierFile {
+	var files []earlierFile
+	_ = p.local.walk("", func(name string, d fs.DirEntry, err error) error {
+		select {
+		case <-p.done:
+			return fs.SkipAll
+		default:
+		}
+		if err != nil || !d.Type().IsRegular() {
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil {
+			return nil
+		}
+		stat := info.Sys().(*syscall.Stat_t)
+		if changed := time.Unix(int64(stat.Ctim.Sec), int64(stat.Ctim.Nsec)); changed.Before(start) {
+			files = append(files, earlierFile{name: name, changed: changed})
+		}
+		return nil
+	})
+	slices.SortFunc(files, func(a, b earlierFile) int { return b.changed.Compare(a.changed) })
+	return files
+}
+
+// cacheEarlierFiles adds files of an earlier mount, most recently changed first, to the cached files, so that passes
+// evict them too: the least recently changed first. A file that an operation holds is left to the operation.
+func (p *lruPolicy) cacheEarlierFiles(files []earlierFile) {
+	cached := 0
+	for _, f := range files {
+		select {
+		case <-p.done:
+			return
+		default:
+		}
+		entry, ok := p.files.tryLock(f.name)
+		if !ok {
+			continue
+		}
+		if _, err := p.local.lstat(f.name); err == nil && p.files.cacheAt(entry, f.changed) {
+			cached++
+		}
+		p.files.unlock(entry)
+	}
+	log.Info("lruPolicy::cacheEarlierFiles : cached %d of %d files that the cache directory had", cached, len(files))
 }
 
 // For all other timer based activities we check the stuff here

@@ -298,6 +298,20 @@ func (t *fileTable) takeUnused(cutoff time.Time, limit uint32) []string {
 	return names
 }
 
+// cacheAt adds the file of a locked entry to the back of the cached files, as last used at usedAt, unless it's cached,
+// and reports whether it added it. Callers add files that were used before all the cached files, least recently used
+// last, which keeps the cached files in the order of their last use.
+func (t *fileTable) cacheAt(e *fileEntry, usedAt time.Time) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if e.cached != nil {
+		return false
+	}
+	e.lastUsed = usedAt
+	e.cached = t.cached.PushBack(e)
+	return true
+}
+
 // removeCached removes e from the cached files, and from the table if the file doesn't need an entry anymore. t.mu
 // must be held.
 func (t *fileTable) removeCached(e *fileEntry) {

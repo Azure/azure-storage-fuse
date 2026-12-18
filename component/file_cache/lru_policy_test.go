@@ -8,8 +8,10 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -440,6 +442,75 @@ func (suite *lruPolicyTestSuite) TestPassKeepsFileUsedMeanwhile() {
 
 	suite.Equal([]string{"used"}, p.files.cachedNames())
 	suite.Equal([]string{"used"}, suite.localCopies())
+}
+
+// changeTime returns when the file at path last changed.
+func (suite *lruPolicyTestSuite) changeTime(path string) time.Time {
+	info, err := os.Stat(path)
+	suite.Require().NoError(err)
+	stat := info.Sys().(*syscall.Stat_t)
+	return time.Unix(int64(stat.Ctim.Sec), int64(stat.Ctim.Nsec))
+}
+
+// createLaterThan creates the named file in the cache directory with a change time after those of the files at
+// paths. The kernel's clock for change times can be coarse, so it changes the file until its change time is later.
+func (suite *lruPolicyTestSuite) createLaterThan(name string, paths ...string) string {
+	path := filepath.Join(suite.cachePath, name)
+	suite.Require().NoError(os.MkdirAll(filepath.Dir(path), 0777))
+	suite.Require().NoError(os.WriteFile(path, nil, 0600))
+	for _, earlier := range paths {
+		for !suite.changeTime(path).After(suite.changeTime(earlier)) {
+			suite.Require().NoError(os.Chmod(path, 0600))
+		}
+	}
+	return path
+}
+
+// When the cache can have files from an earlier mount, the policy caches them when it starts, the least recently
+// changed at the back, so that passes evict them.
+func (suite *lruPolicyTestSuite) TestStartCachesFilesOfEarlierMount() {
+	defer suite.cleanupTest()
+	suite.cleanupTest() // removes the cache directory
+
+	older := suite.createLaterThan("dir/older")
+	suite.createLaterThan("newer", older)
+	suite.setupTestHelper(cachePolicyConfig{
+		local:         &localStore{dir: suite.cachePath},
+		maxEviction:   1,
+		highThreshold: defaultMaxThreshold,
+		lowThreshold:  defaultMinThreshold,
+		files:         newFileTable(),
+		reuse:         true,
+	})
+	p := suite.policy
+	suite.Eventually(func() bool {
+		return slices.Equal([]string{"newer", "dir/older"}, p.files.cachedNames())
+	}, 5*time.Second, 10*time.Millisecond)
+
+	suite.Require().NoError(p.ShutdownPolicy()) // the test runs the pass itself
+	p.evictUnused()
+	suite.Equal([]string{"newer"}, p.files.cachedNames())
+	suite.NoFileExists(older)
+}
+
+// Files that are cached already keep their place, files that changed after the policy started belong to this mount,
+// which caches them when it uses them, and files deleted since they were found aren't cached.
+func (suite *lruPolicyTestSuite) TestEarlierFilesDontReplaceCachedOnes() {
+	defer suite.cleanupTest()
+	p := suite.policy
+	suite.Require().NoError(p.ShutdownPolicy())
+
+	deleted := suite.createLaterThan("deleted")
+	unused := suite.createLaterThan("unused", deleted)
+	used := suite.createLaterThan("used", unused)
+	start := suite.changeTime(suite.createLaterThan("this-mount", used))
+	p.CacheValid("used")
+	p.done = make(chan struct{})
+	files := p.findEarlierFiles(start)
+	suite.Require().NoError(os.Remove(deleted))
+	p.cacheEarlierFiles(files)
+
+	suite.Equal([]string{"used", "unused"}, p.files.cachedNames())
 }
 
 // Purges and hits of a file at once leave it cached at most once. The policy used to keep the cached files in a list
