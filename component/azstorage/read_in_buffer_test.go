@@ -44,9 +44,10 @@ type fakeBlob struct {
 	content         []byte
 	contentEncoding string
 	blocks          []int64 // sizes of the committed blocks
-	cutBodies       int     // number of next downloads whose body is cut off halfway
-	hangUps         int     // number of downloads after those that the server hangs up on before it responds
-	chunked         bool    // send downloads without a Content-Length, as after the transport decompresses them
+	blockIDs        []string
+	cutBodies       int  // number of next downloads whose body is cut off halfway
+	hangUps         int  // number of downloads after those that the server hangs up on before it responds
+	chunked         bool // send downloads without a Content-Length, as after the transport decompresses them
 	uploads         []fakeUpload
 	acceptEncodings []string
 }
@@ -147,12 +148,16 @@ func (f *fakeBlob) serveProperties(w http.ResponseWriter) {
 func (f *fakeBlob) serveBlockList(w http.ResponseWriter) {
 	f.mu.Lock()
 	blocks := f.blocks
+	blockIDs := f.blockIDs
 	f.mu.Unlock()
 
 	var list strings.Builder
 	list.WriteString(`<?xml version="1.0" encoding="utf-8"?><BlockList><CommittedBlocks>`)
 	for i, size := range blocks {
 		name := base64.StdEncoding.EncodeToString(fmt.Appendf(nil, "block-%010d", i))
+		if i < len(blockIDs) {
+			name = blockIDs[i]
+		}
 		fmt.Fprintf(&list, "<Block><Name>%s</Name><Size>%d</Size></Block>", name, size)
 	}
 	list.WriteString("</CommittedBlocks><UncommittedBlocks /></BlockList>")
@@ -390,6 +395,45 @@ func TestCreateNewBlocksTruncatePartialLastBlock(t *testing.T) {
 	require.Len(t, blockList.BlockList, 2)
 	assert.EqualValues(t, 12, blockList.BlockList[1].EndIndex)
 	assert.Equal(t, []byte("89\x00\x00"), blockList.BlockList[1].Data)
+}
+
+func TestBlockOperationsRejectShortBlockIDs(t *testing.T) {
+	for _, length := range []int{1, 6, 8} {
+		t.Run(fmt.Sprintf("%d-byte IDs", length), func(t *testing.T) {
+			content := bytes.Repeat([]byte("X"), 256*8)
+			_, bb, blob := newFakeBlobStorage(t, content)
+			blob.mu.Lock()
+			for i := range 256 {
+				id := make([]byte, length)
+				id[0] = byte(i)
+				blob.blocks = append(blob.blocks, 8)
+				blob.blockIDs = append(blob.blockIDs, base64.StdEncoding.EncodeToString(id))
+			}
+			blob.mu.Unlock()
+
+			offsets, err := bb.GetFileBlockOffsets("f")
+			require.NoError(t, err)
+			assert.EqualValues(t, length, offsets.BlockIdLength)
+			assert.Len(t, offsets.BlockList, 256)
+			data, err := bb.ReadBuffer("f", 0, 0)
+			require.NoError(t, err)
+			assert.Equal(t, content, data)
+
+			for _, newSize := range []int64{2044, 2056} {
+				err := bb.TruncateFile(internal.TruncateFileOptions{Name: "f", OldSize: 2048, NewSize: newSize, BlockSize: 8})
+				assert.ErrorContains(t, err, "block IDs shorter than 9 bytes")
+				assert.Empty(t, blob.takeUploads())
+			}
+			err = bb.Write(&internal.WriteFileOptions{Handle: handlemap.NewHandle("f"), Offset: 2048, Data: []byte("Y")})
+			assert.ErrorContains(t, err, "block IDs shorter than 9 bytes")
+			assert.Empty(t, blob.takeUploads())
+
+			require.NoError(t, bb.TruncateFile(internal.TruncateFileOptions{Name: "f", OldSize: 2048, NewSize: 10}))
+			uploads := blob.takeUploads()
+			require.Len(t, uploads, 1)
+			assert.Equal(t, fakeUpload{body: content[:10]}, uploads[0])
+		})
+	}
 }
 
 func TestCreateNewBlocksTruncateBlobShrunk(t *testing.T) {

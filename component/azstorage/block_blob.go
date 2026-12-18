@@ -1364,6 +1364,19 @@ func (bb *BlockBlob) GetFileBlockOffsets(name string) (*common.BlockOffsetList, 
 	return &blockList, nil
 }
 
+func (bb *BlockBlob) getWritableBlockOffsets(name string) (*common.BlockOffsetList, error) {
+	blockList, err := bb.GetFileBlockOffsets(name)
+	if err != nil {
+		return nil, err
+	}
+	if blockList.BlockIdLength < 9 {
+		err := fmt.Errorf("cannot safely modify blob %s with block IDs shorter than 9 bytes; re-upload the blob", name)
+		log.Err("BlockBlob::getWritableBlockOffsets : %v", err)
+		return nil, err
+	}
+	return blockList, nil
+}
+
 func (bb *BlockBlob) createBlock(blockIdLength, startIndex, size int64) *common.Block {
 	newBlockId := common.GetBlockID(blockIdLength)
 	newBlock := &common.Block{
@@ -1627,7 +1640,7 @@ func (bb *BlockBlob) TruncateFileUsingBlocks(options *internal.TruncateFileOptio
 		options.OldSize, options.NewSize)
 	var err error
 
-	blob, err := bb.GetFileBlockOffsets(options.Name)
+	blob, err := bb.getWritableBlockOffsets(options.Name)
 	if err != nil {
 		log.Err("BlockBlob::TruncateFileUsingBlocks : Failed to get block offsets for file %s[%v]", options.Name, err)
 		return err
@@ -1711,7 +1724,7 @@ func (bb *BlockBlob) Write(options *internal.WriteFileOptions) error {
 	// tracks the case where our offset is great than our current file size (appending only - not modifying pre-existing data)
 	var dataBuffer *[]byte
 	// when the file offset mapping is cached we don't need to make a get block list call
-	fileOffsets, err := bb.GetFileBlockOffsets(name)
+	fileOffsets, err := bb.getWritableBlockOffsets(name)
 	if err != nil {
 		return err
 	}
