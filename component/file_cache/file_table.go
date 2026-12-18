@@ -7,6 +7,7 @@ import (
 	"container/list"
 	"errors"
 	"io/fs"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -170,6 +171,18 @@ func (t *fileTable) unlock(e *fileEntry) {
 func (t *fileTable) localStale(name string) bool {
 	v, ok := t.entries.Load(name)
 	return ok && v.(*fileEntry).localStale.Load()
+}
+
+// namesIn returns the names of the files in the named directory, and in its subdirectories, that have entries.
+func (t *fileTable) namesIn(dir string) []string {
+	var names []string
+	t.entries.Range(func(key, _ any) bool {
+		if name := key.(string); strings.HasPrefix(name, dir+"/") {
+			names = append(names, name)
+		}
+		return true
+	})
+	return names
 }
 
 // deleteLocalCopy deletes the file's local copy with local.deleteFile and, once the copy is gone, forgets what

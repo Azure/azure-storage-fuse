@@ -2775,6 +2775,79 @@ func (suite *fileCacheTestSuite) TestRenameIntoUncachedDirectory() {
 	suite.Equal("before after rename", string(data))
 }
 
+// The files that are open in a directory move with it when it's renamed: closing them uploads what they wrote under
+// the new names, and doesn't bring the old directory back. Files in other directories stay where they are.
+func (suite *fileCacheTestSuite) TestWritesAfterDirRenameReachNewName() {
+	defer suite.cleanupTest()
+	fc := suite.fileCache
+	for _, dir := range []string{"dir", "dir/sub", "dir2"} {
+		suite.Require().NoError(fc.CreateDir(internal.CreateDirOptions{Name: dir, Mode: 0755}))
+	}
+
+	other, err := fc.CreateFile(internal.CreateFileOptions{Name: "dir2/log", Mode: 0644})
+	suite.Require().NoError(err)
+	h, err := fc.CreateFile(internal.CreateFileOptions{Name: "dir/sub/log", Mode: 0644})
+	suite.Require().NoError(err)
+	_, err = fc.WriteFile(&internal.WriteFileOptions{Handle: h, Data: []byte("before ")})
+	suite.Require().NoError(err)
+	suite.Require().NoError(fc.FlushFile(internal.FlushFileOptions{Handle: h}))
+	suite.Require().NoError(fc.RenameDir(internal.RenameDirOptions{Src: "dir", Dst: "renamed"}))
+	suite.Equal(1, openHandles(fc, "renamed/sub/log"))
+	suite.Equal(1, openHandles(fc, "dir2/log"))
+	suite.Require().NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: other}))
+
+	_, err = fc.WriteFile(&internal.WriteFileOptions{Handle: h, Offset: 7, Data: []byte("after rename")})
+	suite.Require().NoError(err)
+	suite.Require().NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: h}))
+
+	data, err := os.ReadFile(filepath.Join(suite.fake_storage_path, "renamed", "sub", "log"))
+	suite.Require().NoError(err)
+	suite.Equal("before after rename", string(data))
+	suite.NoDirExists(filepath.Join(suite.fake_storage_path, "dir"))
+}
+
+// parentCreatingStorage is storage that creates the parent directories of the files it uploads, as Azure Storage does.
+type parentCreatingStorage struct {
+	internal.Component
+	root string
+}
+
+func (s *parentCreatingStorage) CopyFromFile(options internal.CopyFromFileOptions) error {
+	if err := os.MkdirAll(filepath.Join(s.root, filepath.Dir(options.Name)), 0755); err != nil {
+		return err
+	}
+	return s.Component.CopyFromFile(options)
+}
+
+// When the local copy of an open file can't move with its renamed directory, it keeps its name for its open handles:
+// they upload it there, instead of losing what they wrote.
+func (suite *fileCacheTestSuite) TestOpenFileKeepsCopyWhenDirRenameCantMoveIt() {
+	defer suite.cleanupTest()
+	suite.Require().NoError(suite.fileCache.Stop())
+	suite.fileCache = newTestFileCache(&parentCreatingStorage{Component: suite.loopback, root: suite.fake_storage_path})
+	suite.Require().NoError(suite.fileCache.Start(context.Background()))
+	fc := suite.fileCache
+	suite.Require().NoError(fc.CreateDir(internal.CreateDirOptions{Name: "dir", Mode: 0755}))
+
+	h, err := fc.CreateFile(internal.CreateFileOptions{Name: "dir/log", Mode: 0644})
+	suite.Require().NoError(err)
+	_, err = fc.WriteFile(&internal.WriteFileOptions{Handle: h, Data: []byte("before ")})
+	suite.Require().NoError(err)
+	suite.Require().NoError(fc.FlushFile(internal.FlushFileOptions{Handle: h}))
+	// A file where the renamed directory goes keeps the local copy from moving there.
+	suite.Require().NoError(os.WriteFile(filepath.Join(suite.cache_path, "renamed"), nil, 0644))
+	suite.Require().NoError(fc.RenameDir(internal.RenameDirOptions{Src: "dir", Dst: "renamed"}))
+	suite.Equal(1, openHandles(fc, "dir/log"))
+
+	_, err = fc.WriteFile(&internal.WriteFileOptions{Handle: h, Offset: 7, Data: []byte("after rename")})
+	suite.Require().NoError(err)
+	suite.Require().NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: h}))
+
+	data, err := os.ReadFile(filepath.Join(suite.fake_storage_path, "dir", "log"))
+	suite.Require().NoError(err)
+	suite.Equal("before after rename", string(data))
+}
+
 // libfuse doesn't delete a file that is open, or replace it with a rename: it renames the file to a hidden name in its
 // directory, and deletes that name after the last handle closed. The handles follow the copy to the hidden name, which
 // keeps it from eviction and lets GetAttr report its size, but what they write isn't uploaded under that name.
@@ -2804,6 +2877,33 @@ func (suite *fileCacheTestSuite) TestHandleOfHiddenCopyUploadsNothing() {
 	suite.Require().NoError(err)
 	suite.Equal("uploaded", string(data), "the hidden file must not get what the handle wrote after the deletion")
 	suite.NoError(fc.DeleteFile(internal.DeleteFileOptions{Name: hidden}))
+}
+
+// When libfuse hides a file that was deleted while open, and the file's local copy can't take the hidden name, the file
+// stays deleted: its handles keep the copy open without a name, and upload nothing.
+func (suite *fileCacheTestSuite) TestHandleOfDeletedFileUploadsNothingWhenHidingFails() {
+	defer suite.cleanupTest()
+	fc := suite.fileCache
+	const hidden = ".fuse_hidden0000000200000001"
+
+	h, err := fc.CreateFile(internal.CreateFileOptions{Name: "file", Mode: 0644})
+	suite.Require().NoError(err)
+	_, err = fc.WriteFile(&internal.WriteFileOptions{Handle: h, Data: []byte("uploaded")})
+	suite.Require().NoError(err)
+	suite.Require().NoError(fc.FlushFile(internal.FlushFileOptions{Handle: h}))
+
+	// A directory with the hidden name in the cache keeps the local copy from taking it.
+	suite.Require().NoError(os.MkdirAll(filepath.Join(suite.cache_path, hidden, "x"), 0755))
+	suite.Require().NoError(fc.RenameFile(internal.RenameFileOptions{Src: "file", Dst: hidden}))
+	_, err = fc.WriteFile(&internal.WriteFileOptions{Handle: h, Offset: 8, Data: []byte(" and more")})
+	suite.Require().NoError(err)
+	suite.Require().NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: h}))
+
+	_, err = os.Stat(filepath.Join(suite.fake_storage_path, "file"))
+	suite.ErrorIs(err, fs.ErrNotExist, "the deleted file must not come back")
+	data, err := os.ReadFile(filepath.Join(suite.fake_storage_path, hidden))
+	suite.Require().NoError(err)
+	suite.Equal("uploaded", string(data))
 }
 
 // Only libfuse's own hidden names count as hidden, so that files with similar names are uploaded as usual.
