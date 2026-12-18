@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"crypto/rand"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -415,7 +416,9 @@ func (suite *utilTestSuite) TestGetUSage() {
 }
 
 func (suite *utilTestSuite) TestDirectoryCleanup() {
-	dirName := "./TestDirectoryCleanup"
+	dir := suite.T().TempDir()
+	suite.Require().NoError(os.Chmod(dir, 0700))
+	dirName := filepath.Join(dir, "cache")
 
 	// Directory does not exists
 	exists := DirectoryExists(dirName)
@@ -425,7 +428,7 @@ func (suite *utilTestSuite) TestDirectoryCleanup() {
 	suite.assert.NoError(err)
 
 	// Directory exists but is empty
-	_ = os.MkdirAll(dirName, 0777)
+	suite.Require().NoError(os.Mkdir(dirName, 0700))
 	exists = DirectoryExists(dirName)
 	suite.assert.True(exists)
 
@@ -445,9 +448,146 @@ func (suite *utilTestSuite) TestDirectoryCleanup() {
 
 	err = TempCacheCleanup(dirName)
 	suite.assert.NoError(err)
+	suite.assert.True(IsDirectoryEmpty(dirName))
 
 	_ = os.RemoveAll(dirName)
 
+}
+
+func (suite *utilTestSuite) TestExpandCachePathRejectsMalformedReferences() {
+	base := suite.T().TempDir()
+	for _, tc := range []struct {
+		name string
+		path string
+	}{
+		{"empty", base + "/${}"},
+		{"unterminated", base + "/${"},
+		{"unterminated with name", base + "/${CACHE_SUBDIR"},
+		{"empty before another component", base + "/${}/cache"},
+	} {
+		suite.Run(tc.name, func() {
+			path, err := ExpandCachePath(tc.path)
+			suite.ErrorIs(err, fs.ErrInvalid)
+			suite.Empty(path)
+		})
+	}
+}
+
+func (suite *utilTestSuite) TestExpandCachePathWithEmptyVariable() {
+	suite.T().Setenv("BLOBFUSE_EMPTY", "")
+	suite.T().Setenv("BLOBFUSE_DOT", ".")
+	base := suite.T().TempDir()
+	suite.T().Setenv("BLOBFUSE_PARENT", base+"/")
+	for _, tc := range []struct {
+		name string
+		path string
+		want string
+	}{
+		{"optional directory", base + "/${BLOBFUSE_EMPTY}/cache", filepath.Join(base, "cache")},
+		{"optional suffix", base + "/cache-$BLOBFUSE_EMPTY", filepath.Join(base, "cache-")},
+		{"expanded parent and fixed leaf", "${BLOBFUSE_PARENT}${BLOBFUSE_EMPTY}cache", filepath.Join(base, "cache")},
+		{"expanded parent and missing leaf", "${BLOBFUSE_PARENT}${BLOBFUSE_EMPTY}", ""},
+		{"missing leaf", base + "/${BLOBFUSE_EMPTY}/", ""},
+		{"missing leaf before dot", base + "/${BLOBFUSE_EMPTY}/.", ""},
+		{"missing leaf before expanded dot", base + "/${BLOBFUSE_EMPTY}/$BLOBFUSE_DOT", ""},
+		{"loss of relative anchor", "${BLOBFUSE_EMPTY}/cache", ""},
+	} {
+		suite.Run(tc.name, func() {
+			path, err := ExpandCachePath(tc.path)
+			if tc.want == "" {
+				suite.ErrorIs(err, fs.ErrInvalid)
+			} else {
+				suite.Require().NoError(err)
+			}
+			suite.Equal(tc.want, path)
+		})
+	}
+}
+
+func (suite *utilTestSuite) TestOpenCacheRootPermissions() {
+	for _, tc := range []struct {
+		name        string
+		parentMode  fs.FileMode
+		cacheMode   fs.FileMode
+		wantAllowed bool
+	}{
+		{"private cache", 0700, 0700, true},
+		{"group-readable cache", 0700, 0755, true},
+		{"group-writable cache", 0700, 0775, false},
+		{"world-writable cache", 0700, 0777, false},
+		{"group-writable parent", 0775, 0700, false},
+		{"sticky shared parent", fs.ModeSticky | 0777, 0700, true},
+		{"sticky shared cache", 0700, fs.ModeSticky | 0777, false},
+	} {
+		suite.Run(tc.name, func() {
+			parent := suite.T().TempDir()
+			cache := filepath.Join(parent, "cache")
+			suite.Require().NoError(os.Mkdir(cache, 0700))
+			suite.Require().NoError(os.Chmod(cache, tc.cacheMode))
+			suite.Require().NoError(os.Chmod(parent, tc.parentMode))
+			root, err := OpenCacheRoot(cache, false)
+			if root != nil {
+				defer root.Close()
+			}
+			if tc.wantAllowed {
+				suite.NoError(err)
+			} else {
+				suite.ErrorIs(err, fs.ErrPermission)
+			}
+		})
+	}
+}
+
+func (suite *utilTestSuite) TestCacheCleanupRetainsOriginalRoot() {
+	base := suite.T().TempDir()
+	suite.Require().NoError(os.Chmod(base, 0700))
+	cache := filepath.Join(base, "cache")
+	outside := filepath.Join(base, "outside")
+	suite.Require().NoError(os.Mkdir(cache, 0700))
+	suite.Require().NoError(os.Mkdir(outside, 0700))
+	suite.Require().NoError(os.WriteFile(filepath.Join(cache, "entry"), []byte("cache"), 0600))
+	protected := filepath.Join(outside, "entry")
+	suite.Require().NoError(os.WriteFile(protected, []byte("keep"), 0600))
+	before, err := os.Stat(protected)
+	suite.Require().NoError(err)
+
+	root, err := OpenCacheRoot(cache, false)
+	suite.Require().NoError(err)
+	defer root.Close()
+	moved := filepath.Join(base, "moved")
+	suite.Require().NoError(os.Rename(cache, moved))
+	suite.Require().NoError(os.Symlink(outside, cache))
+	suite.Error(TempCacheCleanup(cache))
+	suite.Error(TempCacheCleanup(filepath.Join(cache, "new-cache")))
+	suite.NoError(CleanCacheRoot(root))
+	suite.True(IsDirectoryEmpty(moved))
+	data, err := os.ReadFile(protected)
+	suite.Require().NoError(err)
+	suite.Equal("keep", string(data))
+	after, err := os.Stat(protected)
+	suite.Require().NoError(err)
+	suite.Equal(before.Mode(), after.Mode())
+	suite.Equal(before.ModTime(), after.ModTime())
+	beforeStat, afterStat := before.Sys().(*syscall.Stat_t), after.Sys().(*syscall.Stat_t)
+	suite.Equal(beforeStat.Uid, afterStat.Uid)
+	suite.Equal(beforeStat.Gid, afterStat.Gid)
+}
+
+func (suite *utilTestSuite) TestCacheCleanupReportsRemovalFailure() {
+	if os.Geteuid() == 0 {
+		suite.T().Skip("root can remove entries from a read-only directory")
+	}
+	dir := suite.T().TempDir()
+	suite.Require().NoError(os.Chmod(dir, 0700))
+	entry := filepath.Join(dir, "cached")
+	suite.Require().NoError(os.WriteFile(entry, []byte("keep"), 0600))
+	suite.Require().NoError(os.Chmod(dir, 0500))
+	suite.T().Cleanup(func() { suite.NoError(os.Chmod(dir, 0700)) })
+
+	suite.ErrorIs(TempCacheCleanup(dir), fs.ErrPermission)
+	data, err := os.ReadFile(entry)
+	suite.Require().NoError(err)
+	suite.Equal("keep", string(data))
 }
 
 func (suite *utilTestSuite) TestWriteToFile() {
