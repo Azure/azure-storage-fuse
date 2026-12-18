@@ -1835,7 +1835,7 @@ func (bc *BlockCache) DeleteFile(options internal.DeleteFileOptions) error {
 	files, err := filepath.Glob(localPath + "*")
 	if err == nil {
 		for _, f := range files {
-			if err := os.Remove(f); err != nil {
+			if err = os.Remove(f); err != nil {
 				break
 			}
 		}
