@@ -27,6 +27,7 @@ import (
 	"github.com/Azure/azure-storage-fuse/v2/common/config"
 	"github.com/Azure/azure-storage-fuse/v2/common/log"
 	"github.com/Azure/azure-storage-fuse/v2/internal"
+	"github.com/Azure/azure-storage-fuse/v2/internal/telemetry"
 
 	"github.com/sevlyar/go-daemon"
 	"github.com/spf13/cobra"
@@ -114,9 +115,11 @@ func (opt *mountOptions) validateWithWorkDir(skipNonEmptyMount, generatesConfigs
 			}
 		}
 	} else if !skipNonEmptyMount && !common.IsDirectoryEmpty(opt.MountPath) {
+		telemetry.Failure("mount_directory_not_empty")
 		return fmt.Errorf("mount directory is not empty")
 	}
 
+	telemetry.Stage("mount_setup")
 	if err := common.ELogLevel.Parse(opt.Logging.LogLevel); err != nil {
 		return fmt.Errorf("invalid log level [%s]", err.Error())
 	}
@@ -244,7 +247,7 @@ var mountCmd = &cobra.Command{
 	Long:       "Mounts the azure container as a filesystem",
 	SuggestFor: []string{"mnt", "mout"},
 	Args:       cobra.ExactArgs(1),
-	RunE: func(_ *cobra.Command, args []string) error {
+	RunE: func(_ *cobra.Command, args []string) (mountErr error) {
 		options.inputMountPath = args[0]
 		options.MountPath = common.ExpandPath(args[0])
 		common.MountPath = options.MountPath
@@ -272,6 +275,25 @@ var mountCmd = &cobra.Command{
 			}
 		}
 
+		mountTelemetry := beginMountTelemetry()
+		parentPID := os.Getppid()
+		loggerReady := false
+		defer func() {
+			// A failed child must notify the parent before telemetry can delay its exit.
+			if mountErr != nil && mountTelemetry != nil && daemon.WasReborn() &&
+				parentPID > 1 && os.Getppid() == parentPID {
+				fmt.Fprintln(os.Stderr, mountErr)
+				if err := syscall.Kill(parentPID, syscall.SIGUSR1); err != nil {
+					log.Debug("mount: could not notify parent of startup failure [%v]", err)
+				}
+			}
+			mountTelemetry.Close()
+			if loggerReady {
+				_ = log.Destroy()
+			}
+		}()
+		startupParameters := mountTelemetry.ReadCustomerParameters()
+
 		err := config.Unmarshal(&options)
 		if err != nil {
 			return fmt.Errorf("failed to unmarshal config [%s]", err.Error())
@@ -288,6 +310,7 @@ var mountCmd = &cobra.Command{
 		// tuning knobs onto block_cache. Runs before synthesis so it sees the
 		// user's original components list.
 		if err = normalizeDistCacheConfig(options.Components); err != nil {
+			telemetry.Failure("pipeline_config_conflict")
 			return err
 		}
 
@@ -325,6 +348,7 @@ var mountCmd = &cobra.Command{
 		}
 
 		if err = common.ValidatePipeline(options.Components); err != nil {
+			telemetry.Failure("pipeline_config_conflict")
 			// file-cache, block-cache and xload are mutually exclusive
 			log.Err("mount: invalid pipeline components [%s]", err.Error())
 			return fmt.Errorf("invalid pipeline components [%s]", err.Error())
@@ -356,10 +380,13 @@ var mountCmd = &cobra.Command{
 					config.Set("allow-other", "true")
 				} else if strings.HasPrefix(v, "attr_timeout=") {
 					config.Set("lfuse.attribute-expiration-sec", parameter[1])
+					startupParameters.RecordFuseOption("attribute-expiration-sec", parameter[1])
 				} else if strings.HasPrefix(v, "entry_timeout=") {
 					config.Set("lfuse.entry-expiration-sec", parameter[1])
+					startupParameters.RecordFuseOption("entry-expiration-sec", parameter[1])
 				} else if strings.HasPrefix(v, "negative_timeout=") {
 					config.Set("lfuse.negative-entry-expiration-sec", parameter[1])
+					startupParameters.RecordFuseOption("negative-entry-expiration-sec", parameter[1])
 				} else if isLibfuseReadOnlyOption(v) {
 					config.Set("read-only", "true")
 				} else if v == "allow_root" || v == "allow_root=true" {
@@ -392,6 +419,7 @@ var mountCmd = &cobra.Command{
 					config.Set("lfuse.direct-io", "true")
 					config.Set("direct-io", "true")
 					directIO = true
+					startupParameters.RecordFuseOption("direct-io", "true")
 				} else {
 					return errors.New(common.FuseAllowedFlags)
 				}
@@ -419,6 +447,7 @@ var mountCmd = &cobra.Command{
 			options.Logging.LogLevel = "LOG_WARNING"
 		}
 
+		telemetry.Stage("mount_path_validation")
 		err = options.validate(options.NonEmpty)
 		if err != nil {
 			return err
@@ -453,11 +482,7 @@ var mountCmd = &cobra.Command{
 			return fmt.Errorf("failed to initialize logger [%s]", err.Error())
 		}
 
-		// It's best to destroy the logger before we return to the caller, as caller may abruptly exit on error and we
-		// might lose some logs in the channel which are not yet flushed to the file in case of not destroying the logger
-		defer func() {
-			_ = log.Destroy()
-		}()
+		loggerReady = true
 
 		if !disableVersionCheck {
 			err := VersionCheck()
@@ -520,6 +545,9 @@ var mountCmd = &cobra.Command{
 
 		common.ForegroundMount = options.Foreground
 
+		telemetry.Stage("pipeline_initialization")
+		telemetryPipeline(options.Components)
+		mountTelemetry.SetCustomerParameters(options.Components, startupParameters)
 		pipeline, err = internal.NewPipeline(options.Components, !daemon.WasReborn())
 		if err != nil {
 			log.Err("mount : failed to initialize new pipeline [%v]", err)
@@ -528,6 +556,10 @@ var mountCmd = &cobra.Command{
 
 		log.Info("mount: Mounting blobfuse2 on %s", options.MountPath)
 		if !options.Foreground {
+			telemetry.Stage("daemonization")
+			if mountTelemetry != nil && !daemon.WasReborn() {
+				mountTelemetry.Detach()
+			}
 			pidFile := strings.ReplaceAll(options.MountPath, "/", "_") + ".pid"
 			pidFileName := filepath.Join(os.ExpandEnv(common.DefaultWorkDir), pidFile)
 
@@ -548,11 +580,11 @@ var mountCmd = &cobra.Command{
 			defer cancel()
 
 			// Signal handlers for parent and child to communicate success or failures in mount
-			var sigusr2 chan os.Signal
+			var startupSignal chan os.Signal
 			if !daemon.WasReborn() { // execute in parent only
-				sigusr2 = make(chan os.Signal, 1)
-				signal.Notify(sigusr2, syscall.SIGUSR2)
-				defer signal.Stop(sigusr2)
+				startupSignal = make(chan os.Signal, 2)
+				signal.Notify(startupSignal, syscall.SIGUSR1, syscall.SIGUSR2)
+				defer signal.Stop(startupSignal)
 
 			} else { // execute in child only
 				daemon.SetSigHandler(sigusrHandler(pipeline, ctx), syscall.SIGUSR1, syscall.SIGUSR2)
@@ -564,12 +596,16 @@ var mountCmd = &cobra.Command{
 		retry:
 			// If the .pid file is locked and there no blobfuse process owning it then we need to try
 			// a cleanup of the .pid file. If cleanup goes through then retry the daemonization.
+			if !daemon.WasReborn() {
+				dmnCtx.Env = telemetryDaemonEnvironment(mountTelemetry, os.Environ())
+			}
 			child, err := dmnCtx.Reborn()
 			if err != nil {
 				log.Err("mount : failed to daemonize application [%s], trying auto cleanup", err.Error())
 				rmErr := os.Remove(pidFileName)
 				if rmErr != nil {
 					log.Err("mount : auto cleanup failed [%v]", rmErr.Error())
+					mountTelemetry.HandoffFailed()
 					return fmt.Errorf("failed to daemonize application [%s]", err.Error())
 				}
 				goto retry
@@ -598,18 +634,13 @@ var mountCmd = &cobra.Command{
 				return err
 
 			} else { // execute in parent only
-
 				childDone := make(chan struct{})
 
 				go monitorChild(child.Pid, childDone)
 
-				select {
-				case <-sigusr2:
-					log.Info("mount: Child [%v] mounted successfully at %s", child.Pid, options.MountPath)
-
-				case <-childDone:
+				childFailure := func() error {
 					// Get error string from the child, stderr or child was redirected to a file
-					log.Info("mount: Child [%v] terminated from %s", child.Pid, options.MountPath)
+					log.Info("mount: Child [%v] failed to mount at %s", child.Pid, options.MountPath)
 
 					buff, err := os.ReadFile(dmnCtx.LogFileName)
 					if err != nil {
@@ -626,8 +657,26 @@ var mountCmd = &cobra.Command{
 					}
 
 					return errors.Join(err, rmErr)
+				}
 
+				select {
+				case sig := <-startupSignal:
+					if sig == syscall.SIGUSR1 {
+						return childFailure()
+					}
+					log.Info("mount: Child [%v] mounted successfully at %s", child.Pid, options.MountPath)
+				case <-childDone:
+					return childFailure()
 				case <-time.After(options.WaitForMount):
+					select {
+					case sig := <-startupSignal:
+						if sig == syscall.SIGUSR1 {
+							return childFailure()
+						}
+					case <-childDone:
+						return childFailure()
+					default:
+					}
 					log.Info("mount: Child [%v : %s] status check timeout", child.Pid, options.MountPath)
 				}
 
