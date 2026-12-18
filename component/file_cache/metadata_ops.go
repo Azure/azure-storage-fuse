@@ -202,6 +202,7 @@ func (fc *FileCache) renameLocalCopy(srcEntry, dstEntry *fileEntry) {
 	}
 
 	if err != nil {
+		renameErr := err
 		// If there was a problem in local rename then delete the destination file
 		// it might happen that dest file was already there and local rename failed
 		// so deleting local dest file ensures next open of that will get the updated file from container
@@ -213,6 +214,18 @@ func (fc *FileCache) renameLocalCopy(srcEntry, dstEntry *fileEntry) {
 		}
 
 		fc.policy.CachePurge(dst)
+
+		if len(srcEntry.handles) > 0 {
+			if !isFuseHiddenName(dst) {
+				// Deleting the source's local copy would lose what its open handles wrote and didn't upload yet, so
+				// they keep it under its name, and upload it there.
+				log.Err("FileCache::RenameFile : %s keeps its local copy for its open handles [%s]", src, renameErr.Error())
+				return
+			}
+			// libfuse hides a file that was deleted, or replaced, while it was open: what its handles write belongs
+			// to no file, so they keep the source's copy open without a name.
+			srcEntry.dropHandles()
+		}
 	} else {
 		// The local copy has the new name now, and so does what file_cache knows about it: when it was downloaded,
 		// that storage doesn't have its mode yet, and its open handles, which upload it under the new name. A pending

@@ -43,6 +43,21 @@ func TestOpenFileFollowsRename(t *testing.T) {
 		closeFile(t, f)
 		checkStored(t, m, filepath.Join("archive", "app.log.1"), "xy")
 	})
+
+	t.Run("in a renamed directory", func(t *testing.T) {
+		if err := os.MkdirAll(filepath.Join(m.dir, "logs", "app"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		writeMounted(t, m, filepath.Join("logs", "app", "app.log"), "x")
+		f := openMounted(t, m, filepath.Join("logs", "app", "app.log"), os.O_WRONLY|os.O_APPEND)
+		renameMounted(t, m, "logs", "old-logs")
+		writeTo(t, f, "y")
+		closeFile(t, f)
+		checkStored(t, m, filepath.Join("old-logs", "app", "app.log"), "xy")
+		if _, err := os.Stat(filepath.Join(m.storage, "logs")); !os.IsNotExist(err) {
+			t.Fatalf("the renamed directory is back in storage (%v)", err)
+		}
+	})
 }
 
 func TestOpenFileDeletedOrReplaced(t *testing.T) {
