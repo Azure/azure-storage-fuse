@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -544,4 +545,63 @@ func (suite *lruPolicyTestSuite) listNodes() []string {
 
 func TestLRUPolicyTestSuite(t *testing.T) {
 	suite.Run(t, new(lruPolicyTestSuite))
+}
+
+// startBenchmarkPolicy returns a started policy with files cached files, and their names.
+func startBenchmarkPolicy(b *testing.B, files int) (*lruPolicy, []string) {
+	if err := log.SetDefaultLogger("silent", common.LogConfig{Level: common.ELogLevel.LOG_DEBUG()}); err != nil {
+		b.Fatal(err)
+	}
+	p := NewLRUPolicy(cachePolicyConfig{
+		local:         &localStore{dir: b.TempDir()},
+		maxEviction:   defaultMaxEviction,
+		highThreshold: defaultMaxThreshold,
+		lowThreshold:  defaultMinThreshold,
+		files:         newFileTable(),
+	}).(*lruPolicy)
+	if err := p.StartPolicy(); err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() { _ = p.ShutdownPolicy() })
+
+	names := make([]string, files)
+	for i := range names {
+		names[i] = fmt.Sprintf("dir/file%d", i)
+		p.CacheValid(names[i])
+	}
+	return p, names
+}
+
+// BenchmarkCacheValidParallel measures the hits that reads, writes and flushes of open files make on cached files.
+func BenchmarkCacheValidParallel(b *testing.B) {
+	p, names := startBenchmarkPolicy(b, 1024)
+	var next atomic.Uint64
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		i := next.Add(1) * 7919
+		for pb.Next() {
+			p.CacheValid(names[i%uint64(len(names))])
+			i++
+		}
+	})
+}
+
+// BenchmarkOpenLookupParallel measures what OpenFile asks the policy about a cached file, under the file's lock.
+func BenchmarkOpenLookupParallel(b *testing.B) {
+	p, names := startBenchmarkPolicy(b, 1024)
+	var next atomic.Uint64
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		i := next.Add(1) * 7919
+		for pb.Next() {
+			name := names[i%uint64(len(names))]
+			entry := p.files.lock(name)
+			p.CacheValid(name)
+			if !p.IsCached(name) {
+				b.Errorf("%s isn't cached", name)
+			}
+			p.files.unlock(entry)
+			i++
+		}
+	})
 }
