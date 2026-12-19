@@ -4,10 +4,11 @@
 package azstorage
 
 import (
+	"context"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
-	"strings"
 
 	"golang.org/x/time/rate"
 
@@ -79,12 +80,9 @@ func newRateLimitingPolicy(readBytesPerSec int64, opsPerSec int64) policy.Policy
 	const windowSize = 10
 
 	if readBytesPerSec > 0 {
-		ingressBandwidthBurstSize := readBytesPerSec * int64(windowSize)
-		burst := int(ingressBandwidthBurstSize)
-		// On 32-bit systems, int is 32-bit. If bandwidthBurstSize > MaxInt, we need to clamp it.
-		// math.MaxInt is platform dependent.
-		if ingressBandwidthBurstSize > int64(math.MaxInt) {
-			burst = math.MaxInt
+		burst := math.MaxInt
+		if readBytesPerSec <= math.MaxInt/windowSize {
+			burst = int(readBytesPerSec) * windowSize
 		}
 
 		p.ingressBandwidthLimiter = rate.NewLimiter(rate.Limit(readBytesPerSec), burst)
@@ -120,40 +118,36 @@ func (p *rateLimitingPolicy) Do(req *policy.Request) (*http.Response, error) {
 		}
 	}
 
-	// Limit ingress bandwidth for blob downloads (Azure egress: data leaving Azure Storage).
-	// This policy intentionally applies only to GET requests, which represent download operations.
-	if p.ingressBandwidthLimiter != nil && req.Raw().Method == http.MethodGet {
-		// Header map keys are case-sensitive even though HTTP header names are not.
-		rangeHeader := headerValuesIgnoreCase(req.Raw().Header, X_Ms_Range)
-		if len(rangeHeader) == 0 {
-			rangeHeader = headerValuesIgnoreCase(req.Raw().Header, RangeHeader)
-		}
-
-		if len(rangeHeader) > 0 {
-			size, err := parseRangeHeader(rangeHeader[0])
-			if err == nil && size > 0 {
-				// Wait for tokens equal to size.
-				// NOTE: range size is guaranteed to be within int range by parseRangeHeader.
-				err := p.ingressBandwidthLimiter.WaitN(ctx, int(size))
-				if err != nil {
-					log.Err("RateLimitingPolicy : Bandwidth limit wait failed [%s]", err.Error())
-					return nil, err
-				}
-			} else if err != nil {
-				log.Err("RateLimitingPolicy : Failed to parse Range header %s: [%s]", rangeHeader[0], err.Error())
-				return nil, err
-			}
-		}
+	resp, err := req.Next()
+	if err != nil {
+		return resp, err
 	}
-
-	return req.Next()
+	// A full blob download returns 200 with x-ms-blob-type. Do not throttle lists or error bodies.
+	if p.ingressBandwidthLimiter != nil && req.Raw().Method == http.MethodGet && resp.Body != nil &&
+		(resp.StatusCode == http.StatusPartialContent ||
+			resp.StatusCode == http.StatusOK && resp.Header.Get("x-ms-blob-type") != "") {
+		resp.Body = &rateLimitedBody{ReadCloser: resp.Body, ctx: ctx, limiter: p.ingressBandwidthLimiter}
+	}
+	return resp, nil
 }
 
-func headerValuesIgnoreCase(header http.Header, name string) []string {
-	for key, values := range header {
-		if strings.EqualFold(key, name) {
-			return values
+type rateLimitedBody struct {
+	io.ReadCloser
+	ctx     context.Context
+	limiter *rate.Limiter
+}
+
+func (b *rateLimitedBody) Read(buf []byte) (int, error) {
+	if err := b.ctx.Err(); err != nil {
+		return 0, err
+	}
+	// Bound read-ahead, and charge only the bytes the transport actually returned.
+	n, err := b.ReadCloser.Read(buf[:min(len(buf), b.limiter.Burst(), 32*1024)])
+	if n > 0 {
+		if waitErr := b.limiter.WaitN(b.ctx, n); waitErr != nil {
+			log.Err("RateLimitingPolicy : Bandwidth limit wait failed [%s]", waitErr.Error())
+			return 0, waitErr
 		}
 	}
-	return nil
+	return n, err
 }
