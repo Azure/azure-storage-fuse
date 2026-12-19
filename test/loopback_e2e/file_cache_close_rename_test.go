@@ -195,6 +195,22 @@ func TestFileCacheStartupDiagnostics(t *testing.T) {
 	})
 }
 
+// A mount that reuses a cache directory evicts the files that an earlier mount left there, as it evicts its own.
+func TestFileCacheEvictsFilesOfEarlierMount(t *testing.T) {
+	m := mountLoopbackWithCache(t, false, true, false, "--file-cache-timeout=1")
+	cached := filepath.Join(filepath.Dir(m.dir), "cache", "cached")
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if _, err := os.Stat(cached); os.IsNotExist(err) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the earlier mount's file is still in the cache:\n%s", readOutput(m.log))
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
 func checkFileCacheStartupLogs(t *testing.T, m *loopbackMount, cleanup bool) {
 	t.Helper()
 	cache := filepath.Join(filepath.Dir(m.dir), "cache")

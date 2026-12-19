@@ -24,6 +24,9 @@ type cachePolicyConfig struct {
 
 	files *fileTable
 
+	// reuse reports that the cache directory can have files from an earlier mount, see allow-non-empty-temp.
+	reuse bool
+
 	policyTrace bool
 	statsFn     func(op, key string, val any)
 }
