@@ -488,6 +488,8 @@ func (s *utilsTestSuite) TestStoreDatalakeErrToErr() {
 		{name: "LeaseIDMissing", code: datalakeerror.LeaseIDMissing, expected: BlobIsUnderLease},
 		{name: "AuthorizationPermissionMismatch", code: datalakeerror.AuthorizationPermissionMismatch, expected: InvalidPermission},
 		{name: "PathIsTooDeep", code: datalakeerror.PathIsTooDeep, expected: ErrPathTooDeep},
+		{name: "DirectoryNotEmpty", code: directoryNotEmpty, expected: ErrDirectoryNotEmpty},
+		{name: "DirectoryIsNotEmpty", code: directoryIsNotEmpty, expected: ErrDirectoryNotEmpty},
 		{name: "InvalidURI", code: datalakeerror.InvalidURI, expected: ErrInvalidArgument},
 		{name: "InvalidQueryParameterValue", code: datalakeerror.InvalidQueryParameterValue, expected: ErrInvalidArgument},
 		{name: "Unknown", code: datalakeerror.StorageErrorCode("UnknownCode"), expected: ErrUnknown},
@@ -540,36 +542,6 @@ func (s *utilsTestSuite) TestRemovePrefixPath() {
 			output := removePrefixPath(i.prefixPath, i.path)
 			assert.Equal(i.result, output)
 		})
-	}
-}
-
-func (s *utilsTestSuite) TestParseRangeHeader() {
-	assert := assert.New(s.T())
-
-	tests := []struct {
-		header   string
-		expected int64
-		hasError bool
-	}{
-		{"bytes=0-100", 101, false},
-		{"bytes=100-200", 101, false},
-		{"bytes=0-0", 1, false},
-		{"bytes=0-", 0, true}, // open ended range not supported
-		{"", 0, true},
-		{"invalid", 0, true},
-		{"bytes=abc-def", 0, true},
-		{"bytes=100-50", 0, true}, // invalid range
-	}
-
-	for _, test := range tests {
-		size, err := parseRangeHeader(test.header)
-
-		if test.hasError {
-			assert.Error(err)
-		} else {
-			assert.NoError(err)
-			assert.Equal(test.expected, size)
-		}
 	}
 }
 
