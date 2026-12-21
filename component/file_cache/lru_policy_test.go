@@ -111,6 +111,21 @@ func (suite *lruPolicyTestSuite) TestCacheValid() {
 	suite.Equal([]string{"a", "b"}, suite.policy.files.cachedNames())
 }
 
+// CacheTouch moves a cached file to the front of the cached files, but doesn't cache a file that isn't.
+func (suite *lruPolicyTestSuite) TestCacheTouch() {
+	defer suite.cleanupTest()
+	p := suite.policy
+	for _, name := range []string{"a", "b"} {
+		p.CacheValid(name)
+	}
+	p.CacheTouch("a")
+	p.CacheTouch("uncached")
+
+	suite.Equal([]string{"a", "b"}, p.files.cachedNames())
+	_, ok := p.files.entries.Load("uncached")
+	suite.False(ok, "touching a file that isn't cached must not add an entry for it")
+}
+
 // Hits that several operations make at once on a file that isn't cached add it once.
 func (suite *lruPolicyTestSuite) TestConcurrentHitsCacheFileOnce() {
 	defer suite.cleanupTest()

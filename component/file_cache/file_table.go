@@ -260,6 +260,18 @@ func (t *fileTable) used(name string) {
 	}
 }
 
+// touch moves the named file to the front of the cached files if it's cached, and does nothing otherwise.
+func (t *fileTable) touch(name string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if v, ok := t.entries.Load(name); ok {
+		if e := v.(*fileEntry); e.cached != nil {
+			e.lastUsed = time.Now()
+			t.cached.MoveToFront(e.cached)
+		}
+	}
+}
+
 // isCached reports whether the named file is cached.
 func (t *fileTable) isCached(name string) bool {
 	t.mu.Lock()

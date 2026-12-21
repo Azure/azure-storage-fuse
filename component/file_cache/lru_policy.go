@@ -130,6 +130,12 @@ func (p *lruPolicy) CacheValid(name string) {
 	p.files.used(name)
 }
 
+// CacheTouch is CacheValid for an operation that only changes a file's metadata: it doesn't cache a file that isn't
+// cached, because deleteItem keeps a file that is cached again after its deletion was decided.
+func (p *lruPolicy) CacheTouch(name string) {
+	p.files.touch(name)
+}
+
 func (p *lruPolicy) CacheInvalidate(name string) {
 	log.Trace("lruPolicy::CacheInvalidate : %s", name)
 

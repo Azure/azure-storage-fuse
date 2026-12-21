@@ -37,6 +37,7 @@ type cachePolicy interface {
 	UpdateConfig(cachePolicyConfig) error
 
 	CacheValid(name string)      // Mark the file as hit
+	CacheTouch(name string)      // Mark the file as hit if it's cached, without caching it otherwise
 	CacheInvalidate(name string) // Invalidate the file
 	CachePurge(name string)      // Schedule the file for deletion
 
