@@ -4,6 +4,7 @@
 package file_cache
 
 import (
+	"container/list"
 	"errors"
 	"io/fs"
 	"sync"
@@ -22,7 +23,10 @@ type fileEntry struct {
 	// it.
 	localStale atomic.Bool
 
-	refs int // guarded by fileTable.mu: operations that hold or wait for mu, and setChmodPending while it runs
+	// Guarded by fileTable.mu.
+	refs     int           // operations that hold or wait for mu, and setChmodPending while it runs
+	cached   *list.Element // the entry's element in fileTable.cached; nil if the file isn't cached
+	lastUsed time.Time     // when the file was last used, while it's cached
 
 	// Guarded by mu.
 	handles      map[*openFile]struct{} // open handles of the local copy; see addHandle
@@ -94,12 +98,16 @@ func (e *fileEntry) dropHandles() {
 }
 
 // fileTable holds the entries of the files that file_cache works on, by object name. A file keeps its entry while
-// an operation holds or waits for its lock, while it has open handles, and while its local copy has a download time,
-// which refresh-sec needs, or a mode that storage doesn't have yet. unlock removes the entry when none of these holds
-// anymore.
+// an operation holds or waits for its lock, while it has open handles, while it's cached, and while its local copy
+// has a download time, which refresh-sec needs, or a mode that storage doesn't have yet. unlock removes the entry when
+// none of these holds anymore.
 type fileTable struct {
-	mu      sync.Mutex // serializes adding and removing entries and changing their refs
+	mu      sync.Mutex // serializes adding and removing entries, changing their refs, and changing the cached files
 	entries sync.Map   // object name -> *fileEntry; localStale reads it without mu
+
+	// cached lists the entries of the files that the cache policy considers cached, most recently used first, see
+	// used. The policy evicts the files at the back. Guarded by mu.
+	cached list.List
 }
 
 func newFileTable() *fileTable {
@@ -147,14 +155,11 @@ func (t *fileTable) tryLock(name string) (*fileEntry, bool) {
 // unlock releases the lock on an entry that lock or tryLock returned, and removes the entry if the file doesn't
 // need one anymore.
 func (t *fileTable) unlock(e *fileEntry) {
-	inUse := len(e.handles) > 0 || !e.downloadTime.IsZero()
 	e.localStale.Store(false)
 
 	t.mu.Lock()
 	e.refs--
-	if e.refs == 0 && !inUse && !e.chmodPending.Load() {
-		t.entries.Delete(e.name)
-	}
+	t.removeIfUnneeded(e)
 	t.mu.Unlock()
 
 	e.mu.Unlock()
@@ -229,10 +234,102 @@ func (t *fileTable) release(e *fileEntry) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	e.refs--
-	// Without references, no operation holds or waits for the entry's lock, so its fields can be read here.
-	if e.refs == 0 && len(e.handles) == 0 && e.downloadTime.IsZero() && !e.chmodPending.Load() {
+	t.removeIfUnneeded(e)
+}
+
+// removeIfUnneeded removes e from the table if no operation holds or waits for its lock, and the file doesn't need an
+// entry anymore. t.mu must be held.
+func (t *fileTable) removeIfUnneeded(e *fileEntry) {
+	// Without references, only the caller can hold the entry's lock, so its fields can be read here.
+	if e.refs == 0 && e.cached == nil && len(e.handles) == 0 && e.downloadTime.IsZero() && !e.chmodPending.Load() {
 		t.entries.Delete(e.name)
 	}
+}
+
+// used records that the named file was used: it moves the file to the front of the cached files, and adds it to them
+// if it isn't cached.
+func (t *fileTable) used(name string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	e := t.get(name)
+	e.lastUsed = time.Now()
+	if e.cached == nil {
+		e.cached = t.cached.PushFront(e)
+	} else {
+		t.cached.MoveToFront(e.cached)
+	}
+}
+
+// touch moves the named file to the front of the cached files if it's cached, and does nothing otherwise.
+func (t *fileTable) touch(name string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if v, ok := t.entries.Load(name); ok {
+		if e := v.(*fileEntry); e.cached != nil {
+			e.lastUsed = time.Now()
+			t.cached.MoveToFront(e.cached)
+		}
+	}
+}
+
+// isCached reports whether the named file is cached.
+func (t *fileTable) isCached(name string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	v, ok := t.entries.Load(name)
+	return ok && v.(*fileEntry).cached != nil
+}
+
+// uncache removes the named file from the cached files.
+func (t *fileTable) uncache(name string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if v, ok := t.entries.Load(name); ok {
+		t.removeCached(v.(*fileEntry))
+	}
+}
+
+// takeUnused removes up to limit files that weren't used since cutoff from the cached files, least recently used
+// first, and returns their names.
+func (t *fileTable) takeUnused(cutoff time.Time, limit uint32) []string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	var names []string
+	for uint32(len(names)) < limit {
+		back := t.cached.Back()
+		if back == nil {
+			break
+		}
+		e := back.Value.(*fileEntry)
+		if !e.lastUsed.Before(cutoff) {
+			break
+		}
+		t.removeCached(e)
+		names = append(names, e.name)
+	}
+	return names
+}
+
+// removeCached removes e from the cached files, and from the table if the file doesn't need an entry anymore. t.mu
+// must be held.
+func (t *fileTable) removeCached(e *fileEntry) {
+	if e.cached == nil {
+		return
+	}
+	t.cached.Remove(e.cached)
+	e.cached = nil
+	t.removeIfUnneeded(e)
+}
+
+// cachedNames returns the names of the cached files, most recently used first.
+func (t *fileTable) cachedNames() []string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	names := make([]string, 0, t.cached.Len())
+	for elem := t.cached.Front(); elem != nil; elem = elem.Next() {
+		names = append(names, elem.Value.(*fileEntry).name)
+	}
+	return names
 }
 
 // acquire returns the named file's entry with a reference for the caller.
