@@ -210,6 +210,10 @@ func (bc *BlockCache) Configure(_ bool) error {
 	if config.IsSet(compName + ".block-size-mb") {
 		bc.blockSize = uint64(conf.BlockSize * float64(_1MB))
 	}
+	if bc.blockSize == 0 {
+		log.Err("BlockCache::Configure : config error [block size must be at least one byte]")
+		return fmt.Errorf("config error in %s [block size must be at least one byte]", bc.Name())
+	}
 
 	if config.IsSet(compName + ".mem-size-mb") {
 		bc.memSize = conf.MemSize * _1MB

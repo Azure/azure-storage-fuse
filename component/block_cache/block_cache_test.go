@@ -279,6 +279,34 @@ func (suite *blockCacheTestSuite) TestInvalidMemoryLimitPrefetchCount() {
 	suite.assert.Contains(err.Error(), "[memory limit too low for configured prefetch")
 }
 
+func (suite *blockCacheTestSuite) TestConfigureBlockSize() {
+	for _, tc := range []struct {
+		name      string
+		setting   string
+		wantBytes uint64
+	}{
+		{name: "zero", setting: "block-size-mb: 0"},
+		{name: "sub-byte", setting: "block-size-mb: 0.0000001"},
+		{name: "fractional", setting: "block-size-mb: 0.5", wantBytes: _1MB / 2},
+		{name: "default", wantBytes: uint64(common.DefaultBlockSize) * _1MB},
+	} {
+		suite.Run(tc.name, func() {
+			config.ResetConfig()
+			suite.T().Cleanup(config.ResetConfig)
+			cfg := fmt.Sprintf("block_cache:\n  %s\n  mem-size-mb: 1\n  prefetch: 0\n  path: %s\n  disk-size-mb: 64\n", tc.setting, suite.T().TempDir())
+			suite.Require().NoError(config.ReadConfigFromReader(strings.NewReader(cfg)))
+			bc := NewBlockCacheComponent().(*BlockCache)
+			err := bc.Configure(true)
+			if tc.wantBytes == 0 {
+				suite.assert.ErrorContains(err, "block size must be at least one byte")
+			} else {
+				suite.Require().NoError(err)
+				suite.assert.Equal(tc.wantBytes, bc.blockSize)
+			}
+		})
+	}
+}
+
 func (suite *blockCacheTestSuite) TestNoPrefetchConfig() {
 	cfg := "read-only: true\n\nblock_cache:\n  block-size-mb: 1\n  mem-size-mb: 500\n  prefetch: 0\n  parallelism: 10\n  path: abcd\n  disk-size-mb: 100\n  disk-timeout-sec: 5"
 	tobj, err := setupPipeline(cfg)
