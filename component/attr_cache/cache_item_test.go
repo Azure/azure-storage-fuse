@@ -274,6 +274,22 @@ func (s *cacheMapTestSuite) TestDeleteDirectoryPreservesNonChildren() {
 	s.assert.True(item.isNegativeEntry())
 }
 
+func (s *cacheMapTestSuite) TestDeleteRootDirectory() {
+	lru := newTestLRU()
+	paths := []string{"", "file", "reports/file.txt"}
+	for _, path := range paths {
+		lru.cachePositiveEntry(path, makeAttr(path))
+	}
+
+	lru.deleteDirectory("", time.Now())
+
+	for _, path := range paths {
+		item, ok := lru.Peek(path)
+		s.Require().True(ok, path)
+		s.assert.True(item.isNegativeEntry(), path)
+	}
+}
+
 func (s *cacheMapTestSuite) TestDeleteDirectoryAlsoDeletesDirectoryItself() {
 	lru := newTestLRU()
 	lru.cachePositiveEntry("dir", makeAttr("dir"))

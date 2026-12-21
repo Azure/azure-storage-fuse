@@ -4,7 +4,9 @@
 package attr_cache
 
 import (
+	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unsafe"
@@ -80,11 +82,74 @@ func estimateAttrCacheEntrySize(key string, item *attrCacheItem) int64 {
 // lastOp records the Unix second of the last cache operation for the TTL sweeper's idle gate.
 type attrCacheLRU struct {
 	*cachepolicy.LRU[string, *attrCacheItem]
-	lastOp atomic.Int64
+	lastOp   atomic.Int64
+	fillMu   sync.Mutex
+	inFlight map[string]*pendingAttrLookup
+}
+
+type pendingAttrLookup struct {
+	generation uint64
+	count      uint64
 }
 
 func newAttrCacheLRU(maxSizeBytes int64) *attrCacheLRU {
-	return &attrCacheLRU{LRU: cachepolicy.NewLRU(maxSizeBytes, estimateAttrCacheEntrySize)}
+	return &attrCacheLRU{
+		LRU:      cachepolicy.NewLRU(maxSizeBytes, estimateAttrCacheEntrySize),
+		inFlight: make(map[string]*pendingAttrLookup),
+	}
+}
+
+func (l *attrCacheLRU) beginLookup(path string) uint64 {
+	l.fillMu.Lock()
+	defer l.fillMu.Unlock()
+	pending := l.inFlight[path]
+	if pending == nil {
+		pending = &pendingAttrLookup{}
+		l.inFlight[path] = pending
+	}
+	pending.count++
+	return pending.generation
+}
+
+func (l *attrCacheLRU) finishLookup(path string, generation uint64, item *attrCacheItem) {
+	l.fillMu.Lock()
+	defer l.fillMu.Unlock()
+	pending := l.inFlight[path]
+	pending.count--
+	if pending.count == 0 {
+		delete(l.inFlight, path)
+	}
+	if pending.generation != generation {
+		log.Debug("attrCacheLRU::finishLookup : skipping invalidated lookup for %s", path)
+		return
+	}
+	if item != nil && !l.Put(path, item) {
+		log.Err("attrCacheLRU::finishLookup : entry too large for cache, skipping path %s", path)
+	}
+}
+
+// The caller holds fillMu, as for invalidateDirectoryLookups.
+func (l *attrCacheLRU) invalidateLookup(path string) {
+	if pending := l.inFlight[path]; pending != nil {
+		pending.generation++
+	}
+}
+
+// directoryContains includes the directory itself; an empty path is the mount root.
+func directoryContains(path, key string) bool {
+	if path == "" || key == path {
+		return true
+	}
+	suffix, ok := strings.CutPrefix(key, path)
+	return ok && strings.HasPrefix(suffix, "/")
+}
+
+func (l *attrCacheLRU) invalidateDirectoryLookups(path string) {
+	for key, pending := range l.inFlight {
+		if directoryContains(path, key) {
+			pending.generation++
+		}
+	}
 }
 
 func (l *attrCacheLRU) touch() {
@@ -153,43 +218,61 @@ func (l *attrCacheLRU) cacheAttributes(pathList []*internal.ObjAttr) {
 
 // Marks the entry as negative
 func (l *attrCacheLRU) deletePath(path string, t time.Time) {
-	if !l.Put(internal.TruncateDirName(path), &attrCacheItem{cachedAt: t}) {
+	l.fillMu.Lock()
+	defer l.fillMu.Unlock()
+	path = internal.TruncateDirName(path)
+	l.invalidateLookup(path)
+	if !l.Put(path, &attrCacheItem{cachedAt: t}) {
 		log.Err("attrCacheLRU::deletePath : tombstone too large for cache, skipping path %s", path)
 	}
 }
 
 // Removes the entry from the cache.
 func (l *attrCacheLRU) invalidatePath(path string) {
-	l.Delete(internal.TruncateDirName(path))
+	l.fillMu.Lock()
+	defer l.fillMu.Unlock()
+	path = internal.TruncateDirName(path)
+	l.invalidateLookup(path)
+	l.Delete(path)
 }
 
 func (l *attrCacheLRU) deleteDirectory(path string, t time.Time) {
-	// Mark all the child entries as negative entries
-	prefix := internal.ExtendDirName(path)
+	l.fillMu.Lock()
+	defer l.fillMu.Unlock()
+	path = internal.TruncateDirName(path)
+	l.invalidateDirectoryLookups(path)
+
+	// Mark all affected cached entries as negative entries.
 	l.ReplaceIf(func(key string, _ *attrCacheItem) bool {
-		return strings.HasPrefix(key, prefix)
+		return directoryContains(path, key)
 	}, func(_ string) *attrCacheItem {
 		return &attrCacheItem{cachedAt: t}
 	})
 
 	// Mark the directory entry itself as a negative entry
-	l.deletePath(path, t)
+	if !l.Put(path, &attrCacheItem{cachedAt: t}) {
+		log.Err("attrCacheLRU::deleteDirectory : tombstone too large for cache, skipping path %s", path)
+	}
 }
 
 func (l *attrCacheLRU) invalidateDirectory(path string) {
-	// Invalidate all the child entries
-	l.touch()
-	prefix := internal.ExtendDirName(path)
-	l.DeleteIf(func(key string, _ *attrCacheItem) bool {
-		return strings.HasPrefix(key, prefix)
-	})
+	l.fillMu.Lock()
+	defer l.fillMu.Unlock()
+	path = internal.TruncateDirName(path)
+	l.invalidateDirectoryLookups(path)
 
-	// Invalidate directory entry itself
-	l.invalidatePath(path)
+	// Invalidate the directory and all cached descendants.
+	l.touch()
+	l.DeleteIf(func(key string, _ *attrCacheItem) bool {
+		return directoryContains(path, key)
+	})
 }
 
 func (l *attrCacheLRU) refreshEntry(path string, attr *internal.ObjAttr) {
+	l.fillMu.Lock()
+	defer l.fillMu.Unlock()
 	path = internal.TruncateDirName(path)
+	l.invalidateLookup(path)
 	if attr == nil {
 		// Src attributes unavailable — invalidate Dst so the next GetAttr refetches
 		// from the next component rather than poisoning it with a negative entry.
@@ -201,6 +284,22 @@ func (l *attrCacheLRU) refreshEntry(path string, attr *internal.ObjAttr) {
 		copied.Path = path
 		if !l.Put(path, &attrCacheItem{attr: &copied, exists: true, cachedAt: time.Now()}) {
 			log.Err("attrCacheLRU::refreshEntry : entry too large for cache, skipping path %s", path)
+		}
+	}
+
+}
+
+func (l *attrCacheLRU) updateMode(path string, mode os.FileMode) {
+	l.fillMu.Lock()
+	defer l.fillMu.Unlock()
+	path = internal.TruncateDirName(path)
+	l.invalidateLookup(path)
+	if item, ok := l.Peek(path); ok && item.exists && item.attr != nil {
+		newAttr := *item.attr
+		newAttr.Mode = mode
+		newAttr.Ctime = time.Now()
+		if !l.Put(path, &attrCacheItem{attr: &newAttr, exists: true, cachedAt: time.Now()}) {
+			log.Err("attrCacheLRU::updateMode : entry too large for cache, skipping path %s", path)
 		}
 	}
 }
