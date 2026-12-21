@@ -135,10 +135,18 @@ func (l *attrCacheLRU) invalidateLookup(path string) {
 	}
 }
 
+// directoryContains includes the directory itself; an empty path is the mount root.
+func directoryContains(path, key string) bool {
+	if path == "" || key == path {
+		return true
+	}
+	suffix, ok := strings.CutPrefix(key, path)
+	return ok && strings.HasPrefix(suffix, "/")
+}
+
 func (l *attrCacheLRU) invalidateDirectoryLookups(path string) {
-	prefix := internal.ExtendDirName(path)
 	for key, pending := range l.inFlight {
-		if path == "" || key == path || strings.HasPrefix(key, prefix) {
+		if directoryContains(path, key) {
 			pending.generation++
 		}
 	}
@@ -234,10 +242,9 @@ func (l *attrCacheLRU) deleteDirectory(path string, t time.Time) {
 	path = internal.TruncateDirName(path)
 	l.invalidateDirectoryLookups(path)
 
-	// Mark all the child entries as negative entries
-	prefix := internal.ExtendDirName(path)
+	// Mark all affected cached entries as negative entries.
 	l.ReplaceIf(func(key string, _ *attrCacheItem) bool {
-		return strings.HasPrefix(key, prefix)
+		return directoryContains(path, key)
 	}, func(_ string) *attrCacheItem {
 		return &attrCacheItem{cachedAt: t}
 	})
@@ -254,15 +261,11 @@ func (l *attrCacheLRU) invalidateDirectory(path string) {
 	path = internal.TruncateDirName(path)
 	l.invalidateDirectoryLookups(path)
 
-	// Invalidate all the child entries
+	// Invalidate the directory and all cached descendants.
 	l.touch()
-	prefix := internal.ExtendDirName(path)
 	l.DeleteIf(func(key string, _ *attrCacheItem) bool {
-		return strings.HasPrefix(key, prefix)
+		return directoryContains(path, key)
 	})
-
-	// Invalidate directory entry itself
-	l.Delete(path)
 }
 
 func (l *attrCacheLRU) refreshEntry(path string, attr *internal.ObjAttr) {

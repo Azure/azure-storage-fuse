@@ -505,6 +505,40 @@ func (suite *attrCacheTestSuite) TestRenameDir() {
 	}
 }
 
+func (suite *attrCacheTestSuite) TestSyncRootInvalidatesCachedEntries() {
+	defer suite.cleanupTest()
+	paths := []struct {
+		name string
+		err  error
+	}{
+		{name: ""},
+		{name: "cached.txt"},
+		{name: "reports/file.txt"},
+		{name: "reports/published.txt", err: syscall.ENOENT},
+	}
+	for _, path := range paths {
+		options := internal.GetAttrOptions{Name: path.name}
+		suite.mock.EXPECT().GetAttr(options).Return(getPathAttr(path.name, 11, 0644, false), path.err)
+		_, err := suite.attrCache.GetAttr(options)
+		suite.Require().ErrorIs(err, path.err)
+	}
+
+	options := internal.SyncDirOptions{}
+	suite.mock.EXPECT().SyncDir(options).Return(nil)
+	suite.Require().NoError(suite.attrCache.SyncDir(options))
+
+	for _, path := range paths {
+		options := internal.GetAttrOptions{Name: path.name}
+		suite.mock.EXPECT().GetAttr(options).Return(getPathAttr(path.name, 3, 0644, false), nil)
+		for range 2 {
+			attr, err := suite.attrCache.GetAttr(options)
+			if suite.assert.NoError(err, path.name) {
+				suite.assert.Equal(int64(3), attr.Size, path.name)
+			}
+		}
+	}
+}
+
 // Tests Create File
 func (suite *attrCacheTestSuite) TestCreateFile() {
 	defer suite.cleanupTest()
