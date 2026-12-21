@@ -4214,6 +4214,35 @@ func (suite *fileCacheTestSuite) TestEvictionForgetsPendingChmod() {
 	}, 5*time.Second, 10*time.Millisecond)
 }
 
+// An eviction pass decides to delete a file without the file's lock, and gets the lock later. A rename of another file
+// over the file meanwhile puts a new local copy at its name, and caches it: the pass must keep that copy.
+func (suite *fileCacheTestSuite) TestEvictionKeepsCopyRenamedOverIt() {
+	defer suite.cleanupTest()
+	cfg := fmt.Sprintf("file_cache:\n  path: %s\n  offload-io: true\n  timeout-sec: 3600\n\nloopbackfs:\n  path: %s",
+		suite.cache_path, suite.fake_storage_path)
+	suite.setupTestHelper(cfg)
+	fc := suite.fileCache
+	policy := fc.policy.(*lruPolicy)
+
+	cache := func(name, data string) {
+		suite.Require().NoError(os.WriteFile(filepath.Join(suite.fake_storage_path, name), []byte(data), 0644))
+		h, err := fc.OpenFile(internal.OpenFileOptions{Name: name, Flags: os.O_RDONLY, Mode: 0644})
+		suite.Require().NoError(err)
+		suite.Require().NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: h}))
+	}
+	cache("log", "old log")
+	taken := policy.files.takeUnused(later(time.Now()), defaultMaxEviction) // what a pass does first
+	suite.Require().Equal([]string{"log"}, taken)
+	cache("log.new", "new log")
+	suite.Require().NoError(fc.RenameFile(internal.RenameFileOptions{Src: "log.new", Dst: "log"}))
+
+	suite.True(policy.deleteItem("log")) // the pass gets the lock only now
+	data, err := os.ReadFile(filepath.Join(suite.cache_path, "log"))
+	suite.Require().NoError(err)
+	suite.Equal("new log", string(data))
+	suite.True(policy.IsCached("log"))
+}
+
 // With refresh-sec, opening a file that another handle is writing must not download it again: that would replace
 // the local copy, and lose what the handle wrote. A file created with create-empty-file has no download time and an
 // empty blob in storage, also when it reuses the name of a file that was downloaded and renamed.

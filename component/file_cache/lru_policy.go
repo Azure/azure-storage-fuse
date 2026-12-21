@@ -272,20 +272,19 @@ func (p *lruPolicy) evictUnused() {
 	log.Debug("lruPolicy::evictUnused : Ends")
 }
 
-// evict deletes the local copies of files that a pass took from the cached files. A file that was used again since
-// stays cached.
+// evict deletes the local copies of files that a pass took from the cached files, and retries those whose lock is
+// busy. deleteItem keeps the ones that were cached again since.
 func (p *lruPolicy) evict(names []string) {
 	for _, name := range names {
-		if p.files.isCached(name) {
-			continue
-		}
 		if !p.deleteItem(name) {
 			p.queuePurge(name)
 		}
 	}
 }
 
-// deleteItem never waits for a file lock. It returns false if the lock is busy and deletion must be retried.
+// deleteItem deletes the local copy of a file that an eviction pass or CachePurge removed from the cached files. It
+// never waits for a file lock: it returns false if the lock is busy and deletion must be retried. It keeps a file that
+// has open handles, or that was cached again since.
 func (p *lruPolicy) deleteItem(name string) bool {
 	log.Trace("lruPolicy::deleteItem : Deleting %s", name)
 
@@ -301,6 +300,13 @@ func (p *lruPolicy) deleteItem(name string) bool {
 		return false
 	}
 	defer p.files.unlock(entry)
+
+	// The file was removed from the cached files when its deletion was decided, without its lock. If it's cached again,
+	// an operation has used it since, or put a new local copy at its name, for example by renaming another file over it.
+	if p.files.isCached(name) {
+		log.Debug("lruPolicy::DeleteItem : %s was cached again, keeping it", name)
+		return true
+	}
 
 	// Check if there are any open handles to this file or not
 	if len(entry.handles) > 0 {

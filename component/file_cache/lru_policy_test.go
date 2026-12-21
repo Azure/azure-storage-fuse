@@ -442,6 +442,41 @@ func (suite *lruPolicyTestSuite) TestPassKeepsFileUsedMeanwhile() {
 	suite.Equal([]string{"used"}, suite.localCopies())
 }
 
+// When the lock of a file that a pass evicts is busy, the pass retries later. If the operation that held the lock cached
+// the file again, as a rename of another file over it does, the retry must keep the file's new local copy.
+func (suite *lruPolicyTestSuite) TestEvictionRetryKeepsFileCachedAgain() {
+	interval := purgeRetryInterval
+	defer func() { purgeRetryInterval = interval }()
+	defer suite.cleanupTest()
+	suite.cleanupTest()
+
+	purgeRetryInterval = 10 * time.Millisecond
+	suite.setupTestHelper(cachePolicyConfig{
+		local:         &localStore{dir: suite.cachePath},
+		maxEviction:   defaultMaxEviction,
+		highThreshold: defaultMaxThreshold,
+		lowThreshold:  defaultMinThreshold,
+		files:         newFileTable(),
+	})
+	suite.Require().NoError(os.MkdirAll(suite.cachePath, 0777))
+	p := suite.policy
+
+	suite.cacheFiles("file")
+	path := filepath.Join(suite.cachePath, "file") // Never's checks can run after the test returns
+	names := p.files.takeUnused(later(time.Now()), defaultMaxEviction)
+	suite.Require().Equal([]string{"file"}, names)
+	entry := p.files.lock("file") // as a rename over the file does
+	p.evict(names)
+	p.CacheValid("file")
+	p.files.unlock(entry)
+
+	suite.Never(func() bool {
+		_, err := os.Stat(path)
+		return os.IsNotExist(err)
+	}, 20*purgeRetryInterval, purgeRetryInterval, "a retry deleted the file's new local copy")
+	suite.True(p.IsCached("file"))
+}
+
 // Purges and hits of a file at once leave it cached at most once. The policy used to keep the cached files in a list
 // beside a map, which these could leave inconsistent.
 func (suite *lruPolicyTestSuite) TestConcurrentPurgesAndHits() {
