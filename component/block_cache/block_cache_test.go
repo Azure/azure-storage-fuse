@@ -1194,6 +1194,31 @@ func (suite *blockCacheTestSuite) TestDeleteAndRenameDirAndFile() {
 	suite.assert.NoError(err)
 }
 
+func (suite *blockCacheTestSuite) TestDeleteFileCacheRemoveError() {
+	tobj, err := setupPipeline("")
+	defer tobj.cleanupPipeline()
+
+	suite.assert.NoError(err)
+	suite.assert.NotNil(tobj.blockCache)
+
+	h, err := tobj.blockCache.CreateFile(internal.CreateFileOptions{Name: "a.txt", Mode: 0777})
+	suite.assert.NoError(err)
+	suite.assert.NotNil(h)
+
+	err = tobj.blockCache.ReleaseFile(internal.ReleaseFileOptions{Handle: h})
+	suite.assert.NoError(err)
+
+	nonEmptyCacheDir := filepath.Join(tobj.blockCache.tmpPath, "a.txt::0")
+	err = os.MkdirAll(nonEmptyCacheDir, 0777)
+	suite.assert.NoError(err)
+	err = os.WriteFile(filepath.Join(nonEmptyCacheDir, "child"), []byte("Hello"), 0666)
+	suite.assert.NoError(err)
+
+	err = tobj.blockCache.DeleteFile(internal.DeleteFileOptions{Name: "a.txt"})
+	suite.assert.Error(err)
+	suite.assert.ErrorIs(err, syscall.ENOTEMPTY)
+}
+
 func (suite *blockCacheTestSuite) TestTempCacheCleanup() {
 	tobj, _ := setupPipeline("")
 	defer tobj.cleanupPipeline()
