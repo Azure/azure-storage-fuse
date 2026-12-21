@@ -14,27 +14,14 @@ import (
 	"github.com/Azure/azure-storage-fuse/v2/common/log"
 )
 
-type lruNode struct {
-	next    *lruNode
-	prev    *lruNode
-	usage   int
-	deleted bool
-	name    string
-}
-
+// lruPolicy evicts cached files in the background: those that weren't used for a while, the least recently used ones
+// when the cache gets too big, and those that CachePurge asks for. The fileTable keeps the cached files in the order
+// of their last use.
 type lruPolicy struct {
-	sync.Mutex
-
 	// wait group for stopping the go-routines gracefully.
 	wg sync.WaitGroup
 
 	cachePolicyConfig
-
-	nodeMap sync.Map
-
-	head       *lruNode
-	currMarker *lruNode
-	lastMarker *lruNode
 
 	// Closed once to stop background goroutines.
 	done     chan struct{}
@@ -45,8 +32,9 @@ type lruPolicy struct {
 	purgePending map[string]struct{}
 	purgeSignal  chan struct{}
 
-	// Channel to contain files that are in use so push them up in lru list
-	validateChan chan string
+	// When the previous eviction pass ran: a pass evicts the files that weren't used since. After StartPolicy, only
+	// clearCache uses it.
+	lastPass time.Time
 
 	// Ticker to check disk usage is within the limits configured or not
 	diskUsageTicker *time.Ticker
@@ -59,9 +47,6 @@ type lruPolicy struct {
 }
 
 const (
-	// Check for file expiry in below number of seconds
-	CacheTimeoutCheckInterval = 5
-
 	// Check for disk usage in below number of minutes
 	DiskUsageCheckInterval = 1
 )
@@ -72,30 +57,11 @@ var purgeRetryInterval = 250 * time.Millisecond
 var _ cachePolicy = &lruPolicy{}
 
 func NewLRUPolicy(cfg cachePolicyConfig) cachePolicy {
-	obj := &lruPolicy{
-		cachePolicyConfig: cfg,
-		head:              nil,
-		currMarker: &lruNode{
-			name:  "__",
-			usage: -1,
-		},
-		lastMarker: &lruNode{
-			name:  "##",
-			usage: -1,
-		},
-		duPresent: false,
-	}
-
-	return obj
+	return &lruPolicy{cachePolicyConfig: cfg}
 }
 
 func (p *lruPolicy) StartPolicy() error {
 	log.Trace("lruPolicy::StartPolicy")
-	p.currMarker.prev = nil
-	p.currMarker.next = p.lastMarker
-	p.lastMarker.prev = p.currMarker
-	p.lastMarker.next = nil
-	p.head = p.currMarker
 
 	p.done = make(chan struct{})
 	p.stopOnce = sync.Once{}
@@ -104,7 +70,7 @@ func (p *lruPolicy) StartPolicy() error {
 
 	p.purgePending = make(map[string]struct{})
 	p.purgeSignal = make(chan struct{}, 1)
-	p.validateChan = make(chan string, 10000)
+	p.lastPass = time.Now()
 
 	_, err := common.GetUsage(p.local.dir)
 	if err == nil {
@@ -125,9 +91,8 @@ func (p *lruPolicy) StartPolicy() error {
 		p.cacheTimeoutTicker = time.NewTicker(time.Duration(p.cacheTimeout) * time.Second)
 	}
 
-	p.wg.Add(2)
+	p.wg.Add(1)
 	go p.clearCache()
-	go p.asyncCacheValid()
 
 	return nil
 
@@ -162,28 +127,25 @@ func (p *lruPolicy) UpdateConfig(c cachePolicyConfig) error {
 }
 
 func (p *lruPolicy) CacheValid(name string) {
-	_, found := p.nodeMap.Load(name)
-	if !found || p.validateChan == nil {
-		p.cacheValidate(name)
-		return
-	}
-	select {
-	case p.validateChan <- name:
-	case <-p.done:
-	}
+	p.files.used(name)
+}
+
+// CacheTouch is CacheValid for an operation that only changes a file's metadata: it doesn't cache a file that isn't
+// cached, because deleteItem keeps a file that is cached again after its deletion was decided.
+func (p *lruPolicy) CacheTouch(name string) {
+	p.files.touch(name)
 }
 
 func (p *lruPolicy) CacheInvalidate(name string) {
 	log.Trace("lruPolicy::CacheInvalidate : %s", name)
 
-	// We check if the file is not in the nodeMap to deal with the case
+	// We check if the file is not cached to deal with the case
 	// where timeout is 0 and there are multiple handles open to the file.
-	// When the first close comes, we will remove the entry from the map
-	// and attempt to delete the file. This deletion will fail (and be skipped)
-	// since there are other open handles. When the last close comes in, the map
-	// will be clean so we we need to try deleting the file.
-	_, found := p.nodeMap.Load(name)
-	if p.cacheTimeout == 0 || !found {
+	// When the first close comes, we will remove the file from the cached files
+	// and attempt to delete it. This deletion will fail (and be skipped)
+	// since there are other open handles. When the last close comes in, the file
+	// won't be cached so we need to try deleting it.
+	if p.cacheTimeout == 0 || !p.files.isCached(name) {
 		p.CachePurge(name)
 	}
 }
@@ -191,7 +153,7 @@ func (p *lruPolicy) CacheInvalidate(name string) {
 func (p *lruPolicy) CachePurge(name string) {
 	log.Trace("lruPolicy::CachePurge : %s", name)
 
-	p.removeNode(name)
+	p.files.uncache(name)
 	p.queuePurge(name)
 }
 
@@ -217,90 +179,13 @@ func (p *lruPolicy) takePurges() map[string]struct{} {
 }
 
 func (p *lruPolicy) IsCached(name string) bool {
-	log.Trace("lruPolicy::IsCached : %s", name)
-
-	p.Lock()
-	defer p.Unlock()
-
-	val, found := p.nodeMap.Load(name)
-	if found {
-		node := val.(*lruNode)
-		log.Debug("lruPolicy::IsCached : %s, deleted:%t", name, node.deleted)
-		if !node.deleted {
-			return true
-		}
-	}
-	log.Trace("lruPolicy::IsCached : %s, found %t", name, found)
-	return false
+	cached := p.files.isCached(name)
+	log.Trace("lruPolicy::IsCached : %s, cached %t", name, cached)
+	return cached
 }
 
 func (p *lruPolicy) Name() string {
 	return "lru"
-}
-
-// On validate name of the file was pushed on this channel so now update the LRU list
-func (p *lruPolicy) asyncCacheValid() {
-	defer p.wg.Done()
-	for {
-		select {
-		case name := <-p.validateChan:
-			p.refresh(name)
-
-		case <-p.done:
-			return
-		}
-	}
-}
-
-// refresh handles a hit that CacheValid queued for a file in the list. A file purged since then is
-// skipped, so the late hit does not add it back.
-func (p *lruPolicy) refresh(name string) {
-	if val, found := p.nodeMap.Load(name); found {
-		p.moveToFront(val.(*lruNode))
-	}
-}
-
-func (p *lruPolicy) cacheValidate(name string) {
-	val, found := p.nodeMap.Load(name)
-	if !found {
-		val, _ = p.nodeMap.LoadOrStore(name, &lruNode{name: name})
-	}
-
-	p.moveToFront(val.(*lruNode))
-}
-
-// moveToFront marks the file used and moves it to the head of the list.
-func (p *lruPolicy) moveToFront(node *lruNode) {
-	p.Lock()
-	defer p.Unlock()
-
-	// removeNode deletes the map entry before it takes the lock, so the node may have been removed
-	// since the caller looked it up.
-	if val, found := p.nodeMap.Load(node.name); !found || val != node {
-		return
-	}
-
-	node.deleted = false
-
-	if node == p.head {
-		return
-	}
-
-	if node.next != nil {
-		node.next.prev = node.prev
-	}
-
-	if node.prev != nil {
-		node.prev.next = node.next
-	}
-
-	node.prev = nil
-	node.next = p.head
-
-	p.head.prev = node
-	p.head = node
-	node.usage++
-
 }
 
 // For all other timer based activities we check the stuff here
@@ -342,9 +227,7 @@ func (p *lruPolicy) clearCache() {
 		case <-cacheTimeoutMonitor:
 			log.Trace("lruPolicy::Clear-timeout monitor")
 			// File cache timeout has hit so delete all unused files for past N seconds
-			p.updateMarker()
-			p.printNodes()
-			p.deleteExpiredNodes()
+			p.evictUnused()
 
 		case <-diskUsageMonitor:
 			// File cache timeout has not occurred so just monitor the cache usage
@@ -356,9 +239,7 @@ func (p *lruPolicy) clearCache() {
 					log.Info("lruPolicy::ClearCache : High threshold reached %f > %f", pUsage, p.highThreshold)
 
 					cleanupCount++
-					p.updateMarker()
-					p.printNodes()
-					p.deleteExpiredNodes()
+					p.evictUnused()
 
 					pUsage := getUsagePercentage(p.local.dir, p.maxSizeMB, p.statsFn)
 					if pUsage < p.lowThreshold || cleanupCount >= 3 {
@@ -378,119 +259,38 @@ func (p *lruPolicy) clearCache() {
 	}
 }
 
-func (p *lruPolicy) removeNode(name string) {
-	log.Trace("lruPolicy::removeNode : %s", name)
+// evictUnused evicts the files that weren't used since the previous pass, least recently used first, up to
+// max-eviction of them.
+func (p *lruPolicy) evictUnused() {
+	log.Debug("lruPolicy::evictUnused : Starts")
 
-	var node *lruNode = nil
+	cutoff := p.lastPass
+	p.lastPass = time.Now()
+	p.printNodes()
 
-	val, found := p.nodeMap.Load(name)
-	if !found || val == nil {
-		return
+	names := p.files.takeUnused(cutoff, p.maxEviction)
+	if uint32(len(names)) >= p.maxEviction {
+		log.Debug("lruPolicy::evictUnused : Max deletion count hit")
 	}
+	log.Debug("lruPolicy::evictUnused : List generated %d items", len(names))
+	p.evict(names)
 
-	p.nodeMap.Delete(name)
-
-	p.Lock()
-	defer p.Unlock()
-
-	node = val.(*lruNode)
-	node.deleted = true
-
-	if node == p.head {
-		p.head = node.next
-		p.head.prev = nil
-		node.next = nil
-		return
-	}
-
-	if node.next != nil {
-		node.next.prev = node.prev
-	}
-
-	if node.prev != nil {
-		node.prev.next = node.next
-	}
-	node.prev = nil
-	node.next = nil
+	log.Debug("lruPolicy::evictUnused : Ends")
 }
 
-func (p *lruPolicy) updateMarker() {
-	log.Trace("lruPolicy::updateMarker")
-
-	p.Lock()
-	node := p.lastMarker
-	if node.next != nil {
-		node.next.prev = node.prev
-	}
-
-	if node.prev != nil {
-		node.prev.next = node.next
-	}
-	node.prev = nil
-	node.next = p.head
-	p.head.prev = node
-	p.head = node
-
-	p.lastMarker = p.currMarker
-	p.currMarker = node
-
-	p.Unlock()
-}
-
-func (p *lruPolicy) deleteExpiredNodes() {
-	log.Debug("lruPolicy::deleteExpiredNodes : Starts")
-
-	if p.lastMarker.next == nil {
-		return
-	}
-
-	delItems := make([]*lruNode, 0)
-	count := uint32(0)
-
-	p.Lock()
-	node := p.lastMarker.next
-	p.lastMarker.next = nil
-
-	if node != nil {
-		node.prev = nil
-	}
-
-	for ; node != nil && count < p.maxEviction; node = node.next {
-		delItems = append(delItems, node)
-		node.deleted = true
-		count++
-	}
-
-	if count >= p.maxEviction {
-		log.Debug("lruPolicy::DeleteExpiredNodes : Max deletion count hit")
-	}
-
-	p.lastMarker.next = node
-	if node != nil {
-		node.prev = p.lastMarker
-	}
-	// Detach the evicted batch from the nodes that remain. Otherwise, removing the last evicted
-	// node below would clear the back link of the first remaining node.
-	if len(delItems) > 0 {
-		delItems[len(delItems)-1].next = nil
-	}
-	p.Unlock()
-
-	log.Debug("lruPolicy::deleteExpiredNodes : List generated %d items", count)
-
-	for _, item := range delItems {
-		if item.deleted {
-			p.removeNode(item.name)
-			if !p.deleteItem(item.name) {
-				p.queuePurge(item.name)
-			}
+// evict deletes the local copies of files that a pass took from the cached files, and retries those whose lock is
+// busy. deleteItem keeps the ones that were cached again since.
+func (p *lruPolicy) evict(names []string) {
+	for _, name := range names {
+		if !p.deleteItem(name) {
+			p.queuePurge(name)
 		}
 	}
-
-	log.Debug("lruPolicy::deleteExpiredNodes : Ends")
 }
 
-// deleteItem never waits for a file lock. It returns false if the lock is busy and deletion must be retried.
+// deleteItem deletes the local copy of a file that an eviction pass or CachePurge removed from the cached files. It
+// never waits for a file lock: it returns false if the lock is busy and deletion must be retried. It keeps a file that
+// has open handles, or that was cached again since.
 func (p *lruPolicy) deleteItem(name string) bool {
 	log.Trace("lruPolicy::deleteItem : Deleting %s", name)
 
@@ -506,6 +306,13 @@ func (p *lruPolicy) deleteItem(name string) bool {
 		return false
 	}
 	defer p.files.unlock(entry)
+
+	// The file was removed from the cached files when its deletion was decided, without its lock. If it's cached again,
+	// an operation has used it since, or put a new local copy at its name, for example by renaming another file over it.
+	if p.files.isCached(name) {
+		log.Debug("lruPolicy::DeleteItem : %s was cached again, keeping it", name)
+		return true
+	}
 
 	// Check if there are any open handles to this file or not
 	if len(entry.handles) > 0 {
@@ -531,14 +338,10 @@ func (p *lruPolicy) printNodes() {
 		return
 	}
 
-	node := p.head
-
-	var count = 0
 	log.Debug("lruPolicy::printNodes : Starts")
 
-	for ; node != nil; node = node.next {
-		log.Debug(" ==> (%d) %s", count, node.name)
-		count++
+	for count, name := range p.files.cachedNames() {
+		log.Debug(" ==> (%d) %s", count, name)
 	}
 
 	log.Debug("lruPolicy::printNodes : Ends")

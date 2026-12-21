@@ -52,7 +52,7 @@ func defaultMaxSizeBytes() int64 {
 }
 
 // AttrCache is the pipeline component that caches file/directory attributes.
-// The LRU is thread-safe; no additional locking is needed around individual operations.
+// The LRU is thread-safe; its lookup-generation guard serializes miss fills with invalidations.
 // Expired entries are rejected lazily at GetAttr time; the memory-bounded LRU evicts
 // stale entries by LRU order as new entries arrive.
 // A background sweeper goroutine reclaims memory from TTL-expired entries when the cache is idle.
@@ -450,16 +450,19 @@ func (ac *AttrCache) GetAttr(options internal.GetAttrOptions) (*internal.ObjAttr
 		}
 	}
 
-	// Cache miss: fetch from next component.
+	// An invalidation during the fetch must also prevent this result from being cached.
+	generation := ac.lru.beginLookup(truncatedPath)
 	pathAttr, err := ac.NextComponent().GetAttr(options)
 
+	var item *attrCacheItem
 	if err == nil {
-		ac.lru.cachePositiveEntry(truncatedPath, pathAttr)
+		item = &attrCacheItem{attr: pathAttr, exists: true, cachedAt: time.Now()}
 	} else if errors.Is(err, os.ErrNotExist) {
 		// Cache negative entries so repeated lookups for absent paths are cheap.
 		// errors.Is matches syscall.ENOENT, *fs.PathError wrapping ENOENT, and bare os.ErrNotExist sentinels.
-		ac.lru.cacheNegativeEntry(truncatedPath)
+		item = &attrCacheItem{cachedAt: time.Now()}
 	}
+	ac.lru.finishLookup(truncatedPath, generation, item)
 
 	return pathAttr, err
 }
@@ -496,15 +499,7 @@ func (ac *AttrCache) Chmod(options internal.ChmodOptions) error {
 	err := ac.NextComponent().Chmod(options)
 
 	if err == nil {
-		truncated := internal.TruncateDirName(options.Name)
-		if item, ok := ac.lru.Peek(truncated); ok && item.exists && item.attr != nil {
-			newAttr := *item.attr // copy the struct so the old item stays immutable
-			newAttr.Mode = options.Mode
-			newAttr.Ctime = time.Now()
-			if !ac.lru.Put(truncated, &attrCacheItem{attr: &newAttr, exists: true, cachedAt: time.Now()}) {
-				log.Err("AttrCache::Chmod : entry too large for cache, skipping path %s", truncated)
-			}
-		}
+		ac.lru.updateMode(options.Name, options.Mode)
 	}
 
 	return err

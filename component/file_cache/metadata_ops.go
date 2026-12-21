@@ -301,7 +301,7 @@ func (fc *FileCache) TruncateFile(options internal.TruncateFileOptions) error {
 	// Update the size of the file in the local cache
 	info, err := fc.local.stat(options.Name)
 	if err == nil {
-		fc.policy.CacheValid(options.Name)
+		fc.policy.CacheTouch(options.Name)
 
 		if info.Size() != options.NewSize {
 			err = fc.local.truncate(options.Name, options.NewSize)
@@ -342,7 +342,7 @@ func (fc *FileCache) Chmod(options internal.ChmodOptions) error {
 		return err
 	}
 	if cached {
-		fc.policy.CacheValid(options.Name)
+		fc.policy.CacheTouch(options.Name)
 	}
 
 	return nil
@@ -367,7 +367,7 @@ func (fc *FileCache) Chown(options internal.ChownOptions) error {
 
 	// Update the owner and group of the file in the local cache
 	if _, err = fc.local.stat(options.Name); err == nil {
-		fc.policy.CacheValid(options.Name)
+		fc.policy.CacheTouch(options.Name)
 
 		err = fc.local.chown(options.Name, options.Owner, options.Group)
 		if err != nil {
