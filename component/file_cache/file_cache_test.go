@@ -4460,6 +4460,64 @@ func (suite *fileCacheTestSuite) TestDeleteFileKeepsPendingChmodOfRemainingCopy(
 	suite.True(chmodPending(fc, "kept"), "the local copy is still there, and so is its pending chmod")
 }
 
+// Storage can return less data than the file's size that it reported, when the file shrank meanwhile. The local copy
+// then has what storage returned, without zeros up to the reported size.
+func (suite *fileCacheTestSuite) TestShortDownloadIsntPadded() {
+	mockCtrl := gomock.NewController(suite.T())
+	defer mockCtrl.Finish()
+
+	fc, mockComponent, _, cleanup := suite.setupMockFileCacheForFlush(mockCtrl)
+	defer cleanup()
+
+	const name = "file"
+	mockComponent.EXPECT().GetAttr(internal.GetAttrOptions{Name: name}).
+		Return(&internal.ObjAttr{Path: name, Name: name, Size: 8, Mode: 0644}, nil).AnyTimes()
+	mockComponent.EXPECT().CopyToFile(gomock.Any()).DoAndReturn(func(o internal.CopyToFileOptions) error {
+		_, err := o.File.WriteAt([]byte("short"), 0)
+		return err
+	})
+
+	h, err := fc.OpenFile(internal.OpenFileOptions{Name: name, Flags: os.O_RDONLY, Mode: 0644})
+	suite.Require().NoError(err)
+	defer func() { suite.NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: h})) }()
+	data := make([]byte, 16)
+	n, err := fc.ReadInBuffer(&internal.ReadInBufferOptions{Handle: h, Data: data})
+	suite.Require().NoError(err)
+	suite.Equal("short", string(data[:n]))
+}
+
+// When the local copy of a file that has to be downloaded again can't be deleted, the download replaces all of its
+// content, including what was after the end of the downloaded data. azstorage cuts the copy to the downloaded size
+// itself, but downloads nothing for an empty file.
+func (suite *fileCacheTestSuite) TestDownloadReplacesCopyThatCantBeDeleted() {
+	defer suite.cleanupTest()
+	fc := suite.fileCache // timeout-sec 0: local copies are out of date
+	for _, inStorage := range []string{"short", ""} {
+		suite.Run(fmt.Sprintf("%d bytes in storage", len(inStorage)), func() {
+			name := fmt.Sprintf("file%d", len(inStorage))
+			suite.Require().NoError(os.WriteFile(filepath.Join(suite.fake_storage_path, name), []byte(inStorage), 0644))
+			suite.Require().NoError(os.WriteFile(filepath.Join(suite.cache_path, name), []byte("much longer old content"), 0644))
+
+			// Files can't be deleted from a directory without write permission, unless the process overrides
+			// permissions.
+			suite.Require().NoError(os.Chmod(suite.cache_path, 0555))
+			defer func() { suite.NoError(os.Chmod(suite.cache_path, 0755)) }()
+			if probe, err := os.Create(filepath.Join(suite.cache_path, "probe")); err == nil {
+				_ = probe.Close()
+				suite.T().Skip("the process can write to a directory without write permission")
+			}
+
+			h, err := fc.OpenFile(internal.OpenFileOptions{Name: name, Flags: os.O_RDONLY, Mode: 0644})
+			suite.Require().NoError(err)
+			defer func() { suite.NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: h})) }()
+			data := make([]byte, 64)
+			n, err := fc.ReadInBuffer(&internal.ReadInBufferOptions{Handle: h, Data: data})
+			suite.Require().NoError(err)
+			suite.Equal(inStorage, string(data[:n]))
+		})
+	}
+}
+
 // RenameFile moves what file_cache knows about the local copy along with it: when it was downloaded, which refresh-sec
 // needs, and a pending chmod. A pending chmod of the destination stays, because a Chmod of the destination can record
 // one for the renamed copy before RenameFile moves the source's state.
