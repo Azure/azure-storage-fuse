@@ -46,12 +46,14 @@ type fileEntry struct {
 	chmodPending atomic.Bool
 }
 
-// openFile is what file_cache keeps for an open handle: the name of the file whose local copy the handle has open.
-// libfuse keeps the name that the handle was opened with in handle.Path, but the name changes when RenameFile renames
-// the copy, and the copy loses its name when DeleteFile deletes it or RenameFile replaces it. As on a local file
-// system, the handle then keeps the copy open, and what it writes goes nowhere.
+// openFile is what file_cache keeps for an open handle: the name of the file whose local copy the handle has open,
+// and the number of reads and writes through the handle. libfuse keeps the name that the handle was opened with in
+// handle.Path, but the name changes when RenameFile renames the copy, and the copy loses its name when DeleteFile
+// deletes it or RenameFile replaces it. As on a local file system, the handle then keeps the copy open, and what it
+// writes goes nowhere.
 type openFile struct {
 	name atomic.Pointer[string] // nil once the copy has no name
+	ops  atomic.Uint64          // with offload-io, libfuse can run the handle's reads and writes in parallel
 }
 
 // currentName returns the name of the file whose local copy the handle has open, or reports false when the copy has
