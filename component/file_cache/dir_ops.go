@@ -149,7 +149,8 @@ func (fc *FileCache) ReadDir(options internal.ReadDirOptions) ([]*internal.ObjAt
 
 			info, err := fc.local.stat(entryPath) // Grab local cache attributes
 			// All directory operations are guaranteed to be synced with storage so they cannot be in a case 2 or 3 state.
-			if err == nil && !info.IsDir() {
+			// An orphaned copy isn't the file's.
+			if err == nil && !info.IsDir() && !fc.files.orphaned(entryPath) {
 				idx, ok := pathToIndex[entryPath] // Grab the index of the corresponding storage attributes
 
 				if ok { // Case 3 (file in storage and in local cache) so update the relevant attributes
@@ -200,8 +201,9 @@ func (fc *FileCache) StreamDir(options internal.StreamDirOptions) ([]*internal.O
 				entryPath := filepath.Join(options.Name, entry.Name())
 
 				info, statErr := fc.local.stat(entryPath) // Grab local cache attributes
-				// Use the local file unless an operation is downloading, changing or deleting it to match storage
-				if statErr == nil && !info.IsDir() && !fc.files.localStale(entryPath) {
+				// Use the local file unless an operation is downloading, changing or deleting it to match storage, or
+				// it's orphaned
+				if statErr == nil && !info.IsDir() && !fc.files.localStale(entryPath) && !fc.files.orphaned(entryPath) {
 					if listed == nil {
 						listed = make(map[string]struct{}, len(attrs))
 						for _, attr := range attrs {
@@ -273,15 +275,15 @@ func (fc *FileCache) deleteEmptyDirs(options internal.DeleteDirOptions) (bool, e
 	}
 
 	for _, entry := range entries {
+		name := filepath.Join(options.Name, entry.Name())
 		if entry.IsDir() {
-			val, err := fc.deleteEmptyDirs(internal.DeleteDirOptions{
-				Name: filepath.Join(options.Name, entry.Name()),
-			})
+			val, err := fc.deleteEmptyDirs(internal.DeleteDirOptions{Name: name})
 			if err != nil {
 				log.Err("FileCache::deleteEmptyDirs : Unable to delete directory %s [%s]", options.Name, err.Error())
 				return val, err
 			}
-		} else {
+		} else if !fc.files.orphaned(name) || fc.deleteOrphan(name) != nil {
+			// An orphaned copy isn't a file of the directory, but the directory can't be deleted while it's there.
 			log.Err("FileCache::deleteEmptyDirs : Directory %s is not empty, contains file %s", options.Name, entry.Name())
 			return false, fmt.Errorf("unable to delete directory %s, contains file %s", options.Name, entry.Name())
 		}
