@@ -176,8 +176,8 @@ azstorage:
   use-http: true|false <use http instead of https for storage connection>
   aadendpoint: <storage account custom aad endpoint>
   subdirectory: <name of subdirectory to be mounted instead of whole container>
-  block-size-mb: <size of each block (in MB). Default - 16 MB>
-  max-concurrency: <number of parallel upload/download threads. Default - 32>
+  block-size-mb: <size of each block in MiB, up to 4000 MiB. Default - 16 MiB. Reload applies the new size to subsequent chunked transfers.>
+  max-concurrency: <number of parallel upload/download threads. Default - 32. Reload applies the new limit to subsequent parallel transfers.>
   tier: hot|cool|cold|premium|archive|none <blob-tier to be set while uploading a blob. Default - none>
   block-list-on-mount-sec: <time list api to be blocked after mount (in sec). Default - 0 sec>
   max-retries: <number of retries to attempt for any operation failure. Default - 5>

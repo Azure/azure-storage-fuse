@@ -98,16 +98,52 @@ func (s *configTestSuite) TestBlockSize() {
 	az := &AzStorage{}
 	opt := AzStorageOptions{}
 	opt.AccountName = "abcd"
+	opt.Container = "abcd"
+	opt.SaSKey = "sv=test"
 	opt.BlockSize = 10
 
 	err := ParseAndValidateConfig(az, opt)
-	assert.Error(err)
-	assert.Equal(az.stConfig.blockSize, opt.BlockSize*1024*1024)
+	s.Require().NoError(err)
+	assert.Equal(opt.BlockSize*1024*1024, az.stConfig.blockSize)
 
-	opt.BlockSize = blockblob.MaxStageBlockBytes + 1
+	// block-size-mb is in MiB, and a block can have at most 4000 MiB
+	opt.BlockSize = 4000
 	err = ParseAndValidateConfig(az, opt)
-	assert.Error(err)
-	assert.Contains(err.Error(), "block size is too large")
+	s.Require().NoError(err)
+	assert.Equal(int64(blockblob.MaxStageBlockBytes), az.stConfig.blockSize)
+
+	opt.BlockSize = 4001
+	err = ParseAndValidateConfig(az, opt)
+	assert.ErrorContains(err, "block size is too large")
+
+	opt.BlockSize = -1
+	err = ParseAndValidateConfig(az, opt)
+	assert.ErrorContains(err, "block size can not be negative")
+
+	// A config reload validates the block size as well
+	err = ParseAndReadDynamicConfig(az, AzStorageOptions{BlockSize: 4001}, true)
+	assert.ErrorContains(err, "block size is too large")
+}
+
+func TestUpdateConfigRefreshesDownloadOptions(t *testing.T) {
+	bb := &BlockBlob{}
+	require.NoError(t, bb.Configure(AzStorageConfig{
+		blockSize: 1, maxConcurrency: 2, cpkEnabled: true,
+		cpkEncryptionKey: "test-key", cpkEncryptionKeySha256: "test-key-hash",
+	}))
+	options := bb.downloadOptions.Load()
+
+	require.NoError(t, bb.UpdateConfig(AzStorageConfig{blockSize: 3, maxConcurrency: 4}))
+	updated := bb.downloadOptions.Load()
+	assert.EqualValues(t, 3, updated.BlockSize)
+	assert.EqualValues(t, 4, updated.Concurrency)
+	require.NotNil(t, updated.CPKInfo)
+	require.NotNil(t, updated.CPKInfo.EncryptionKey)
+	require.NotNil(t, updated.CPKInfo.EncryptionKeySHA256)
+	assert.Equal(t, "test-key", *updated.CPKInfo.EncryptionKey)
+	assert.Equal(t, "test-key-hash", *updated.CPKInfo.EncryptionKeySHA256)
+	// Downloads in flight keep the options that they copied
+	assert.EqualValues(t, 1, options.BlockSize)
 }
 
 func (s *configTestSuite) TestProtoType() {
