@@ -29,6 +29,7 @@ import (
 	"github.com/Azure/azure-storage-fuse/v2/internal/handlemap"
 
 	"github.com/golang/mock/gomock"
+	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
@@ -142,6 +143,23 @@ func (suite *fileCacheTestSuite) TestEmpty() {
 	suite.assert.False(suite.fileCache.createEmptyFile)
 	suite.assert.False(suite.fileCache.allowNonEmpty)
 	suite.assert.Equal(120, int(suite.fileCache.cacheTimeout))
+}
+
+// The eviction flags override the config only when they are given, so their defaults only show in the help. They must
+// be the defaults that apply without the flags.
+func (suite *fileCacheTestSuite) TestEvictionFlagDefaults() {
+	defer suite.cleanupTest()
+	// The mount command shows the flags of the components in its help, see config.AttachToFlagSet in cmd/mount.go
+	flags := pflag.NewFlagSet("mount", pflag.ContinueOnError)
+	config.AttachToFlagSet(flags)
+	policy := suite.fileCache.policy.(*lruPolicy) // SetupTest's config doesn't set the options
+	for name, value := range map[string]any{
+		"high-disk-threshold": policy.highThreshold,
+		"low-disk-threshold":  policy.lowThreshold,
+		"max-eviction":        policy.maxEviction,
+	} {
+		suite.Equal(fmt.Sprint(value), flags.Lookup(name).DefValue, name)
+	}
 }
 
 // Tests configuration of file cache
