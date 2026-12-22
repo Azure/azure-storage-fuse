@@ -322,13 +322,13 @@ func init() {
 	cacheSizeMB := config.AddUint32Flag("cache-size-mb", 0, "max size in MB that file-cache can occupy on local disk for caching")
 	config.BindPFlag(compName+".max-size-mb", cacheSizeMB)
 
-	highThreshold := config.AddUint32Flag("high-disk-threshold", 90, "percentage of cache utilization which kicks in early eviction")
+	highThreshold := config.AddUint32Flag("high-disk-threshold", defaultMaxThreshold, "percentage of cache utilization which kicks in early eviction")
 	config.BindPFlag(compName+".high-threshold", highThreshold)
 
-	lowThreshold := config.AddUint32Flag("low-disk-threshold", 80, "percentage of cache utilization which stops early eviction started by high-disk-threshold")
+	lowThreshold := config.AddUint32Flag("low-disk-threshold", defaultMinThreshold, "percentage of cache utilization which stops early eviction started by high-disk-threshold")
 	config.BindPFlag(compName+".low-threshold", lowThreshold)
 
-	maxEviction := config.AddUint32Flag("max-eviction", 0, "Number of files to be evicted from cache at once.")
+	maxEviction := config.AddUint32Flag("max-eviction", defaultMaxEviction, "Number of files to be evicted from cache at once.")
 	config.BindPFlag(compName+".max-eviction", maxEviction)
 	maxEviction.Hidden = true
 
