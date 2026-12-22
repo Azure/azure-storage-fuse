@@ -4126,7 +4126,7 @@ func TestConfigChangeRestartWarning(t *testing.T) {
 			} else {
 				assert.NotContains(t, string(data), warning)
 			}
-			assert.Equal(t, mountTimeout, fc.cacheTimeout)
+			assert.InDelta(t, mountTimeout, fc.cacheTimeout, 0)
 			assert.Equal(t, mountAllowNonEmpty, fc.allowNonEmpty)
 		})
 	}
