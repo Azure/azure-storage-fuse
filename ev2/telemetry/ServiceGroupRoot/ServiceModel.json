@@ -1,0 +1,34 @@
+{
+  "$schema": "https://ev2schema.azure.net/schemas/2020-04-01/RegionAgnosticServiceModel.json",
+  "contentVersion": "1.0.0.0",
+  "serviceMetadata": {
+    "serviceIdentifier": "",
+    "serviceGroup": "",
+    "serviceGroupSpecificationPath": "ServiceGroupSpecification.json",
+    "displayName": "BlobFuse Telemetry",
+    "environment": "Prod",
+    "tenantId": ""
+  },
+  "subscriptionProvisioning": {
+    "rolloutParametersPath": "Parameters\\SubscriptionProvisioning.RolloutParameters.json"
+  },
+  "serviceResourceGroupDefinitions": [
+    {
+      "name": "BlobFuseTelemetry",
+      "subscriptionKey": "",
+      "azureResourceGroupName": "blobfuse-telemetry-prod-rg",
+      "serviceResourceDefinitions": [
+        {
+          "name": "BlobFuseTelemetryResources",
+          "composedOf": {
+            "arm": {
+              "templatePath": "Templates\\BlobFuseTelemetry.Template.json",
+              "parametersPath": "Parameters\\BlobFuseTelemetry.Parameters.json",
+              "deploymentLevel": "ResourceGroup"
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,8 @@
+{
+  "$schema": "https://ev2schema.azure.net/schemas/2023-06-01/ServiceGroupSpecification.json",
+  "contentVersion": "1.0.0.0",
+  "name": "",
+  "description": "BlobFuse client telemetry backend",
+  "ownerGroupContactEmail": "",
+  "servicePresence": ["eastus"]
+}

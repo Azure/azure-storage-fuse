@@ -1,0 +1,77 @@
+trigger: none
+pr: none
+
+parameters:
+  - name: validateOnly
+    displayName: 'Validate only (no Azure resource changes)'
+    type: boolean
+    default: true
+  - name: serviceTreeId
+    type: string
+    default: ''
+  - name: region
+    type: string
+    default: eastus
+
+resources:
+  repositories:
+    - repository: 1esPipelines
+      type: git
+      name: 1ESPipelineTemplates/1ESPipelineTemplates
+      ref: refs/tags/release
+
+extends:
+  template: v1/1ES.Official.PipelineTemplate.yml@1esPipelines
+  parameters:
+    serviceTreeId: ${{ parameters.serviceTreeId }}
+    pool:
+      name: blobfuse2-pool
+      image: windows2022-1espt
+      os: windows
+    sdl:
+      sourceAnalysisPool:
+        name: blobfuse2-pool
+        image: windows2022-1espt
+        os: windows
+    stages:
+      - stage: Build_Ev2_Artifacts
+        jobs:
+          - job: Package
+            templateContext:
+              outputs:
+                - output: pipelineArtifact
+                  targetPath: $(Build.ArtifactStagingDirectory)/ev2
+                  artifactName: blobfuse-telemetry-ev2
+            steps:
+              - pwsh: |
+                  ./ev2/telemetry/package.ps1 `
+                    -OutputDirectory "$(Build.ArtifactStagingDirectory)/ev2" `
+                    -Version "$(Build.BuildNumber)" `
+                    -ServiceTreeId $env:SERVICE_TREE_ID `
+                    -Region $env:ROLLOUT_REGION
+                displayName: 'Compile Bicep and package Ev2 artifacts'
+                env:
+                  SERVICE_TREE_ID: ${{ parameters.serviceTreeId }}
+                  ROLLOUT_REGION: ${{ parameters.region }}
+      - stage: PROD_Managed_SDP
+        dependsOn: Build_Ev2_Artifacts
+        templateContext:
+          cloud: Public
+          isProduction: true
+          approval:
+            workflow: approvalService
+        jobs:
+          - job: PROD_Managed_SDP
+            templateContext:
+              type: releaseJob
+              workflow: ev2-ra
+              inputs:
+                - input: pipelineArtifact
+                  artifactName: blobfuse-telemetry-ev2
+              ev2:
+                serviceRootPath: ServiceGroupRoot
+                rolloutSpecPath: RolloutSpec.json
+                stageMapName: Microsoft.Azure.SDP.Standard
+                select: regions(${{ parameters.region }})
+                skipRegistrationIfExists: true
+                validateOnly: ${{ parameters.validateOnly }}

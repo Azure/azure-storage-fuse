@@ -90,6 +90,15 @@ parameters:
     type: boolean
     default: true
 
+  - name: telemetryInfrastructureAction
+    displayName: 'Test telemetry infrastructure action (manual runs only)'
+    type: string
+    default: None
+    values:
+      - None
+      - Preview
+      - Apply
+
 stages:
 
   - ${{ if eq(parameters.base_test, true) }}:
@@ -1505,3 +1514,8 @@ stages:
               parameters:
                 unmount: true
                 delete_containers: true
+
+  - ${{ if ne(parameters.telemetryInfrastructureAction, 'None') }}:
+    - template: azure-pipeline-templates/telemetry-test-infrastructure.yml
+      parameters:
+        action: ${{ parameters.telemetryInfrastructureAction }}

@@ -1,0 +1,21 @@
+{
+  "$schema": "https://ev2schema.azure.net/schemas/2020-04-01/RegionAgnosticRolloutSpecification.json",
+  "contentVersion": "1.0.0.0",
+  "rolloutMetadata": {
+    "serviceModelPath": "ServiceModel.json",
+    "name": "BlobFuse Telemetry PROD infrastructure",
+    "buildSource": {
+      "parameters": {
+        "versionFile": "version.txt"
+      }
+    }
+  },
+  "orchestratedSteps": [
+    {
+      "name": "DeployBlobFuseTelemetry",
+      "targetType": "ServiceResourceDefinition",
+      "targetName": "BlobFuseTelemetryResources",
+      "actions": ["deploy"]
+    }
+  ]
+}

@@ -1,0 +1,49 @@
+parameters:
+  - name: action
+    type: string
+
+stages:
+  - stage: TestTelemetryInfrastructure
+    displayName: 'Test telemetry infrastructure'
+    dependsOn: []
+    condition: and(succeeded(), eq(variables['Build.Reason'], 'Manual'))
+    jobs:
+      - job: WorkspaceSettings
+        pool:
+          name: blobfuse-ubuntu-pool
+          demands:
+            - ImageOverride -equals blobfuse-ubuntu22
+        steps:
+          - checkout: none
+          - task: AzureCLI@2
+            displayName: 'Preview or update test workspace daily cap and retention'
+            inputs:
+              azureSubscription: 'blobfuse-telemetry-test-wif'
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: |
+                set -euo pipefail
+                if [[ ! "$TEST_SUBSCRIPTION_ID" =~ ^[[:xdigit:]]{8}(-[[:xdigit:]]{4}){3}-[[:xdigit:]]{12}$ ]]; then
+                  echo "Set TelemetryTestSubscriptionId to the approved test subscription." >&2
+                  exit 1
+                fi
+
+                workspace_args=(--resource-group blobfuse-telemetry-test-rg
+                  --workspace-name blobfuse-telemetry-test-law --subscription "$TEST_SUBSCRIPTION_ID")
+                settings_query='{dailyCapGb:workspaceCapping.dailyQuotaGb,retentionDays:retentionInDays}'
+                echo "Current test workspace settings:"
+                az monitor log-analytics workspace show "${workspace_args[@]}" \
+                  --query "$settings_query"
+                echo "Desired test workspace settings: $DAILY_CAP_GB GB/day, $RETENTION_DAYS days retention"
+                if [[ "$ACTION" == Apply ]]; then
+                  az monitor log-analytics workspace update "${workspace_args[@]}" \
+                    --quota "$DAILY_CAP_GB" --retention-time "$RETENTION_DAYS" --output none
+                  echo "Updated test workspace settings:"
+                  az monitor log-analytics workspace show "${workspace_args[@]}" \
+                    --query "$settings_query"
+                fi
+            env:
+              ACTION: ${{ parameters.action }}
+              DAILY_CAP_GB: '0.1'
+              RETENTION_DAYS: '90'
+              TEST_SUBSCRIPTION_ID: $(TelemetryTestSubscriptionId)
