@@ -47,6 +47,8 @@ type FileCache struct {
 	hardLimit         bool
 	diskHighWaterMark float64
 
+	options FileCacheOptions // the file_cache section of the config at mount, which OnConfigChange compares with
+
 	lazyWrite    bool
 	fileCloseOpt sync.WaitGroup
 	bgWG         sync.WaitGroup

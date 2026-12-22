@@ -94,6 +94,7 @@ func (fc *FileCache) Configure(_ bool) error {
 		log.Err("FileCache: config error [invalid config attributes]")
 		return fmt.Errorf("config error in %s [%s]", fc.Name(), err.Error())
 	}
+	fc.options = conf
 
 	fc.createEmptyFile = conf.CreateEmptyFile
 	if config.IsSet(compName + ".file-cache-timeout-in-seconds") {
@@ -238,28 +239,13 @@ func (fc *FileCache) Configure(_ bool) error {
 	return nil
 }
 
-// OnConfigChange : If component has registered, on config file change this method is called
+// OnConfigChange logs when the config changes file_cache settings, which can't be applied safely at runtime: file
+// operations and the eviction worker read them without locks. The config also changes, or is reloaded, for other
+// components, for example for a new log level.
 func (fc *FileCache) OnConfigChange() {
-	log.Trace("FileCache::OnConfigChange : %s", fc.Name())
-
 	conf := FileCacheOptions{}
-	err := config.UnmarshalKey(compName, &conf)
-	if err != nil {
-		log.Err("FileCache: config error [invalid config attributes]")
-		return
-	}
-
-	fc.createEmptyFile = conf.CreateEmptyFile
-	fc.cacheTimeout = float64(conf.Timeout)
-	fc.policyTrace = conf.EnablePolicyTrace
-	fc.offloadIO = conf.OffloadIO
-	if conf.MaxSizeMB > 0 {
-		fc.maxCacheSizeMB = conf.MaxSizeMB
-	}
-	fc.syncToFlush = conf.SyncToFlush
-	fc.syncToDelete = !conf.SyncNoOp
-	if fc.policy != nil {
-		_ = fc.policy.UpdateConfig(fc.GetPolicyConfig(conf))
+	if err := config.UnmarshalKey(compName, &conf); err != nil || conf != fc.options {
+		log.Warn("FileCache::OnConfigChange : config change detected but not applied; restart required to apply new file_cache settings")
 	}
 }
 
