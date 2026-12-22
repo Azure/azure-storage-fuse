@@ -4352,6 +4352,29 @@ func (suite *fileCacheTestSuite) TestChmodDoesntCancelPurge() {
 	suite.False(fc.policy.IsCached(name))
 }
 
+// A flush, read or write refreshes the file through the handle's name, which it reads without the file's lock, so
+// the refresh can reach the policy after a rename or a delete purged the name. It must not cache the name again: the
+// purge would then keep the local copy, and with timeout-sec 0 nothing would delete it.
+func (suite *fileCacheTestSuite) TestStaleRefreshDoesntCancelPurge() {
+	defer suite.cleanupTest()
+	fc := suite.fileCache // the suite's default configuration has timeout-sec 0
+	const name = "file"
+	path := filepath.Join(suite.cache_path, name)
+	suite.Require().NoError(os.WriteFile(path, []byte("data"), 0644))
+
+	entry := fc.files.lock(name) // as RenameFile holds it when it purges the name
+	fc.policy.CachePurge(name)
+	stale := handlemap.NewHandle(name) // a handle whose name the rename hasn't changed yet
+	suite.Require().NoError(fc.FlushFile(internal.FlushFileOptions{Handle: stale}))
+	fc.files.unlock(entry)
+
+	suite.Eventually(func() bool {
+		_, err := os.Stat(path)
+		return os.IsNotExist(err)
+	}, 5*time.Second, 10*time.Millisecond, "the purge kept the local copy")
+	suite.False(fc.policy.IsCached(name))
+}
+
 // With refresh-sec, opening a file that another handle is writing must not download it again: that would replace
 // the local copy, and lose what the handle wrote. A file created with create-empty-file has no download time and an
 // empty blob in storage, also when it reuses the name of a file that was downloaded and renamed.

@@ -371,10 +371,13 @@ func openFileOf(handle *handlemap.Handle) *openFile {
 	return of
 }
 
-// cacheValid marks the local copy that a handle has open as recently used, unless the copy has no name anymore.
+// cacheValid marks the local copy that a handle has open as recently used, unless the copy has no name anymore. It
+// doesn't cache a file that isn't cached: the handle's name can be out of date when the policy gets it, if a rename or
+// a delete purged the name meanwhile, and caching the name again would keep the purge from deleting its copy, see
+// lruPolicy.deleteItem. An open file is cached anyway, because eviction caches a file with handles again.
 func (fc *FileCache) cacheValid(handle *handlemap.Handle) {
 	if name, ok := openFileOf(handle).currentName(); ok {
-		fc.policy.CacheValid(name)
+		fc.policy.CacheTouch(name)
 	}
 }
 
