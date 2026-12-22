@@ -301,11 +301,11 @@ func (fc *FileCache) deleteEmptyDirs(options internal.DeleteDirOptions) (bool, e
 }
 
 // renameOpenFile gives the local copy of a file that storage renamed with its directory the file's new name, with its
-// open handles, if it has any.
+// open handles, if it has any, or changes that storage doesn't have.
 func (fc *FileCache) renameOpenFile(src, dst string) {
 	srcEntry := fc.files.lock(src)
 	defer fc.files.unlock(srcEntry)
-	if len(srcEntry.handles) == 0 {
+	if len(srcEntry.handles) == 0 && !srcEntry.unsaved.Load() {
 		return
 	}
 
@@ -335,8 +335,8 @@ func (fc *FileCache) RenameDir(options internal.RenameDirOptions) error {
 		return err
 	}
 
-	// The open files in the directory move with it, so that their handles upload them under the new names.
-	// Invalidating the directory deletes the local copies of the others.
+	// The open files in the directory, and those with changes that storage doesn't have, move with it, so that they are
+	// uploaded under the new names. Invalidating the directory deletes the local copies of the others.
 	for _, name := range fc.files.namesIn(options.Src) {
 		fc.renameOpenFile(name, options.Dst+strings.TrimPrefix(name, options.Src))
 	}

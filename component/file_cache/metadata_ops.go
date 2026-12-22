@@ -64,6 +64,9 @@ func (fc *FileCache) DeleteFile(options internal.DeleteFileOptions) error {
 	entry.localStale.Store(true) // storage deletes the file before the local copy is deleted
 
 	err := fc.NextComponent().DeleteFile(options)
+	if errors.Is(err, fs.ErrNotExist) && entry.unsaved.Load() {
+		err = nil // only the local copy has the file, because its upload failed
+	}
 	_, err = fc.validateStorageError(options.Name, err, "DeleteFile", false)
 	if err != nil {
 		log.Err("FileCache::DeleteFile : error  %s [%s]", options.Name, err.Error())
@@ -195,6 +198,9 @@ func (fc *FileCache) RenameFile(options internal.RenameFileOptions) error {
 	}
 
 	err := fc.NextComponent().RenameFile(options)
+	if errors.Is(err, fs.ErrNotExist) && srcEntry.unsaved.Load() {
+		err = nil // only the local copy has the file, because its upload failed
+	}
 	_, err = fc.validateStorageError(options.Src, err, "RenameFile", false)
 	if err != nil {
 		log.Err("FileCache::RenameFile : %s failed to rename file [%s]", options.Src, err.Error())
@@ -244,16 +250,20 @@ func (fc *FileCache) renameLocalCopy(srcEntry, dstEntry *fileEntry) {
 				srcEntry.loseHandles()
 			}
 		}
+		if srcEntry.unsaved.Load() {
+			log.Err("FileCache::RenameFile : changes of %s that weren't uploaded are lost [%s]", src, renameErr.Error())
+		}
 	} else {
 		// The local copy has the new name now, and so does what file_cache knows about it: when it was downloaded,
-		// that storage doesn't have its mode yet, and its open handles, which upload it under the new name. A pending
-		// chmod of the destination stays, because a Chmod of the destination can record one for the renamed copy
-		// before this runs. The handles of the destination's copy, which the rename replaced, keep that copy open
-		// without a name.
+		// that storage doesn't have its mode or its changes yet, and its open handles, which upload it under the new
+		// name. A pending chmod of the destination stays, because a Chmod of the destination can record one for the
+		// renamed copy before this runs. The handles of the destination's copy, which the rename replaced, keep that
+		// copy open without a name.
 		dstEntry.downloadTime = srcEntry.downloadTime
 		if srcEntry.chmodPending.Load() {
 			dstEntry.chmodPending.Store(true)
 		}
+		dstEntry.unsaved.Store(srcEntry.unsaved.Load())
 		dstEntry.orphaned.Store(false) // the rename replaced an orphaned copy, which its handles keep open
 		dstEntry.dropHandles()
 		dstEntry.moveHandles(srcEntry)

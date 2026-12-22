@@ -40,7 +40,11 @@ func (s *localStore) readDir(name string) ([]fs.DirEntry, error) {
 
 // walk is filepath.WalkDir for the named directory, except that fn gets object names instead of paths.
 func (s *localStore) walk(name string, fn fs.WalkDirFunc) error {
-	return filepath.WalkDir(s.path(name), func(path string, d fs.DirEntry, err error) error {
+	root := s.path(name)
+	if name == "" {
+		root += string(filepath.Separator) // so that WalkDir follows a cache directory that is a symlink
+	}
+	return filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		rel, relErr := filepath.Rel(s.dir, path)
 		if relErr != nil {
 			return relErr
