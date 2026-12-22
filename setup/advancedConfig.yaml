@@ -187,7 +187,7 @@ azstorage:
   http-proxy: ip-address:port <http proxy to be used for connection>
   https-proxy: ip-address:port <https proxy to be used for connection>
   fail-unsupported-op: true|false <for block blob account return failure for unsupported operations like chmod and chown>
-  auth-resource: <resource string to be used during OAuth token retrieval>
+  auth-resource: <OAuth resource URL or scope ending in /.default for MSI and SPN token requests, e.g. https://storage.azure.com/.default>
   update-md5: true|false <set md5 sum on upload. Impacts performance. works only when file-cache component is part of the pipeline>
   validate-md5: true|false <validate md5 on download. Impacts performance. works only when file-cache component is part of the pipeline>
   disable-compression: true|false <deprecated: transport-layer decompression is always disabled to preserve byte-range integrity; false is ignored. Default - true>
