@@ -274,6 +274,21 @@ func (fc *FileCache) download(entry *fileEntry, options internal.OpenFileOptions
 		}
 	}
 
+	// The old copy is still there if it couldn't be deleted: cut off what it has after the downloaded data, all of it
+	// if the file is empty. Only shorten the copy: storage can return less than the file's size that it reported, when
+	// the file shrank meanwhile, and lengthening the copy would add zeros. And not before the download, so that a
+	// download that fails before writing anything leaves the old copy as it was, out of date.
+	if info, err := f.Stat(); err == nil && info.Size() > fileSize {
+		if err := f.Truncate(fileSize); err != nil {
+			log.Err("FileCache::OpenFile : error truncating file %s [%s]", options.Name, err.Error())
+			_ = f.Close()
+			if err2 := fc.files.deleteLocalCopy(entry, fc.local); err2 != nil {
+				log.Err("FileCache::OpenFile : Failed to remove file %s [%s]", options.Name, err2.Error())
+			}
+			return err
+		}
+	}
+
 	// Update the last download time of this file
 	entry.downloadTime = time.Now()
 
@@ -356,10 +371,13 @@ func openFileOf(handle *handlemap.Handle) *openFile {
 	return of
 }
 
-// cacheValid marks the local copy that a handle has open as recently used, unless the copy has no name anymore.
+// cacheValid marks the local copy that a handle has open as recently used, unless the copy has no name anymore. It
+// doesn't cache a file that isn't cached: the handle's name can be out of date when the policy gets it, if a rename or
+// a delete purged the name meanwhile, and caching the name again would keep the purge from deleting its copy, see
+// lruPolicy.deleteItem. An open file is cached anyway, because eviction caches a file with handles again.
 func (fc *FileCache) cacheValid(handle *handlemap.Handle) {
 	if name, ok := openFileOf(handle).currentName(); ok {
-		fc.policy.CacheValid(name)
+		fc.policy.CacheTouch(name)
 	}
 }
 
