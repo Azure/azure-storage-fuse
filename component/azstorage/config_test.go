@@ -17,6 +17,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
+	"gopkg.in/yaml.v3"
 )
 
 type configTestSuite struct {
@@ -108,6 +109,17 @@ func (s *configTestSuite) TestBlockSize() {
 	err = ParseAndValidateConfig(az, opt)
 	assert.Error(err)
 	assert.Contains(err.Error(), "block size is too large")
+}
+
+func (s *configTestSuite) TestUserAssertionYAMLRoundTrip() {
+	defer config.ResetConfig()
+	data, err := yaml.Marshal(map[string]AzStorageOptions{compName: {UserAssertion: "test-assertion"}})
+	s.Require().NoError(err)
+	s.Require().NoError(config.ReadConfigFromReader(strings.NewReader(string(data))))
+
+	var opt AzStorageOptions
+	s.Require().NoError(config.UnmarshalKey(compName, &opt))
+	s.Equal("test-assertion", opt.UserAssertion)
 }
 
 func (s *configTestSuite) TestProtoType() {
