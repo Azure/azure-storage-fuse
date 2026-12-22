@@ -51,6 +51,12 @@ type fileEntry struct {
 	// open. No other file may use it: the name counts as having no local copy until deleteLocalCopy deletes it.
 	// Changed under mu, read without it.
 	orphaned atomic.Bool
+
+	// unsaved reports that the local copy has changes that storage doesn't have, because the upload failed when the
+	// last handle that wrote them closed. The copy is kept until an upload succeeds: eviction skips it, OpenFile doesn't
+	// download the file over it, and the next handle that can write uploads it when it closes. Changed under mu, read
+	// without it.
+	unsaved atomic.Bool
 }
 
 // openFile is what file_cache keeps for an open handle: the name of the file whose local copy the handle has open.
@@ -118,8 +124,8 @@ func (e *fileEntry) loseHandles() {
 
 // fileTable holds the entries of the files that file_cache works on, by object name. A file keeps its entry while
 // an operation holds or waits for its lock, while it has open handles, while it's cached, while its local copy
-// has a download time, which refresh-sec needs, or a mode that storage doesn't have yet, and while its name has an
-// orphaned copy. unlock removes the entry when none of these holds anymore.
+// has a download time, which refresh-sec needs, a mode or changes that storage doesn't have yet, and while its name
+// has an orphaned copy. unlock removes the entry when none of these holds anymore.
 type fileTable struct {
 	mu      sync.Mutex // serializes adding and removing entries, changing their refs, and changing the cached files
 	entries sync.Map   // object name -> *fileEntry; localStale reads it without mu
@@ -191,6 +197,19 @@ func (t *fileTable) localStale(name string) bool {
 	return ok && v.(*fileEntry).localStale.Load()
 }
 
+// unsavedNames returns the names of the files whose local copies have changes that storage doesn't have, see
+// fileEntry.unsaved.
+func (t *fileTable) unsavedNames() []string {
+	var names []string
+	t.entries.Range(func(key, v any) bool {
+		if v.(*fileEntry).unsaved.Load() {
+			names = append(names, key.(string))
+		}
+		return true
+	})
+	return names
+}
+
 // orphaned reports whether the named file's local copy is the copy of a file that was renamed, see
 // fileEntry.orphaned, so that the name has no local copy of its own.
 func (t *fileTable) orphaned(name string) bool {
@@ -211,7 +230,8 @@ func (t *fileTable) namesIn(dir string) []string {
 }
 
 // deleteLocalCopy deletes the file's local copy with local.deleteFile and, once the copy is gone, forgets what
-// file_cache knew about it: when it was downloaded, that storage doesn't have its mode yet, and that it was orphaned.
+// file_cache knew about it: when it was downloaded, that storage doesn't have its mode or its changes yet, and that it
+// was orphaned.
 // It marks the copy stale first, so that GetAttr, ReadDir and StreamDir don't use a copy that is being deleted. The
 // caller must hold the entry's lock.
 func (t *fileTable) deleteLocalCopy(e *fileEntry, local *localStore) error {
@@ -223,6 +243,7 @@ func (t *fileTable) deleteLocalCopy(e *fileEntry, local *localStore) error {
 		e.downloadTime = time.Time{}
 		e.chmodPending.Store(false)
 		e.orphaned.Store(false)
+		e.unsaved.Store(false)
 	}
 	return err
 }
@@ -281,7 +302,7 @@ func (t *fileTable) release(e *fileEntry) {
 func (t *fileTable) removeIfUnneeded(e *fileEntry) {
 	// Without references, only the caller can hold the entry's lock, so its fields can be read here.
 	if e.refs == 0 && e.cached == nil && len(e.handles) == 0 && e.downloadTime.IsZero() && !e.chmodPending.Load() &&
-		!e.orphaned.Load() {
+		!e.orphaned.Load() && !e.unsaved.Load() {
 		t.entries.Delete(e.name)
 	}
 }

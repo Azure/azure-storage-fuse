@@ -236,7 +236,7 @@ func (suite *fileCacheTestSuite) TestStartupLogging() {
 					assert.NoError(t, log.SetDefaultLogger("silent", common.LogConfig{}))
 				}()
 
-				fc := &FileCache{}
+				fc := NewFileCacheComponent().(*FileCache)
 				require.NoError(t, fc.Configure(true))
 				if tc.missing {
 					require.NoError(t, os.Remove(cachePath))
@@ -2231,7 +2231,8 @@ func (suite *fileCacheTestSuite) TestReleaseFileUploadFailureFreesHandle() {
 
 	name := "release_upload_failure.mp3"
 	handle := suite.createFileForFlush(fc, name)
-	mockComponent.EXPECT().CopyFromFile(gomock.Any()).Return(syscall.EIO)
+	// The upload fails at close, and again when the file cache stops and retries it.
+	mockComponent.EXPECT().CopyFromFile(gomock.Any()).Return(syscall.EIO).Times(2)
 
 	err := fc.ReleaseFile(internal.ReleaseFileOptions{Handle: handle})
 	suite.assert.Equal(syscall.EIO, err)
@@ -5095,6 +5096,269 @@ func (suite *fileCacheTestSuite) TestLocalCopyStaleWhileStorageChanges() {
 			}
 		})
 	}
+}
+
+// failingUploads is storage whose uploads fail while fail is set. It counts the uploads.
+type failingUploads struct {
+	internal.Component
+	fail    atomic.Bool
+	uploads atomic.Int32
+}
+
+func (s *failingUploads) CopyFromFile(options internal.CopyFromFileOptions) error {
+	s.uploads.Add(1)
+	if s.fail.Load() {
+		return syscall.EIO
+	}
+	return s.Component.CopyFromFile(options)
+}
+
+// setupFailingUploads restarts the file cache, with the configuration that the suite last set up, over storage whose
+// uploads fail while the returned storage's fail is set.
+func (suite *fileCacheTestSuite) setupFailingUploads() *failingUploads {
+	suite.Require().NoError(suite.fileCache.Stop())
+	storage := &failingUploads{Component: suite.loopback}
+	suite.fileCache = newTestFileCache(storage)
+	suite.Require().NoError(suite.fileCache.Start(context.Background()))
+	return storage
+}
+
+// writeAndClose opens the file for writing, writes data at its start and closes it. It returns ReleaseFile's error.
+func (suite *fileCacheTestSuite) writeAndClose(name, data string) error {
+	h, err := suite.fileCache.OpenFile(internal.OpenFileOptions{Name: name, Flags: os.O_RDWR | os.O_CREATE, Mode: 0644})
+	suite.Require().NoError(err)
+	_, err = suite.fileCache.WriteFile(&internal.WriteFileOptions{Handle: h, Data: []byte(data)})
+	suite.Require().NoError(err)
+	return suite.fileCache.ReleaseFile(internal.ReleaseFileOptions{Handle: h})
+}
+
+// readCached reads the file through the file cache.
+func (suite *fileCacheTestSuite) readCached(name string) string {
+	h, err := suite.fileCache.OpenFile(internal.OpenFileOptions{Name: name, Flags: os.O_RDONLY, Mode: 0644})
+	suite.Require().NoError(err)
+	defer func() { suite.NoError(suite.fileCache.ReleaseFile(internal.ReleaseFileOptions{Handle: h})) }()
+	data := make([]byte, 64)
+	n, err := suite.fileCache.ReadInBuffer(&internal.ReadInBufferOptions{Handle: h, Data: data})
+	suite.Require().NoError(err)
+	return string(data[:n])
+}
+
+// When the upload of a file's changes fails at close, the local copy keeps them: eviction doesn't delete it, opening
+// the file doesn't download storage's version over it, and the next close of a handle that can write uploads it.
+func (suite *fileCacheTestSuite) TestFailedUploadKeepsChanges() {
+	defer suite.cleanupTest()
+	storage := suite.setupFailingUploads() // timeout-sec 0: a local copy is out of date right away
+	fc := suite.fileCache
+	suite.Require().NoError(os.WriteFile(filepath.Join(suite.fake_storage_path, "file"), []byte("v1"), 0644))
+
+	storage.fail.Store(true)
+	suite.Require().ErrorIs(suite.writeAndClose("file", "v2"), syscall.EIO)
+	fc.policy.CachePurge("file")
+	path := filepath.Join(suite.cache_path, "file")
+	suite.Never(func() bool {
+		_, err := os.Stat(path)
+		return err != nil
+	}, 100*time.Millisecond, 10*time.Millisecond, "eviction deleted the copy with the changes")
+	suite.Equal("v2", suite.readCached("file"))
+	data, err := os.ReadFile(filepath.Join(suite.fake_storage_path, "file"))
+	suite.Require().NoError(err)
+	suite.Equal("v1", string(data), "a read-only handle doesn't upload")
+
+	storage.fail.Store(false)
+	h, err := fc.OpenFile(internal.OpenFileOptions{Name: "file", Flags: os.O_WRONLY, Mode: 0644})
+	suite.Require().NoError(err)
+	suite.Require().NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: h}))
+	data, err = os.ReadFile(filepath.Join(suite.fake_storage_path, "file"))
+	suite.Require().NoError(err)
+	suite.Equal("v2", string(data))
+	suite.Eventually(func() bool {
+		_, err := os.Stat(path)
+		return os.IsNotExist(err)
+	}, 5*time.Second, 10*time.Millisecond, "the copy was kept after its changes were uploaded")
+}
+
+// refresh-sec doesn't download a file over the changes of its local copy that storage didn't get.
+func (suite *fileCacheTestSuite) TestRefreshKeepsChangesThatCantBeUploaded() {
+	defer suite.cleanupTest()
+	suite.setupTestHelper(fmt.Sprintf("file_cache:\n  path: %s\n  offload-io: true\n  timeout-sec: 3600\n  refresh-sec: 1\n\nloopbackfs:\n  path: %s",
+		suite.cache_path, suite.fake_storage_path))
+	storage := suite.setupFailingUploads()
+	fc := suite.fileCache
+	suite.Require().NoError(os.WriteFile(filepath.Join(suite.fake_storage_path, "file"), []byte("v1"), 0644))
+	storage.fail.Store(true)
+	suite.Require().ErrorIs(suite.writeAndClose("file", "changed"), syscall.EIO)
+
+	entry := fc.files.lock("file")
+	entry.downloadTime = time.Now().Add(-time.Hour) // refresh-sec has passed since the download
+	fc.files.unlock(entry)
+	suite.Equal("changed", suite.readCached("file"))
+}
+
+// Creating a file replaces the changes of its local copy that storage didn't get, so the copy isn't kept for them.
+func (suite *fileCacheTestSuite) TestCreateReplacesChangesThatCantBeUploaded() {
+	defer suite.cleanupTest()
+	suite.setupTestHelper(fmt.Sprintf("file_cache:\n  path: %s\n  offload-io: true\n  timeout-sec: 0\n  create-empty-file: true\n\nloopbackfs:\n  path: %s",
+		suite.cache_path, suite.fake_storage_path))
+	storage := suite.setupFailingUploads()
+	fc := suite.fileCache
+	storage.fail.Store(true)
+	suite.Require().Error(suite.writeAndClose("file", "unsaved"))
+
+	storage.fail.Store(false)
+	h, err := fc.CreateFile(internal.CreateFileOptions{Name: "file", Mode: 0644})
+	suite.Require().NoError(err)
+	suite.Require().NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: h}))
+	path := filepath.Join(suite.cache_path, "file")
+	suite.Eventually(func() bool {
+		_, err := os.Stat(path)
+		return os.IsNotExist(err)
+	}, 5*time.Second, 10*time.Millisecond, "the copy was kept for changes that the new file replaced")
+}
+
+// At unmount, the file cache uploads the changes whose upload failed at close. The local copies of those whose upload
+// fails again stay in the cache directory; the rest of it is deleted.
+func (suite *fileCacheTestSuite) TestUnmountKeepsChangesThatCantBeUploaded() {
+	defer suite.cleanupTest()
+	suite.setupTestHelper(fmt.Sprintf("file_cache:\n  path: %s\n  offload-io: true\n  timeout-sec: 3600\n\nloopbackfs:\n  path: %s",
+		suite.cache_path, suite.fake_storage_path))
+	storage := suite.setupFailingUploads()
+	fc := suite.fileCache
+	suite.Require().NoError(suite.writeAndClose("saved", "saved"))
+	storage.fail.Store(true)
+	suite.Require().Error(suite.writeAndClose("dir/unsaved", "unsaved"))
+	suite.Require().Error(suite.writeAndClose("unsaved", "unsaved too"))
+
+	storage.uploads.Store(0)
+	suite.Require().NoError(fc.Stop())
+	suite.fileCache = nil
+	suite.EqualValues(2, storage.uploads.Load(), "each file is tried, whatever happened to the others")
+	for name, want := range map[string]string{"dir/unsaved": "unsaved", "unsaved": "unsaved too"} {
+		data, err := os.ReadFile(filepath.Join(suite.cache_path, name))
+		suite.Require().NoError(err)
+		suite.Equal(want, string(data))
+	}
+	suite.NoFileExists(filepath.Join(suite.cache_path, "saved"))
+}
+
+// Uploads at unmount stop starting after unsavedUploadTime, because each takes minutes to fail when storage is
+// unreachable. The copies that weren't tried stay in the cache directory.
+func (suite *fileCacheTestSuite) TestUnmountUploadsStopInTime() {
+	defer suite.cleanupTest()
+	storage := suite.setupFailingUploads()
+	fc := suite.fileCache
+	storage.fail.Store(true)
+	suite.Require().Error(suite.writeAndClose("file", "unsaved"))
+
+	uploadTime := unsavedUploadTime
+	unsavedUploadTime = 0
+	defer func() { unsavedUploadTime = uploadTime }()
+	storage.fail.Store(false)
+	storage.uploads.Store(0)
+	suite.Require().NoError(fc.Stop())
+	suite.fileCache = nil
+	suite.Zero(storage.uploads.Load())
+	suite.FileExists(filepath.Join(suite.cache_path, "file"))
+}
+
+// A cache directory that is a symlink is cleaned up at unmount like any other, except for the local copies whose
+// changes couldn't be uploaded.
+func (suite *fileCacheTestSuite) TestUnmountKeepsChangesInSymlinkedCacheDirectory() {
+	defer suite.cleanupTest()
+	link := filepath.Join(suite.T().TempDir(), "cache")
+	suite.Require().NoError(os.MkdirAll(suite.cache_path, 0755))
+	suite.Require().NoError(os.Symlink(suite.cache_path, link))
+	suite.setupTestHelper(fmt.Sprintf("file_cache:\n  path: %s\n  offload-io: true\n  timeout-sec: 3600\n\nloopbackfs:\n  path: %s",
+		link, suite.fake_storage_path))
+	storage := suite.setupFailingUploads()
+	fc := suite.fileCache
+	suite.Require().NoError(suite.writeAndClose("saved", "saved"))
+	storage.fail.Store(true)
+	suite.Require().Error(suite.writeAndClose("unsaved", "unsaved"))
+
+	suite.Require().NoError(fc.Stop())
+	suite.fileCache = nil
+	suite.FileExists(filepath.Join(suite.cache_path, "unsaved"))
+	suite.NoFileExists(filepath.Join(suite.cache_path, "saved"))
+}
+
+// fsync of a handle that doesn't upload doesn't delete the local copy's changes that storage didn't get when it closes.
+func (suite *fileCacheTestSuite) TestFsyncKeepsChangesThatCantBeUploaded() {
+	defer suite.cleanupTest()
+	storage := suite.setupFailingUploads()
+	fc := suite.fileCache
+	suite.Require().NoError(os.WriteFile(filepath.Join(suite.fake_storage_path, "file"), []byte("v1"), 0644))
+	storage.fail.Store(true)
+	suite.Require().Error(suite.writeAndClose("file", "v2"))
+
+	h, err := fc.OpenFile(internal.OpenFileOptions{Name: "file", Flags: os.O_RDONLY, Mode: 0644})
+	suite.Require().NoError(err)
+	suite.Require().NoError(fc.SyncFile(internal.SyncFileOptions{Handle: h}))
+	suite.Require().NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: h}))
+	suite.Equal("v2", suite.readCached("file"))
+}
+
+// A directory rename moves the local copies whose changes storage didn't get with the directory, so that they are
+// uploaded under the new names, and the old directory doesn't come back.
+func (suite *fileCacheTestSuite) TestDirRenameMovesChangesThatCantBeUploaded() {
+	defer suite.cleanupTest()
+	storage := suite.setupFailingUploads()
+	fc := suite.fileCache
+	suite.Require().NoError(fc.CreateDir(internal.CreateDirOptions{Name: "dir", Mode: 0755}))
+	storage.fail.Store(true)
+	suite.Require().Error(suite.writeAndClose("dir/file", "unsaved"))
+
+	suite.Require().NoError(fc.RenameDir(internal.RenameDirOptions{Src: "dir", Dst: "renamed"}))
+	suite.Equal("unsaved", suite.readCached("renamed/file"))
+	storage.fail.Store(false)
+	suite.Require().NoError(fc.Stop())
+	suite.fileCache = nil
+	data, err := os.ReadFile(filepath.Join(suite.fake_storage_path, "renamed", "file"))
+	suite.Require().NoError(err)
+	suite.Equal("unsaved", string(data))
+	suite.NoDirExists(filepath.Join(suite.fake_storage_path, "dir"))
+}
+
+// A new file whose upload failed is only in the local cache. Deleting and renaming it work on the local copy.
+func (suite *fileCacheTestSuite) TestDeleteAndRenameOfFileThatCantBeUploaded() {
+	defer suite.cleanupTest()
+	storage := suite.setupFailingUploads()
+	fc := suite.fileCache
+	storage.fail.Store(true)
+	suite.Require().Error(suite.writeAndClose("deleted", "unsaved"))
+	suite.Require().Error(suite.writeAndClose("renamed", "unsaved"))
+
+	suite.Require().NoError(fc.DeleteFile(internal.DeleteFileOptions{Name: "deleted"}))
+	suite.NoFileExists(filepath.Join(suite.cache_path, "deleted"))
+	suite.Require().NoError(fc.RenameFile(internal.RenameFileOptions{Src: "renamed", Dst: "new"}))
+	suite.Equal("unsaved", suite.readCached("new"))
+
+	storage.fail.Store(false)
+	h, err := fc.OpenFile(internal.OpenFileOptions{Name: "new", Flags: os.O_WRONLY, Mode: 0644})
+	suite.Require().NoError(err)
+	suite.Require().NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: h}))
+	data, err := os.ReadFile(filepath.Join(suite.fake_storage_path, "new"))
+	suite.Require().NoError(err)
+	suite.Equal("unsaved", string(data))
+	suite.NoFileExists(filepath.Join(suite.fake_storage_path, "renamed"))
+}
+
+// When the upload at unmount succeeds, storage gets the changes, and the cache directory is emptied.
+func (suite *fileCacheTestSuite) TestUnmountUploadsChangesThatFailedAtClose() {
+	defer suite.cleanupTest()
+	storage := suite.setupFailingUploads()
+	fc := suite.fileCache
+	storage.fail.Store(true)
+	suite.Require().Error(suite.writeAndClose("file", "changed"))
+
+	storage.fail.Store(false)
+	suite.Require().NoError(fc.Stop())
+	suite.fileCache = nil
+	data, err := os.ReadFile(filepath.Join(suite.fake_storage_path, "file"))
+	suite.Require().NoError(err)
+	suite.Equal("changed", string(data))
+	entries, err := os.ReadDir(suite.cache_path)
+	suite.Require().NoError(err)
+	suite.Empty(entries)
 }
 
 // In order for 'go test' to run this suite, we need to create

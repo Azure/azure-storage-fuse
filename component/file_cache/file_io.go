@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io/fs"
 	"os"
+	"slices"
 	"syscall"
 	"time"
 
@@ -55,6 +56,7 @@ func (fc *FileCache) CreateFile(options internal.CreateFileOptions) (*handlemap.
 		log.Err("FileCache::CreateFile : error creating local file %s [%s]", options.Name, err.Error())
 		return nil, err
 	}
+	entry.unsaved.Store(false) // the new file replaces the changes of the local copy that storage doesn't have
 	// The user might change permissions WHILE creating the file therefore we need to account for that
 	if options.Mode != common.DefaultFilePermissionBits {
 		entry.chmodPending.Store(true)
@@ -128,10 +130,15 @@ func (fc *FileCache) isDownloadRequired(name string, entry *fileEntry) (download
 		log.Info("FileCache::isDownloadRequired : Need to re-download %s, but skipping as handle is already open", name)
 		downloadRequired = false
 	}
+	if fileExists && entry.unsaved.Load() {
+		// The local copy has changes that storage doesn't have, which a download would lose.
+		log.Info("FileCache::isDownloadRequired : Need to re-download %s, but skipping as it has changes that aren't uploaded", name)
+		downloadRequired = false
+	}
 
 	// A file with open handles isn't downloaded again, see above: that would replace the local copy that the handles
 	// use, and lose what they wrote. So refresh-sec doesn't apply to it either.
-	refreshDue := fc.refreshSec != 0 && len(entry.handles) == 0 &&
+	refreshDue := fc.refreshSec != 0 && len(entry.handles) == 0 && !entry.unsaved.Load() &&
 		time.Since(entry.downloadTime).Seconds() > float64(fc.refreshSec)
 
 	err = nil // reset err variable
@@ -325,6 +332,10 @@ func (fc *FileCache) openLocalCopy(entry *fileEntry, options internal.OpenFileOp
 	if options.Flags&os.O_TRUNC != 0 {
 		handle.Flags.Set(handlemap.HandleFlagDirty)
 	}
+	// A handle that can write uploads the local copy when it closes, which retries an upload that failed before.
+	if entry.unsaved.Load() && options.Flags&(os.O_WRONLY|os.O_RDWR) != 0 {
+		handle.Flags.Set(handlemap.HandleFlagDirty)
+	}
 	inf, err := f.Stat()
 	if err == nil {
 		handle.Size = inf.Size()
@@ -420,9 +431,9 @@ func (fc *FileCache) ReleaseFile(options internal.ReleaseFileOptions) error {
 	if options.Handle.Fsynced() {
 		log.Trace("FileCache::releaseFileInternal : fsync/sync op, purging %s", name)
 
-		// Another handle may still have the local copy open. In that case, leave deletion to the cache policy, which
-		// skips files with open handles.
-		if len(entry.handles) == 0 {
+		// Another handle may still have the local copy open, or the copy has changes that storage doesn't have. In
+		// these cases, leave deletion to the cache policy, which skips them.
+		if len(entry.handles) == 0 && !entry.unsaved.Load() {
 			err = fc.files.deleteLocalCopy(entry, fc.local)
 			if err != nil && !errors.Is(err, fs.ErrNotExist) {
 				log.Err("FileCache::releaseFileInternal : failed to delete local file %s [%s]", name, err.Error())
@@ -626,6 +637,7 @@ func (fc *FileCache) FlushFile(options internal.FlushFileOptions) error {
 	}
 
 	if err := flushWrites(f, name); err != nil {
+		fc.keepUnsaved(entry, options)
 		return err
 	}
 
@@ -641,10 +653,70 @@ func (fc *FileCache) FlushFile(options internal.FlushFileOptions) error {
 
 	if err := fc.upload(entry, name, f); err != nil {
 		options.Handle.Flags.Set(handlemap.HandleFlagDirty) // the next flush or close retries the upload
+		fc.keepUnsaved(entry, options)
 		return err
 	}
 
+	entry.unsaved.Store(false) // storage has the local copy's changes now, including those of closed handles
 	fc.applyPendingChmod(entry, name)
+	return nil
+}
+
+// keepUnsaved records that the entry's local copy has changes that storage doesn't have, see fileEntry.unsaved, when
+// they can't be uploaded as the handle that wrote them closes. The caller holds the entry's lock, which orders this
+// with the uploads of other handles.
+func (fc *FileCache) keepUnsaved(entry *fileEntry, options internal.FlushFileOptions) {
+	if options.CloseInProgress {
+		entry.unsaved.Store(true)
+	}
+}
+
+// unsavedUploadTime is how long Stop starts uploads of the local copies with changes that storage doesn't have: when
+// storage is unreachable, each upload retries for minutes before it fails. This is a variable so tests can change it.
+var unsavedUploadTime = time.Minute
+
+// uploadUnsaved uploads the local copies with changes that storage doesn't have, see fileEntry.unsaved, when the file
+// cache stops. It returns the names of the files that still have them.
+func (fc *FileCache) uploadUnsaved() []string {
+	names := fc.files.unsavedNames()
+	slices.Sort(names)
+	deadline := time.Now().Add(unsavedUploadTime)
+	var failed []string
+	for i, name := range names {
+		if time.Now().After(deadline) {
+			log.Err("FileCache::uploadUnsaved : out of time, not uploading %d more files", len(names)-i)
+			return append(failed, names[i:]...)
+		}
+		entry := fc.files.lock(name)
+		if entry.unsaved.Load() {
+			if err := fc.uploadCopy(entry); err != nil {
+				log.Err("FileCache::uploadUnsaved : failed to upload %s [%s]", name, err.Error())
+				failed = append(failed, name)
+			}
+		}
+		fc.files.unlock(entry)
+	}
+	return failed
+}
+
+// uploadCopy uploads the entry's local copy, which no handle has open, and its pending mode. The caller holds the
+// entry's lock.
+func (fc *FileCache) uploadCopy(entry *fileEntry) error {
+	f, err := fc.local.openFile(entry.name, os.O_RDONLY, 0)
+	if errors.Is(err, fs.ErrPermission) {
+		// upload adds read permission to the copy through a descriptor of it, see openForUpload
+		f, err = fc.local.openFile(entry.name, os.O_WRONLY, 0)
+	}
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	if err := fc.upload(entry, entry.name, f); err != nil {
+		return err
+	}
+	entry.unsaved.Store(false)
+	fc.applyPendingChmod(entry, entry.name)
 	return nil
 }
 

@@ -6,9 +6,11 @@ package file_cache
 import (
 	"context"
 	"fmt"
+	"io/fs"
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -120,7 +122,13 @@ func (fc *FileCache) Stop() error {
 	if fc.policy != nil {
 		_ = fc.policy.ShutdownPolicy()
 	}
-	_ = common.TempCacheCleanup(fc.tmpPath)
+	if unsaved := fc.uploadUnsaved(); len(unsaved) > 0 {
+		log.Crit("FileCache::Stop : changes of %d files couldn't be uploaded, their local copies stay in %s: %s",
+			len(unsaved), fc.tmpPath, strings.Join(unsaved, ", "))
+		fc.cleanupExcept(unsaved)
+	} else {
+		_ = common.TempCacheCleanup(fc.tmpPath)
+	}
 
 	if fc.statsMgr != nil {
 		fc.statsMgr.Destroy()
@@ -161,6 +169,29 @@ func (fc *FileCache) StatFs() (*syscall.Statfs_t, bool, error) {
 	statfs.Bfree = statfs.Bavail
 
 	return statfs, true, nil
+}
+
+// cleanupExcept deletes the content of the cache directory except the local copies of the named files.
+func (fc *FileCache) cleanupExcept(keep []string) {
+	kept := make(map[string]bool, len(keep))
+	for _, name := range keep {
+		kept[name] = true
+	}
+	var dirs []string
+	_ = fc.local.walk("", func(name string, d fs.DirEntry, err error) error {
+		switch {
+		case err != nil || name == ".":
+		case d.IsDir():
+			dirs = append(dirs, name)
+		case !kept[name]:
+			_ = fc.local.deleteFile(name)
+		}
+		return nil
+	})
+	// Subdirectories come after their parents, so delete from the end. A directory with a kept copy stays.
+	for _, dir := range slices.Backward(dirs) {
+		_ = fc.local.remove(dir)
+	}
 }
 
 func (fc *FileCache) logCacheReuse() {

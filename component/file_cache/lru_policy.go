@@ -311,6 +311,12 @@ func (p *lruPolicy) deleteItem(name string) bool {
 		return true
 	}
 
+	// The local copy has changes that storage doesn't have: it stays until an upload succeeds.
+	if entry.unsaved.Load() {
+		log.Warn("lruPolicy::DeleteItem : %s has changes that aren't uploaded, keeping it", name)
+		return true
+	}
+
 	// There are no open handles for this file so its safe to remove this
 	err := p.files.deleteLocalCopy(entry, p.local)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
