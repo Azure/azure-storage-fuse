@@ -655,4 +655,3 @@ func (s *configTestSuite) TestFailedSASReloadDoesNotApplySettings() {
 	s.EqualValues(16*1024*1024, az.stConfig.blockSize)
 	s.EqualValues(4, az.stConfig.maxConcurrency)
 }
-
