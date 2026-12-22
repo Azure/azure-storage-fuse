@@ -765,6 +765,22 @@ func (suite *fileCacheTestSuite) TestStreamDirCase2() {
 	suite.assert.Equal(file3, dir[3].Path)
 }
 
+// When storage fails to list a directory, StreamDir returns the error without asking storage about the local files.
+func (suite *fileCacheTestSuite) TestStreamDirStorageError() {
+	mockCtrl := gomock.NewController(suite.T())
+	defer mockCtrl.Finish()
+	fc, mockComponent, cachePath, cleanup := suite.setupMockFileCacheForFlush(mockCtrl)
+	defer cleanup()
+
+	suite.Require().NoError(os.Mkdir(filepath.Join(cachePath, "dir"), 0755))
+	suite.Require().NoError(os.WriteFile(filepath.Join(cachePath, "dir", "file"), []byte("data"), 0644))
+	// The mock fails the test if StreamDir calls GetAttr for the local file.
+	mockComponent.EXPECT().StreamDir(internal.StreamDirOptions{Name: "dir"}).Return(nil, "", syscall.EIO)
+
+	_, _, err := fc.StreamDir(internal.StreamDirOptions{Name: "dir"})
+	suite.ErrorIs(err, syscall.EIO)
+}
+
 func (suite *fileCacheTestSuite) TestDirectoryListingsAllowTrailingSlash() {
 	const dir = "dir/nested"
 	suite.Require().NoError(os.MkdirAll(filepath.Join(suite.fake_storage_path, dir), 0755))
