@@ -1277,6 +1277,147 @@ func (suite *attrCacheTestSuite) TestGetAttrOverlappingInvalidatedFills() {
 	suite.assert.Empty(suite.attrCache.lru.inFlight, "all overlapping lookups have finished")
 }
 
+// pauseListing starts a listing of dir through attr_cache and returns once the next component received it. The next
+// component returns page when resume is called, and resume returns what the listing returned.
+func (suite *attrCacheTestSuite) pauseListing(kind, dir string, page []*internal.ObjAttr) (resume func() ([]*internal.ObjAttr, error)) {
+	started, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var listed []*internal.ObjAttr
+	var err error
+	if kind == "StreamDir" {
+		// libfuse lists a directory by its name with a trailing slash
+		options := internal.StreamDirOptions{Name: dir + "/"}
+		suite.mock.EXPECT().StreamDir(options).DoAndReturn(func(internal.StreamDirOptions) ([]*internal.ObjAttr, string, error) {
+			close(started)
+			<-release
+			return page, "", nil
+		})
+		go func() {
+			defer close(done)
+			listed, _, err = suite.attrCache.StreamDir(options)
+		}()
+	} else {
+		options := internal.ReadDirOptions{Name: dir}
+		suite.mock.EXPECT().ReadDir(options).DoAndReturn(func(internal.ReadDirOptions) ([]*internal.ObjAttr, error) {
+			close(started)
+			<-release
+			return page, nil
+		})
+		go func() {
+			defer close(done)
+			listed, err = suite.attrCache.ReadDir(options)
+		}()
+	}
+	<-started
+	return func() ([]*internal.ObjAttr, error) {
+		close(release)
+		<-done
+		return listed, err
+	}
+}
+
+func (suite *attrCacheTestSuite) TestListingInvalidatedDuringFetch() {
+	defer suite.cleanupTest()
+	for _, test := range []struct {
+		name       string
+		freshErr   error
+		negative   bool
+		invalidate func(dir, path string) error
+	}{
+		{name: "open-truncate", invalidate: func(_, path string) error {
+			options := internal.OpenFileOptions{Name: path, Flags: os.O_WRONLY | os.O_TRUNC}
+			suite.mock.EXPECT().OpenFile(options).Return(handlemap.NewHandle(path), nil)
+			_, err := suite.attrCache.OpenFile(options)
+			return err
+		}},
+		{name: "truncate", invalidate: func(_, path string) error {
+			options := internal.TruncateFileOptions{Name: path, NewSize: 3}
+			suite.mock.EXPECT().TruncateFile(options).Return(nil)
+			return suite.attrCache.TruncateFile(options)
+		}},
+		{name: "delete", negative: true, invalidate: func(_, path string) error {
+			options := internal.DeleteFileOptions{Name: path}
+			suite.mock.EXPECT().DeleteFile(options).Return(nil)
+			return suite.attrCache.DeleteFile(options)
+		}},
+		{name: "rename-source", negative: true, invalidate: func(_, path string) error {
+			options := internal.RenameFileOptions{Src: path, Dst: "renamed/" + path}
+			suite.mock.EXPECT().RenameFile(options).Return(nil)
+			return suite.attrCache.RenameFile(options)
+		}},
+		{name: "rename-destination", invalidate: func(dir, path string) error {
+			options := internal.RenameFileOptions{Src: dir + "/source", Dst: path, SrcAttr: makeAttr(dir + "/source")}
+			suite.mock.EXPECT().RenameFile(options).Return(nil)
+			return suite.attrCache.RenameFile(options)
+		}},
+		{name: "chmod", invalidate: func(_, path string) error {
+			options := internal.ChmodOptions{Name: path, Mode: 0600}
+			suite.mock.EXPECT().Chmod(options).Return(nil)
+			return suite.attrCache.Chmod(options)
+		}},
+		{name: "delete-directory", freshErr: syscall.ENOENT, invalidate: func(dir, _ string) error {
+			options := internal.DeleteDirOptions{Name: dir}
+			suite.mock.EXPECT().DeleteDir(options).Return(nil)
+			return suite.attrCache.DeleteDir(options)
+		}},
+		{name: "sync-directory", invalidate: func(dir, _ string) error {
+			options := internal.SyncDirOptions{Name: dir}
+			suite.mock.EXPECT().SyncDir(options).Return(nil)
+			return suite.attrCache.SyncDir(options)
+		}},
+		{name: "sync-root", invalidate: func(string, string) error {
+			options := internal.SyncDirOptions{}
+			suite.mock.EXPECT().SyncDir(options).Return(nil)
+			return suite.attrCache.SyncDir(options)
+		}},
+	} {
+		for _, kind := range []string{"StreamDir", "ReadDir"} {
+			suite.Run(kind+"-"+test.name, func() {
+				check := assert.New(suite.T())
+				dir := kind + "-" + test.name
+				path := dir + "/file"
+				page := []*internal.ObjAttr{getPathAttr(path, 11, 0644, false), getPathAttr(dir+"/other", 5, 0644, false)}
+				resume := suite.pauseListing(kind, dir, page)
+				err := test.invalidate(dir, path)
+				listed, listErr := resume()
+				suite.Require().NoError(err)
+				check.NoError(listErr)
+				check.Equal(page, listed, "the caller gets the listing even when it isn't cached")
+
+				options := internal.GetAttrOptions{Name: path}
+				if test.negative {
+					_, err = suite.attrCache.GetAttr(options)
+					check.ErrorIs(err, syscall.ENOENT)
+				} else {
+					fresh := getPathAttr(path, 3, 0600, false)
+					suite.mock.EXPECT().GetAttr(options).Return(fresh, test.freshErr)
+					attr, err := suite.attrCache.GetAttr(options)
+					check.ErrorIs(err, test.freshErr)
+					check.Same(fresh, attr)
+				}
+				check.Empty(suite.attrCache.lru.listings, "finished listings must not retain generation state")
+			})
+		}
+	}
+}
+
+func (suite *attrCacheTestSuite) TestListingFillSurvivesUnrelatedInvalidation() {
+	defer suite.cleanupTest()
+	page := []*internal.ObjAttr{getPathAttr("dir/file", 11, 0644, false)}
+	resume := suite.pauseListing("StreamDir", "dir", page)
+	suite.attrCache.lru.invalidatePath("dirx/file")
+	suite.attrCache.lru.invalidateDirectory("dirx")
+	suite.attrCache.lru.deleteDirectory("di", time.Now())
+	truncate := internal.TruncateFileOptions{Name: "dir/file", NewSize: 0}
+	suite.mock.EXPECT().TruncateFile(truncate).Return(syscall.EACCES)
+	suite.assert.ErrorIs(suite.attrCache.TruncateFile(truncate), syscall.EACCES)
+	_, err := resume()
+	suite.Require().NoError(err)
+
+	attr, err := suite.attrCache.GetAttr(internal.GetAttrOptions{Name: "dir/file"})
+	suite.assert.NoError(err)
+	suite.assert.Same(page[0], attr)
+}
+
 // Tests Cache Timeout
 func (suite *attrCacheTestSuite) TestCacheTimeout() {
 	defer suite.cleanupTest()
