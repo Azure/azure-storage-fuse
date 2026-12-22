@@ -4092,6 +4092,46 @@ func (suite *fileCacheTestSuite) TestOnConfigChangeUnconfiguredDoesNotPanic() {
 	})
 }
 
+func TestConfigChangeRestartWarning(t *testing.T) {
+	for _, tc := range []struct {
+		name, before, after string
+		wantWarning         bool
+	}{
+		{"explicit zero timeout", "", "  timeout-sec: 0\n", true},
+		{"removed zero timeout", "  timeout-sec: 0\n", "", true},
+		{"legacy timeout takes precedence", "  timeout-sec: 300\n", "  timeout-sec: 300\n  file-cache-timeout-in-seconds: 0\n", true},
+		{"explicit false legacy directory check", "", "  empty-dir-check: false\n", true},
+		{"logging only", "  timeout-sec: 0\n", "  timeout-sec: 0\nlogging:\n  level: log_debug\n", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logConfig := common.LogConfig{Level: common.ELogLevel.LOG_WARNING(), FilePath: filepath.Join(t.TempDir(), "reload.log")}
+			require.NoError(t, log.SetDefaultLogger("silent", logConfig))
+			cfg := fmt.Sprintf("file_cache:\n  path: %q\n", t.TempDir())
+			require.NoError(t, config.ReadConfigFromReader(strings.NewReader(cfg+tc.before)))
+			fc := NewFileCacheComponent().(*FileCache)
+			require.NoError(t, fc.Configure(true))
+			mountTimeout, mountAllowNonEmpty := fc.cacheTimeout, fc.allowNonEmpty
+
+			require.NoError(t, config.ReadConfigFromReader(strings.NewReader(cfg+tc.after)))
+			require.NoError(t, log.SetDefaultLogger("base", logConfig))
+			fc.OnConfigChange()
+			require.NoError(t, log.Destroy())
+			require.NoError(t, log.SetDefaultLogger("silent", logConfig))
+
+			data, err := os.ReadFile(logConfig.FilePath)
+			require.NoError(t, err)
+			const warning = "restart required to apply new file_cache settings"
+			if tc.wantWarning {
+				assert.Contains(t, string(data), warning)
+			} else {
+				assert.NotContains(t, string(data), warning)
+			}
+			assert.Equal(t, mountTimeout, fc.cacheTimeout)
+			assert.Equal(t, mountAllowNonEmpty, fc.allowNonEmpty)
+		})
+	}
+}
+
 // A change to the config file of a running mount, such as a new log level, doesn't change file_cache's settings. It
 // used to set timeout-sec to 0 when the file didn't set it, so every open downloaded the file again.
 func (suite *fileCacheTestSuite) TestConfigChangeKeepsSettings() {
