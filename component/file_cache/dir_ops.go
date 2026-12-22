@@ -186,6 +186,26 @@ func (fc *FileCache) StreamDir(options internal.StreamDirOptions) ([]*internal.O
 
 	attrs, token, err := fc.NextComponent().StreamDir(options)
 
+	// A listed file's local copy can have changes that aren't uploaded yet, so GetAttr and ReadDir report the copy's
+	// size and time, and so must the listing. Only the files that the file table has an entry for have a local copy
+	// that file_cache uses. Checking that takes a map lookup instead of a stat for the other listed files, and keeps
+	// names from storage that file_cache hasn't checked away from the local file system.
+	for i, attr := range attrs {
+		if attr.IsDir() || !fc.files.has(attr.Path) {
+			continue
+		}
+		info, statErr := fc.local.stat(attr.Path)
+		// Use the local copy's size and time unless an operation is downloading, changing or deleting it to match
+		// storage: then they may be wrong.
+		if statErr == nil && !info.IsDir() && !fc.files.localStale(attr.Path) {
+			// Change a copy: the next component can keep the attributes it returned, as attr_cache does.
+			merged := *attr
+			merged.Size = info.Size()
+			merged.Mtime = info.ModTime()
+			attrs[i] = &merged
+		}
+	}
+
 	if token == "" {
 		// This is the last set of objects retrieved from container so we need to add local files here
 		dirents, readErr := fc.local.readDir(options.Name)

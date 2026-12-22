@@ -172,6 +172,12 @@ func (t *fileTable) localStale(name string) bool {
 	return ok && v.(*fileEntry).localStale.Load()
 }
 
+// has reports whether the table has an entry for the named file.
+func (t *fileTable) has(name string) bool {
+	_, ok := t.entries.Load(name)
+	return ok
+}
+
 // deleteLocalCopy deletes the file's local copy with local.deleteFile and, once the copy is gone, forgets what
 // file_cache knew about it: when it was downloaded, and that storage doesn't have its mode yet. It marks the copy
 // stale first, so that GetAttr, ReadDir and StreamDir don't use a copy that is being deleted. The caller must hold
