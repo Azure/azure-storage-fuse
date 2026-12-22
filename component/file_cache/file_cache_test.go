@@ -4092,6 +4092,74 @@ func (suite *fileCacheTestSuite) TestOnConfigChangeUnconfiguredDoesNotPanic() {
 	})
 }
 
+func TestConfigChangeRestartWarning(t *testing.T) {
+	for _, tc := range []struct {
+		name, before, after string
+		wantWarning         bool
+	}{
+		{"explicit zero timeout", "", "  timeout-sec: 0\n", true},
+		{"removed zero timeout", "  timeout-sec: 0\n", "", true},
+		{"legacy timeout takes precedence", "  timeout-sec: 300\n", "  timeout-sec: 300\n  file-cache-timeout-in-seconds: 0\n", true},
+		{"explicit false legacy directory check", "", "  empty-dir-check: false\n", true},
+		{"logging only", "  timeout-sec: 0\n", "  timeout-sec: 0\nlogging:\n  level: log_debug\n", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logConfig := common.LogConfig{Level: common.ELogLevel.LOG_WARNING(), FilePath: filepath.Join(t.TempDir(), "reload.log")}
+			require.NoError(t, log.SetDefaultLogger("silent", logConfig))
+			cfg := fmt.Sprintf("file_cache:\n  path: %q\n", t.TempDir())
+			require.NoError(t, config.ReadConfigFromReader(strings.NewReader(cfg+tc.before)))
+			fc := NewFileCacheComponent().(*FileCache)
+			require.NoError(t, fc.Configure(true))
+			mountTimeout, mountAllowNonEmpty := fc.cacheTimeout, fc.allowNonEmpty
+
+			require.NoError(t, config.ReadConfigFromReader(strings.NewReader(cfg+tc.after)))
+			require.NoError(t, log.SetDefaultLogger("base", logConfig))
+			fc.OnConfigChange()
+			require.NoError(t, log.Destroy())
+			require.NoError(t, log.SetDefaultLogger("silent", logConfig))
+
+			data, err := os.ReadFile(logConfig.FilePath)
+			require.NoError(t, err)
+			const warning = "restart required to apply new file_cache settings"
+			if tc.wantWarning {
+				assert.Contains(t, string(data), warning)
+			} else {
+				assert.NotContains(t, string(data), warning)
+			}
+			assert.InDelta(t, mountTimeout, fc.cacheTimeout, 0)
+			assert.Equal(t, mountAllowNonEmpty, fc.allowNonEmpty)
+		})
+	}
+}
+
+// A change to the config file of a running mount, such as a new log level, doesn't change file_cache's settings. It
+// used to set timeout-sec to 0 when the file didn't set it, so every open downloaded the file again.
+func (suite *fileCacheTestSuite) TestConfigChangeKeepsSettings() {
+	defer suite.cleanupTest()
+	cfg := fmt.Sprintf("file_cache:\n  path: %s\n  offload-io: true\n\nloopbackfs:\n  path: %s",
+		suite.cache_path, suite.fake_storage_path)
+	suite.setupTestHelper(cfg)
+	fc := suite.fileCache
+
+	read := func() string {
+		h, err := fc.OpenFile(internal.OpenFileOptions{Name: "file", Flags: os.O_RDONLY, Mode: 0644})
+		suite.Require().NoError(err)
+		data := make([]byte, 64)
+		n, err := fc.ReadInBuffer(&internal.ReadInBufferOptions{Handle: h, Data: data})
+		suite.Require().NoError(err)
+		suite.Require().NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: h}))
+		return string(data[:n])
+	}
+	suite.Require().NoError(os.WriteFile(filepath.Join(suite.fake_storage_path, "file"), []byte("cached"), 0644))
+	suite.Equal("cached", read())
+
+	// Another client changes the file. The local copy stays valid for timeout-sec, 120 seconds by default.
+	suite.Require().NoError(os.WriteFile(filepath.Join(suite.fake_storage_path, "file"), []byte("changed in storage"), 0644))
+	suite.Require().NoError(config.ReadConfigFromReader(strings.NewReader(cfg + "\nlogging:\n  level: log_debug\n")))
+	fc.OnConfigChange()
+	suite.Equal("cached", read())
+}
+
 func (suite *fileCacheTestSuite) TestChmodPropagatesStorageIOError() {
 	mockCtrl := gomock.NewController(suite.T())
 	defer mockCtrl.Finish()

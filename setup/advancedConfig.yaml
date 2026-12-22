@@ -113,6 +113,7 @@ block_cache:
   cleanup-on-start: true|false <clear the disk cache directory at startup; also enabled by --cleanup-on-start=true. Default - false>
 
 # Disk cache related configuration
+# Remount to apply changes to file_cache settings. Logging changes do not require a remount.
 file_cache:
   # Required
   path: <path to local disk cache>
