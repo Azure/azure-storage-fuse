@@ -29,6 +29,7 @@ type ComponentPriority = internal.ComponentPriority
 
 // Type aliases for attributes
 type ObjAttr = internal.ObjAttr
+type BlobProperties = internal.BlobProperties
 
 // Type aliases for component options
 type CreateDirOptions = internal.CreateDirOptions

@@ -574,7 +574,7 @@ func TestTruncateBlobShorterThanCachedSize(t *testing.T) {
 			uploads: []fakeUpload{{comp: "block", body: []byte("89ab")}, {comp: "blocklist"}},
 		},
 		{
-			// TruncateFileWithoutBlocks uploads the whole blob again
+			// The truncate uploads the whole blob again.
 			name:    "shrink without blocks",
 			options: internal.TruncateFileOptions{Name: "f", OldSize: 16, NewSize: 12},
 			uploads: []fakeUpload{{body: []byte("0123456789ab")}},

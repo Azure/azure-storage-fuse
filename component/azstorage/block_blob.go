@@ -268,7 +268,7 @@ func (bb *BlockBlob) CreateFile(name string, mode os.FileMode) error {
 }
 
 func (bb *BlockBlob) createFileIfAbsent(name string) (*azcore.ETag, error) {
-	etag, err := bb.uploadBuffer(name, nil, nil, &blob.AccessConditions{
+	etag, err := bb.uploadBuffer(name, nil, nil, nil, &blob.AccessConditions{
 		ModifiedAccessConditions: &blob.ModifiedAccessConditions{IfNoneMatch: to.Ptr(azcore.ETagAny)},
 	})
 	if bloberror.HasCode(err, bloberror.BlobAlreadyExists, bloberror.ConditionNotMet) {
@@ -518,6 +518,8 @@ func (bb *BlockBlob) getAttrUsingRest(name string) (attr *internal.ObjAttr, err 
 		Flags:  internal.NewFileBitMap(),
 		MD5:    prop.ContentMD5,
 		ETag:   sanitizeEtag(prop.ETag),
+		Properties: newBlobProperties(name, prop.ContentType, prop.ContentEncoding, prop.ContentLanguage,
+			prop.ContentDisposition, prop.CacheControl),
 	}
 
 	parseMetadata(attr, prop.Metadata)
@@ -788,6 +790,8 @@ func (bb *BlockBlob) getBlobAttr(blobInfo *container.BlobItem) (*internal.ObjAtt
 		Flags:  internal.NewFileBitMap(),
 		MD5:    blobInfo.Properties.ContentMD5,
 		ETag:   sanitizeEtag(blobInfo.Properties.ETag),
+		Properties: newBlobProperties(*blobInfo.Name, blobInfo.Properties.ContentType, blobInfo.Properties.ContentEncoding,
+			blobInfo.Properties.ContentLanguage, blobInfo.Properties.ContentDisposition, blobInfo.Properties.CacheControl),
 	}
 
 	parseMetadata(attr, blobInfo.Metadata)
@@ -1212,8 +1216,9 @@ func trackUpload(name string, bytesTransferred int64, count int64, uploadPtr *in
 	}
 }
 
-// WriteFromFile : Upload local file to blob
-func (bb *BlockBlob) WriteFromFile(name string, metadata map[string]*string, fi *os.File) (err error) {
+// WriteFromFile : Upload local file to blob, with the given metadata and the HTTP properties of the blob, nil for a new
+// one
+func (bb *BlockBlob) WriteFromFile(name string, metadata map[string]*string, props *internal.BlobProperties, fi *os.File) (err error) {
 	log.Trace("BlockBlob::WriteFromFile : name %s", name)
 	//defer exectime.StatTimeCurrentBlock("WriteFromFile::WriteFromFile")()
 
@@ -1253,16 +1258,15 @@ func (bb *BlockBlob) WriteFromFile(name string, metadata map[string]*string, fi 
 		}
 	}
 
+	headers := blobHTTPHeaders(name, props)
+	headers.BlobContentMD5 = md5sum
 	uploadOptions := &blockblob.UploadFileOptions{
 		BlockSize:   blockSize,
 		Concurrency: bb.Config.maxConcurrency,
 		Metadata:    metadata,
 		AccessTier:  bb.Config.defaultTier,
-		HTTPHeaders: &blob.HTTPHeaders{
-			BlobContentType: to.Ptr(getContentType(name)),
-			BlobContentMD5:  md5sum,
-		},
-		CPKInfo: bb.blobCPKOpt,
+		HTTPHeaders: headers,
+		CPKInfo:     bb.blobCPKOpt,
 	}
 	if common.MonitorBfs() && stat.Size() > 0 {
 		uploadOptions.Progress = func(bytesTransferred int64) {
@@ -1299,11 +1303,13 @@ func (bb *BlockBlob) WriteFromFile(name string, metadata map[string]*string, fi 
 
 // WriteFromBuffer : Upload from a buffer to a blob
 func (bb *BlockBlob) WriteFromBuffer(name string, metadata map[string]*string, data []byte) error {
-	_, err := bb.uploadBuffer(name, metadata, data, nil)
+	_, err := bb.uploadBuffer(name, metadata, nil, data, nil)
 	return err
 }
 
-func (bb *BlockBlob) uploadBuffer(name string, metadata map[string]*string, data []byte, conditions *blob.AccessConditions) (*azcore.ETag, error) {
+// uploadBuffer : Upload a buffer to a blob, with the given metadata and the HTTP properties of the blob, nil for a new one
+func (bb *BlockBlob) uploadBuffer(name string, metadata map[string]*string, props *internal.BlobProperties, data []byte,
+	conditions *blob.AccessConditions) (*azcore.ETag, error) {
 	log.Trace("BlockBlob::uploadBuffer : name %s", name)
 	blobClient := bb.Container.NewBlockBlobClient(filepath.Join(bb.Config.prefixPath, name))
 
@@ -1315,10 +1321,8 @@ func (bb *BlockBlob) uploadBuffer(name string, metadata map[string]*string, data
 		Metadata:         metadata,
 		AccessTier:       bb.Config.defaultTier,
 		AccessConditions: conditions,
-		HTTPHeaders: &blob.HTTPHeaders{
-			BlobContentType: to.Ptr(getContentType(name)),
-		},
-		CPKInfo: bb.blobCPKOpt,
+		HTTPHeaders:      blobHTTPHeaders(name, props),
+		CPKInfo:          bb.blobCPKOpt,
 	})
 
 	if err != nil {
@@ -1548,19 +1552,26 @@ func (bb *BlockBlob) removeBlocksTruncate(blockList *common.BlockOffsetList, opt
 }
 
 func (bb *BlockBlob) TruncateFile(options internal.TruncateFileOptions) error {
+	return bb.truncateFile(options, nil)
+}
+
+func (bb *BlockBlob) truncateFile(options internal.TruncateFileOptions, wrapUpload func(string, func() error) error) error {
 	log.Trace("BlockBlob::TruncateFile : name: %s, old size: %d, new size: %d",
 		options.Name, options.OldSize, options.NewSize)
 
-	// If old size is not specified, get it from the storage.
+	if options.OldSize != -1 && options.OldSize == options.NewSize {
+		return nil
+	}
+
+	// Even when the caller knows the size, uploads need the existing metadata and HTTP properties.
+	attr, err := bb.GetAttr(options.Name)
+	if err != nil {
+		log.Err("BlockBlob::TruncateFile : Failed to get attributes of file %s [%v]", options.Name, err)
+		return err
+	}
+	metadata, props := attr.Metadata, attr.Properties
 	if options.OldSize == -1 {
-		attr, err := bb.GetAttr(options.Name)
-		if err != nil {
-			log.Err("BlockBlob::TruncateFile : Failed to get attributes of file %s [%v]", options.Name, err)
-			return err
-		}
-
 		options.OldSize = attr.Size
-
 		log.Trace("BlockBlob::TruncateFile : name: %s, old size: %d[Got from storage], new size: %d",
 			options.Name, options.OldSize, options.NewSize)
 	}
@@ -1569,26 +1580,28 @@ func (bb *BlockBlob) TruncateFile(options internal.TruncateFileOptions) error {
 		return nil
 	}
 
-	if options.NewSize == 0 {
-		var buf []byte
-		if err := bb.WriteFromBuffer(options.Name, nil, buf); err != nil {
-			log.Err("BlockBlob::TruncateFile : Failed to truncate file %s to zero size [%v]", options.Name, err)
+	if options.NewSize == 0 || (options.NewSize <= blockblob.MaxUploadBlobBytes && options.BlockSize == 0) {
+		buf, err := bb.readTruncatedBuffer(options)
+		if err != nil {
 			return err
 		}
-		return nil
-	}
-
-	// Handle files whose new size <= 256MiB && when block size is not specified.
-	if options.NewSize <= blockblob.MaxUploadBlobBytes && options.BlockSize == 0 {
-		if err := bb.TruncateFileWithoutBlocks(&options); err != nil {
-			log.Err("BlockBlob::TruncateFile : Failed to truncate file %s[%v]", options.Name, err)
+		upload := func() error {
+			_, err := bb.uploadBuffer(options.Name, metadata, props, buf, nil)
 			return err
 		}
-		return nil
+		if wrapUpload != nil {
+			err = wrapUpload(options.Name, upload)
+		} else {
+			err = upload()
+		}
+		if err != nil {
+			log.Err("BlockBlob::TruncateFile : Failed to upload truncated file %s [%v]", options.Name, err)
+		}
+		return err
 	}
 
 	// Truncate file by managing blocks
-	if err := bb.TruncateFileUsingBlocks(&options); err != nil {
+	if err := bb.TruncateFileUsingBlocks(&options, metadata, props); err != nil {
 		log.Err("BlockBlob::TruncateFile : Failed to truncate file %s[%v]", options.Name, err)
 		return err
 	}
@@ -1596,33 +1609,18 @@ func (bb *BlockBlob) TruncateFile(options internal.TruncateFileOptions) error {
 	return nil
 }
 
-func (bb *BlockBlob) TruncateFileWithoutBlocks(options *internal.TruncateFileOptions) error {
-	log.Trace("BlockBlob::TruncateFileWithoutBlocks : name: %s, old size: %d, new size: %d", options.Name,
-		options.OldSize, options.NewSize)
-	var err error
-
+func (bb *BlockBlob) readTruncatedBuffer(options internal.TruncateFileOptions) ([]byte, error) {
 	buf := make([]byte, options.NewSize)
-
-	if options.OldSize > 0 {
-		// Read the file
-		err = bb.readRangeInBuffer(options.Name, 0, min(options.NewSize, options.OldSize), buf)
-		if err != nil {
-			log.Err("BlockBlob::TruncateFileWithoutBlocks : Failed to read small file %s[%v]", options.Name, err)
-			return err
+	if size := min(options.NewSize, options.OldSize); size > 0 {
+		if err := bb.readRangeInBuffer(options.Name, 0, size, buf); err != nil {
+			log.Err("BlockBlob::readTruncatedBuffer : Failed to read small file %s [%v]", options.Name, err)
+			return nil, err
 		}
 	}
-
-	// Write the file
-	err = bb.WriteFromBuffer(options.Name, nil, buf)
-	if err != nil {
-		log.Err("BlockBlob::TruncateFileWithoutBlocks : Failed to write from buffer file %s[%v]", options.Name, err)
-		return err
-	}
-
-	return nil
+	return buf, nil
 }
 
-func (bb *BlockBlob) TruncateFileUsingBlocks(options *internal.TruncateFileOptions) error {
+func (bb *BlockBlob) TruncateFileUsingBlocks(options *internal.TruncateFileOptions, metadata map[string]*string, props *internal.BlobProperties) error {
 	log.Trace("BlockBlob::TruncateFileUsingBlocks : name: %s, old size: %d, new size: %d", options.Name,
 		options.OldSize, options.NewSize)
 	var err error
@@ -1693,7 +1691,7 @@ func (bb *BlockBlob) TruncateFileUsingBlocks(options *internal.TruncateFileOptio
 	}
 
 	// Stage and commit the blocks.
-	err = bb.StageAndCommit(options.Name, blob)
+	err = bb.StageAndCommit(options.Name, blob, metadata, props)
 	if err != nil {
 		log.Err("BlockBlob::TruncateFileUsingBlocks : Failed to Stage and Commit blocks for file %s[%v]", options.Name, err)
 		return err
@@ -1823,7 +1821,9 @@ func (bb *BlockBlob) stageAndCommitModifiedBlocks(name string, data []byte, offs
 	return nil
 }
 
-func (bb *BlockBlob) StageAndCommit(name string, bol *common.BlockOffsetList) error {
+// StageAndCommit : Stage the modified blocks of a blob and commit its block list, with the given metadata and the HTTP
+// properties of the blob, nil for a new one
+func (bb *BlockBlob) StageAndCommit(name string, bol *common.BlockOffsetList, metadata map[string]*string, props *internal.BlobProperties) error {
 	// lock on the blob name so that no stage and commit race condition occur causing failure
 	blobMtx := bb.blockLocks.GetLock(name)
 	blobMtx.Lock()
@@ -1879,11 +1879,10 @@ func (bb *BlockBlob) StageAndCommit(name string, bol *common.BlockOffsetList) er
 		_, err := blobClient.CommitBlockList(context.Background(),
 			blockIDList,
 			&blockblob.CommitBlockListOptions{
-				HTTPHeaders: &blob.HTTPHeaders{
-					BlobContentType: to.Ptr(getContentType(name)),
-				},
-				Tier:    bb.Config.defaultTier,
-				CPKInfo: bb.blobCPKOpt,
+				HTTPHeaders: blobHTTPHeaders(name, props),
+				Metadata:    metadata,
+				Tier:        bb.Config.defaultTier,
+				CPKInfo:     bb.blobCPKOpt,
 				// AccessConditions: &blob.AccessConditions{ModifiedAccessConditions: &blob.ModifiedAccessConditions{IfMatch: bol.Etag}},
 			})
 		if err != nil {
@@ -1979,7 +1978,9 @@ func (bb *BlockBlob) StageBlock(name string, data []byte, id string) error {
 }
 
 // CommitBlocks : persists the block list
-func (bb *BlockBlob) CommitBlocks(name string, blockList []string, newEtag *string) error {
+// CommitBlocks : Commit a block list to a blob, with the given metadata and the HTTP properties of the blob, nil for a
+// new one
+func (bb *BlockBlob) CommitBlocks(name string, blockList []string, newEtag *string, metadata map[string]*string, props *internal.BlobProperties) error {
 	log.Trace("BlockBlob::CommitBlocks : name %s", name)
 
 	ctx, cancel := context.WithTimeout(context.Background(), max_context_timeout*time.Minute)
@@ -1989,11 +1990,10 @@ func (bb *BlockBlob) CommitBlocks(name string, blockList []string, newEtag *stri
 	resp, err := blobClient.CommitBlockList(ctx,
 		blockList,
 		&blockblob.CommitBlockListOptions{
-			HTTPHeaders: &blob.HTTPHeaders{
-				BlobContentType: to.Ptr(getContentType(name)),
-			},
-			Tier:    bb.Config.defaultTier,
-			CPKInfo: bb.blobCPKOpt,
+			HTTPHeaders: blobHTTPHeaders(name, props),
+			Metadata:    metadata,
+			Tier:        bb.Config.defaultTier,
+			CPKInfo:     bb.blobCPKOpt,
 		})
 
 	if err != nil {
