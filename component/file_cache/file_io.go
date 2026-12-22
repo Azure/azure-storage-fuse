@@ -274,6 +274,21 @@ func (fc *FileCache) download(entry *fileEntry, options internal.OpenFileOptions
 		}
 	}
 
+	// The old copy is still there if it couldn't be deleted: cut off what it has after the downloaded data, all of it
+	// if the file is empty. Only shorten the copy: storage can return less than the file's size that it reported, when
+	// the file shrank meanwhile, and lengthening the copy would add zeros. And not before the download, so that a
+	// download that fails before writing anything leaves the old copy as it was, out of date.
+	if info, err := f.Stat(); err == nil && info.Size() > fileSize {
+		if err := f.Truncate(fileSize); err != nil {
+			log.Err("FileCache::OpenFile : error truncating file %s [%s]", options.Name, err.Error())
+			_ = f.Close()
+			if err2 := fc.files.deleteLocalCopy(entry, fc.local); err2 != nil {
+				log.Err("FileCache::OpenFile : Failed to remove file %s [%s]", options.Name, err2.Error())
+			}
+			return err
+		}
+	}
+
 	// Update the last download time of this file
 	entry.downloadTime = time.Now()
 
