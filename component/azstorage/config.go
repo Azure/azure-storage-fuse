@@ -414,7 +414,7 @@ func ParseAndValidateConfig(az *AzStorage, opt AzStorageOptions) error {
 	var authType AuthType
 	err = authType.Parse(opt.AuthMode)
 	if err != nil {
-		log.Err("ParseAndValidateConfig : Invalid auth type %s", opt.AccountType)
+		log.Err("ParseAndValidateConfig : Invalid auth type %s", opt.AuthMode)
 		return errors.New("invalid auth type")
 	}
 
@@ -569,6 +569,12 @@ func filterReferencesTag(filter string) bool {
 func ParseAndReadDynamicConfig(az *AzStorage, opt AzStorageOptions, reload bool) error {
 	log.Trace("ParseAndReadDynamicConfig : Reparsing config")
 
+	if reload {
+		if err := reloadAuth(az, opt); err != nil {
+			return err
+		}
+	}
+
 	// If block size and max concurrency is configured use those
 	// A user provided value of 0 doesn't make sense for BlockSize, or MaxConcurrency.
 	if opt.BlockSize != 0 {
@@ -611,28 +617,6 @@ func ParseAndReadDynamicConfig(az *AzStorage, opt AzStorageOptions, reload bool)
 		az.stConfig.honourACL = false
 	}
 
-	// Auth related reconfig
-	switch opt.AuthMode {
-	case "sas":
-		az.stConfig.authConfig.AuthMode = EAuthType.SAS()
-		if opt.SaSKey == "" {
-			return errors.New("SAS key not provided")
-		}
-
-		oldSas := az.stConfig.authConfig.SASKey
-		az.stConfig.authConfig.SASKey = sanitizeSASKey(opt.SaSKey)
-
-		if reload {
-			log.Info("ParseAndReadDynamicConfig : SAS Key updated")
-
-			if err := az.storage.UpdateServiceClient("saskey", az.stConfig.authConfig.SASKey); err != nil {
-				az.stConfig.authConfig.SASKey = oldSas
-				_ = az.storage.UpdateServiceClient("saskey", az.stConfig.authConfig.SASKey)
-				return errors.New("SAS key update failure")
-			}
-		}
-	}
-
 	// Rate limiting, default is no limit
 	az.stConfig.capMbpsRead = -1
 	az.stConfig.capIOps = -1
@@ -645,5 +629,39 @@ func ParseAndReadDynamicConfig(az *AzStorage, opt AzStorageOptions, reload bool)
 		az.stConfig.capIOps = opt.CapIOps
 	}
 
+	return nil
+}
+
+func reloadAuth(az *AzStorage, opt AzStorageOptions) error {
+	mode := opt.AuthMode
+	if mode == "" {
+		mode = autoDetectAuthMode(opt)
+	}
+	var authType AuthType
+	if err := authType.Parse(mode); err != nil {
+		return errors.New("invalid auth type")
+	}
+	if authType != az.stConfig.authConfig.AuthMode {
+		return errors.New("changing authentication mode requires a remount")
+	}
+	if authType != EAuthType.SAS() {
+		return nil
+	}
+	if opt.SaSKey == "" {
+		return errors.New("SAS key not provided")
+	}
+	oldSAS := az.stConfig.authConfig.SASKey
+	newSAS := sanitizeSASKey(opt.SaSKey)
+	if newSAS == oldSAS {
+		return nil
+	}
+	if err := az.storage.UpdateServiceClient("saskey", newSAS); err != nil {
+		if rollbackErr := az.storage.UpdateServiceClient("saskey", oldSAS); rollbackErr != nil {
+			log.Err("AzStorage::reloadAuth : Failed to restore the previous SAS client")
+		}
+		return errors.New("SAS key update failure")
+	}
+	az.stConfig.authConfig.SASKey = newSAS
+	log.Info("AzStorage::reloadAuth : SAS key updated")
 	return nil
 }

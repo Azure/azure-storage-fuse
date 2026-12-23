@@ -4,6 +4,7 @@
 package azstorage
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -470,6 +471,7 @@ func (s *configTestSuite) TestSASRefresh() {
 	config.SetBool(compName+".ca-cert-file", true)
 	config.SetBool(compName+".debug-libcurl", true)
 
+	az.stConfig.authConfig.AuthMode = EAuthType.SAS()
 	az.storage = &BlockBlob{Auth: &azAuthBlobSAS{azAuthSAS: azAuthSAS{azAuthBase: azAuthBase{config: azAuthConfig{Endpoint: "abcd:://qreq!@#$%^&*()_)(*&^%$#"}}}}}
 	err := ParseAndReadDynamicConfig(az, opt, true)
 	assert.NoError(err)
@@ -584,4 +586,84 @@ azstorage:
 
 func TestConfigTestSuite(t *testing.T) {
 	suite.Run(t, new(configTestSuite))
+}
+
+// fakeServiceClientConn records the options that UpdateServiceClient gets.
+type fakeServiceClientConn struct {
+	AzConnection
+	updates   []string
+	rejectSAS string
+}
+
+func (f *fakeServiceClientConn) UpdateServiceClient(key, value string) error {
+	f.updates = append(f.updates, key+"="+value)
+	if value == f.rejectSAS {
+		return errors.New("test client rejected SAS")
+	}
+	return nil
+}
+
+func (s *configTestSuite) TestReloadSASWithoutAuthMode() {
+	defer config.ResetConfig()
+	conn := &fakeServiceClientConn{}
+	az := &AzStorage{storage: conn}
+	az.stConfig.authConfig.AuthMode = EAuthType.SAS()
+	az.stConfig.authConfig.SASKey = "?sv=old"
+
+	// The auth mode of a config with only a SAS is SAS, so a reload updates the SAS
+	err := ParseAndReadDynamicConfig(az, AzStorageOptions{SaSKey: "sv=new"}, true)
+	s.Require().NoError(err)
+	s.Equal([]string{"saskey=?sv=new"}, conn.updates)
+	s.Equal(EAuthType.SAS(), az.stConfig.authConfig.AuthMode)
+	s.Equal("?sv=new", az.stConfig.authConfig.SASKey)
+
+	s.Require().NoError(ParseAndReadDynamicConfig(az, AzStorageOptions{SaSKey: "?sv=new"}, true))
+	s.Len(conn.updates, 1)
+}
+
+func (s *configTestSuite) TestReloadRejectsAuthModeChanges() {
+	for _, tc := range []struct {
+		name string
+		mode AuthType
+		sas  string
+		opt  AzStorageOptions
+	}{
+		{"key to explicit SAS", EAuthType.KEY(), "", AzStorageOptions{AuthMode: "sas", SaSKey: "sv=new"}},
+		{"key to inferred SAS", EAuthType.KEY(), "", AzStorageOptions{SaSKey: "sv=new"}},
+		{"SAS to explicit key", EAuthType.SAS(), "?sv=old", AzStorageOptions{AuthMode: "key", AccountKey: "test-key"}},
+		{"SAS to inferred key", EAuthType.SAS(), "?sv=old", AzStorageOptions{AccountKey: "test-key"}},
+		{"key to MSI", EAuthType.KEY(), "", AzStorageOptions{AuthMode: "msi"}},
+	} {
+		s.Run(tc.name, func() {
+			conn := &fakeServiceClientConn{}
+			az := &AzStorage{storage: conn}
+			az.stConfig.authConfig.AuthMode = tc.mode
+			az.stConfig.authConfig.SASKey = tc.sas
+
+			err := ParseAndReadDynamicConfig(az, tc.opt, true)
+			s.Require().ErrorContains(err, "requires a remount")
+			s.Equal(tc.mode, az.stConfig.authConfig.AuthMode)
+			s.Equal(tc.sas, az.stConfig.authConfig.SASKey)
+			s.Empty(conn.updates)
+		})
+	}
+}
+
+func (s *configTestSuite) TestFailedSASReloadDoesNotApplySettings() {
+	conn := &fakeServiceClientConn{rejectSAS: "?sv=bad"}
+	az := &AzStorage{storage: conn}
+	az.stConfig.authConfig.AuthMode = EAuthType.SAS()
+	az.stConfig.authConfig.SASKey = "?sv=old"
+	az.stConfig.blockSize = 16 * 1024 * 1024
+	az.stConfig.maxConcurrency = 4
+
+	err := ParseAndReadDynamicConfig(az, AzStorageOptions{SaSKey: "sv=bad", BlockSize: 64, MaxConcurrency: 8}, true)
+	s.Require().ErrorContains(err, "SAS key update failure")
+	s.Equal([]string{"saskey=?sv=bad", "saskey=?sv=old"}, conn.updates)
+	s.Equal("?sv=old", az.stConfig.authConfig.SASKey)
+
+	s.Require().NoError(ParseAndReadDynamicConfig(az, AzStorageOptions{SaSKey: "sv=new"}, true))
+	s.Equal("?sv=new", az.stConfig.authConfig.SASKey)
+	s.EqualValues(16*1024*1024, az.stConfig.blockSize)
+	s.EqualValues(4, az.stConfig.maxConcurrency)
 }
