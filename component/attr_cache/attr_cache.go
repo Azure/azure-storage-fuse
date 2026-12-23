@@ -328,6 +328,19 @@ func (ac *AttrCache) CreateFile(options internal.CreateFileOptions) (*handlemap.
 	return h, err
 }
 
+// OpenFile marks the file invalid in the cache when the open truncates it. libfuse requests atomic O_TRUNC, so
+// open(O_TRUNC) truncates the file in the next component's OpenFile, not with a TruncateFile.
+func (ac *AttrCache) OpenFile(options internal.OpenFileOptions) (*handlemap.Handle, error) {
+	log.Trace("AttrCache::OpenFile : %s", options.Name)
+	h, err := ac.NextComponent().OpenFile(options)
+
+	if err == nil && options.Flags&os.O_TRUNC != 0 {
+		ac.lru.invalidatePath(options.Name)
+	}
+
+	return h, err
+}
+
 // DeleteFile marks the file as deleted in the cache.
 func (ac *AttrCache) DeleteFile(options internal.DeleteFileOptions) error {
 	log.Trace("AttrCache::DeleteFile : %s", options.Name)
