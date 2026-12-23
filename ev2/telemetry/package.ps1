@@ -28,6 +28,9 @@ $required = @{
     'pipeline region' = $Region
 }
 foreach ($setting in $settings.PSObject.Properties) {
+    if ($setting.Name -in 'alertActionGroupIds', 'alertEmail') {
+        continue
+    }
     $required[$setting.Name] = $setting.Value.value
 }
 $missing = @($required.Keys | Where-Object { [string]::IsNullOrWhiteSpace([string]$required[$_]) } | Sort-Object)
@@ -60,6 +63,23 @@ foreach ($field in 'enableDirectIngestion', 'enablePublicQuery', 'lockResources'
     if ($settings.$field.value -isnot [bool]) {
         throw "Set $field explicitly to true or false."
     }
+}
+if ($settings.alertActionGroupIds.value -isnot [array]) {
+    throw 'Set alertActionGroupIds to an array of approved Azure Monitor action group resource IDs, or [].'
+}
+foreach ($id in $settings.alertActionGroupIds.value) {
+    if ($id -notmatch '^/subscriptions/[^/]+/resourceGroups/[^/]+/providers/Microsoft\.Insights/actionGroups/[^/]+$') {
+        throw 'Each alertActionGroupIds entry must be an Azure Monitor action group resource ID.'
+    }
+}
+$email = $settings.alertEmail.value
+if ($email -isnot [string] -or ($email -ne '' -and $email -notmatch '^[^@\s]+@[^@\s]+\.[^@\s]+$')) {
+    throw 'Set alertEmail to an email address or an empty string.'
+}
+$budget = $settings.monthlyBudget.value
+if (($budget -isnot [int] -and $budget -isnot [long]) -or $budget -lt 0 -or
+    ($budget -gt 0 -and !$email -and $settings.alertActionGroupIds.value.Count -eq 0)) {
+    throw 'Set monthlyBudget to 0, or use a positive whole amount with an email or action group.'
 }
 
 $serviceRoot = Join-Path $OutputDirectory 'ServiceGroupRoot'

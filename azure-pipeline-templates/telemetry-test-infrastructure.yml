@@ -9,14 +9,17 @@ stages:
     condition: and(succeeded(), eq(variables['Build.Reason'], 'Manual'))
     jobs:
       - job: WorkspaceSettings
+        variables:
+          alertActionGroupIds: $[coalesce(variables['TelemetryTestAlertActionGroupIds'], '[]')]
+          monthlyBudget: $[coalesce(variables['TelemetryTestMonthlyBudget'], '50')]
         pool:
           name: blobfuse-ubuntu-pool
           demands:
             - ImageOverride -equals blobfuse-ubuntu22
         steps:
-          - checkout: none
+          - checkout: self
           - task: AzureCLI@2
-            displayName: 'Preview or update test workspace daily cap and retention'
+            displayName: 'Preview or update test telemetry settings and alerts'
             inputs:
               azureSubscription: 'blobfuse-telemetry-test-wif'
               scriptType: bash
@@ -30,20 +33,52 @@ stages:
 
                 workspace_args=(--resource-group blobfuse-telemetry-test-rg
                   --workspace-name blobfuse-telemetry-test-law --subscription "$TEST_SUBSCRIPTION_ID")
+                app_insights_args=(--resource-group blobfuse-telemetry-test-rg
+                  --app blobfuse-telemetry-test-ai --subscription "$TEST_SUBSCRIPTION_ID")
                 settings_query='{dailyCapGb:workspaceCapping.dailyQuotaGb,retentionDays:retentionInDays}'
                 echo "Current test workspace settings:"
                 az monitor log-analytics workspace show "${workspace_args[@]}" \
                   --query "$settings_query"
-                echo "Desired test workspace settings: $DAILY_CAP_GB GB/day, $RETENTION_DAYS days retention"
+                echo "Current test Application Insights daily cap (GB):"
+                az monitor app-insights component billing show "${app_insights_args[@]}" \
+                  --query dataVolumeCap.cap --output tsv
+                echo "Desired daily cap for both test resources: $DAILY_CAP_GB GB/day; workspace retention: $RETENTION_DAYS days"
+
+                if [[ ! "$MONTHLY_BUDGET" =~ ^(0|[1-9][0-9]*)$ ]]; then
+                  echo "Set TelemetryTestMonthlyBudget to 0 or a positive whole amount." >&2
+                  exit 1
+                fi
+                location=$(az monitor log-analytics workspace show "${workspace_args[@]}" \
+                  --query location --output tsv)
+                alert_args=(--resource-group blobfuse-telemetry-test-rg
+                  --subscription "$TEST_SUBSCRIPTION_ID"
+                  --name blobfuse-telemetry-test-alerts --mode Incremental
+                  --template-file infra/telemetry/alerts.bicep
+                  --parameters "location=$location" workspaceName=blobfuse-telemetry-test-law
+                  "alertEmail=$ALERT_EMAIL" "actionGroupIds=$ACTION_GROUP_IDS" "monthlyBudget=$MONTHLY_BUDGET")
+
                 if [[ "$ACTION" == Apply ]]; then
+                  az deployment group validate "${alert_args[@]}" --output none
                   az monitor log-analytics workspace update "${workspace_args[@]}" \
                     --quota "$DAILY_CAP_GB" --retention-time "$RETENTION_DAYS" --output none
+                  az monitor app-insights component billing update "${app_insights_args[@]}" \
+                    --cap "$DAILY_CAP_GB" --output none
                   echo "Updated test workspace settings:"
                   az monitor log-analytics workspace show "${workspace_args[@]}" \
                     --query "$settings_query"
+                  echo "Updated test Application Insights daily cap (GB):"
+                  az monitor app-insights component billing show "${app_insights_args[@]}" \
+                    --query dataVolumeCap.cap --output tsv
+                  az deployment group create "${alert_args[@]}" --output none
+                else
+                  az deployment group what-if "${alert_args[@]}"
                 fi
             env:
               ACTION: ${{ parameters.action }}
               DAILY_CAP_GB: '0.1'
               RETENTION_DAYS: '90'
               TEST_SUBSCRIPTION_ID: $(TelemetryTestSubscriptionId)
+              ACTION_GROUP_IDS: $(alertActionGroupIds)
+              ALERT_EMAIL: 'blobfusedev@microsoft.com'
+              MONTHLY_BUDGET: $(monthlyBudget)
+              AZURE_EXTENSION_USE_DYNAMIC_INSTALL: 'yes_without_prompt'

@@ -6,9 +6,12 @@
     "workspaceName": { "value": "blobfuse-telemetry-prod-law" },
     "appInsightsName": { "value": "blobfuse-telemetry-prod-ai" },
     "retentionInDays": { "value": 730 },
-    "dailyQuotaGb": { "value": "1" },
+    "dailyQuotaGb": { "value": "10" },
     "enableDirectIngestion": { "value": true },
     "enablePublicQuery": { "value": true },
-    "lockResources": { "value": true }
+    "lockResources": { "value": true },
+    "alertActionGroupIds": { "value": [] },
+    "alertEmail": { "value": "blobfusedev@microsoft.com" },
+    "monthlyBudget": { "value": 5000 }
   }
 }

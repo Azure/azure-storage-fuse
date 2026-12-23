@@ -11,6 +11,10 @@ param dailyQuotaGb string
 param enableDirectIngestion bool = false
 param enablePublicQuery bool = false
 param lockResources bool = false
+param alertActionGroupIds array = []
+param alertEmail string = ''
+@minValue(0)
+param monthlyBudget int = 0
 
 var ingestionAccess = enableDirectIngestion ? 'Enabled' : 'Disabled'
 var queryAccess = enablePublicQuery ? 'Enabled' : 'Disabled'
@@ -45,6 +49,27 @@ resource appInsights 'Microsoft.Insights/components@2020-02-02' = {
   }
 }
 
+resource appInsightsDailyCap 'Microsoft.Insights/components/pricingPlans@2017-10-01' = {
+  parent: appInsights
+  name: 'current'
+  properties: {
+    planType: 'Basic'
+    cap: json(dailyQuotaGb)
+    stopSendNotificationWhenHitCap: false
+  }
+}
+
+module alerts './alerts.bicep' = if (!empty(alertEmail) || !empty(alertActionGroupIds)) {
+  name: '${workspaceName}-alerts'
+  params: {
+    location: location
+    workspaceName: workspace.name
+    actionGroupIds: alertActionGroupIds
+    alertEmail: alertEmail
+    monthlyBudget: monthlyBudget
+  }
+}
+
 resource workspaceLock 'Microsoft.Authorization/locks@2020-05-01' = if (lockResources) {
   name: 'do-not-delete'
   scope: workspace
@@ -56,6 +81,7 @@ resource workspaceLock 'Microsoft.Authorization/locks@2020-05-01' = if (lockReso
 resource appInsightsLock 'Microsoft.Authorization/locks@2020-05-01' = if (lockResources) {
   name: 'do-not-delete'
   scope: appInsights
+  dependsOn: [appInsightsDailyCap]
   properties: {
     level: 'CanNotDelete'
   }
