@@ -12,9 +12,58 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azdatalake/filesystem"
 	"github.com/Azure/azure-storage-fuse/v2/common"
 	"github.com/Azure/azure-storage-fuse/v2/common/log"
+	"github.com/Azure/azure-storage-fuse/v2/internal"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestDatalakeReloadRotatesSASForBothClients(t *testing.T) {
+	require.NoError(t, log.SetDefaultLogger("silent", common.LogConfig{}))
+
+	requests := make(chan string, 4)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case requests <- r.URL.Query().Get("sig"):
+		default:
+			t.Error("unexpected extra storage request")
+		}
+		w.Header().Set("x-ms-permissions", "rw-r-----")
+		w.Header().Set("Content-Length", "0")
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(server.Close)
+
+	cfg := AzStorageConfig{
+		container: "container",
+		authConfig: azAuthConfig{
+			AccountType: EAccountType.ADLS(),
+			AuthMode:    EAuthType.SAS(),
+			Endpoint:    strings.Replace(server.URL, "127.0.0.1", "localhost", 1),
+			SASKey:      "?sig=old",
+		},
+	}
+	dl := &Datalake{}
+	require.NoError(t, dl.Configure(cfg))
+	require.NoError(t, dl.SetupPipeline())
+	az := &AzStorage{storage: dl, stConfig: cfg}
+
+	checkToken := func(want string) {
+		t.Helper()
+		for _, getAttr := range []func(string) (*internal.ObjAttr, error){dl.GetAttr, dl.BlockBlob.GetAttr} {
+			_, err := getAttr("path")
+			require.NoError(t, err)
+			select {
+			case got := <-requests:
+				assert.Equal(t, want, got)
+			default:
+				t.Fatal("storage request not received")
+			}
+		}
+	}
+	checkToken("old")
+	require.NoError(t, ParseAndReadDynamicConfig(az, AzStorageOptions{SaSKey: "sig=new"}, true))
+	checkToken("new")
+}
 
 func TestDatalakeGetAttrPathProperties(t *testing.T) {
 	require.NoError(t, log.SetDefaultLogger("silent", common.LogConfig{Level: common.ELogLevel.LOG_DEBUG()}))
