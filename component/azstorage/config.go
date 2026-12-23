@@ -164,7 +164,7 @@ type AzStorageOptions struct {
 	CPKEncryptionKeySha256  string `config:"cpk-encryption-key-sha256" yaml:"cpk-encryption-key-sha256"`
 	PreserveACL             bool   `config:"preserve-acl" yaml:"preserve-acl"`
 	Filter                  string `config:"filter" yaml:"filter"`
-	UserAssertion           string `config:"user-assertion" yaml:"user-assertions"`
+	UserAssertion           string `config:"user-assertion" yaml:"user-assertion"`
 	CapMbpsRead             int64  `config:"cap-mbps-read" yaml:"cap-mbps-read"`
 	CapIOps                 int64  `config:"cap-iops" yaml:"cap-iops"`
 	// Skip the proactive Blob/DFS authentication-validation REST calls made during mount.

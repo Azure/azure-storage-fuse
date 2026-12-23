@@ -18,6 +18,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
+	"gopkg.in/yaml.v3"
 )
 
 type configTestSuite struct {
@@ -145,6 +146,17 @@ func TestUpdateConfigRefreshesDownloadOptions(t *testing.T) {
 	assert.Equal(t, "test-key-hash", *updated.CPKInfo.EncryptionKeySHA256)
 	// Downloads in flight keep the options that they copied
 	assert.EqualValues(t, 1, options.BlockSize)
+}
+
+func (s *configTestSuite) TestUserAssertionYAMLRoundTrip() {
+	defer config.ResetConfig()
+	data, err := yaml.Marshal(map[string]AzStorageOptions{compName: {UserAssertion: "test-assertion"}})
+	s.Require().NoError(err)
+	s.Require().NoError(config.ReadConfigFromReader(strings.NewReader(string(data))))
+
+	var opt AzStorageOptions
+	s.Require().NoError(config.UnmarshalKey(compName, &opt))
+	s.Equal("test-assertion", opt.UserAssertion)
 }
 
 func (s *configTestSuite) TestProtoType() {
