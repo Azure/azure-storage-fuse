@@ -12,6 +12,7 @@ This release includes all changes of [2.5.7-preview.1](https://github.com/Azure/
 
 **Bug Fixes**
 - Apply reloaded `block-size-mb` and `max-concurrency` values to subsequent downloads without changing in-flight downloads. ([PR #2625](https://github.com/Azure/azure-storage-fuse/pull/2625))
+- Rotate SAS on reload when the mode is inferred. Reject authentication mode changes on reload and tell users to remount. ([PR #2624](https://github.com/Azure/azure-storage-fuse/pull/2624))
 - Prevent in-flight `attr_cache` lookups from caching stale attributes or `ENOENT` after a successful same-mount mutation invalidates or replaces the entry. Previously, a concurrent truncate could restore an old size, or a create could remain hidden until the stale negative entry expired. Also invalidate cached child attributes and `ENOENT` entries when syncing the mount's root directory, consistently with in-flight lookups. ([PR #2582](https://github.com/Azure/azure-storage-fuse/pull/2582))
 - Accept case-insensitive HTTP byte range units when calculating download bandwidth limits. ([CodeQL alert #19](https://github.com/Azure/azure-storage-fuse/security/code-scanning/19))
 - Apply ingress bandwidth throttling to ranged downloads regardless of the casing of the `x-ms-range` or `Range` header. ([CodeQL alert #18](https://github.com/Azure/azure-storage-fuse/security/code-scanning/18))
