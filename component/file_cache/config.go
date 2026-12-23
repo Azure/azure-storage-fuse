@@ -50,6 +50,24 @@ type FileCacheOptions struct {
 	HardLimit  bool   `config:"hard-limit" yaml:"hard-limit,omitempty"`
 }
 
+// Keep presence for keys where an explicit zero or false overrides a default or another option.
+type fileCacheConfigSnapshot struct {
+	FileCacheOptions
+	timeoutSet       bool
+	v1TimeoutSet     bool
+	emptyDirCheckSet bool
+}
+
+func readFileCacheConfig() (fileCacheConfigSnapshot, error) {
+	conf := fileCacheConfigSnapshot{
+		timeoutSet:       config.IsSet(compName + ".timeout-sec"),
+		v1TimeoutSet:     config.IsSet(compName + ".file-cache-timeout-in-seconds"),
+		emptyDirCheckSet: config.IsSet(compName + ".empty-dir-check"),
+	}
+	err := config.UnmarshalKey(compName, &conf.FileCacheOptions)
+	return conf, err
+}
+
 const (
 	defaultMaxEviction      = 5000
 	defaultMaxThreshold     = 80
@@ -88,17 +106,17 @@ func (fc *FileCache) GenConfig() string {
 func (fc *FileCache) Configure(_ bool) error {
 	log.Trace("FileCache::Configure : %s", fc.Name())
 
-	conf := FileCacheOptions{}
-	err := config.UnmarshalKey(compName, &conf)
+	conf, err := readFileCacheConfig()
 	if err != nil {
 		log.Err("FileCache: config error [invalid config attributes]")
 		return fmt.Errorf("config error in %s [%s]", fc.Name(), err.Error())
 	}
+	fc.options = conf
 
 	fc.createEmptyFile = conf.CreateEmptyFile
-	if config.IsSet(compName + ".file-cache-timeout-in-seconds") {
+	if conf.v1TimeoutSet {
 		fc.cacheTimeout = float64(conf.V1Timeout)
-	} else if config.IsSet(compName + ".timeout-sec") {
+	} else if conf.timeoutSet {
 		fc.cacheTimeout = float64(conf.Timeout)
 	} else {
 		fc.cacheTimeout = float64(defaultFileCacheTimeout)
@@ -112,7 +130,7 @@ func (fc *FileCache) Configure(_ bool) error {
 		log.Crit("FileCache::Configure : Direct IO mode enabled, cache timeout is set to 0")
 	}
 
-	if config.IsSet(compName + ".empty-dir-check") {
+	if conf.emptyDirCheckSet {
 		fc.allowNonEmpty = !conf.EmptyDirCheck
 	} else {
 		fc.allowNonEmpty = conf.AllowNonEmpty
@@ -200,7 +218,7 @@ func (fc *FileCache) Configure(_ bool) error {
 	}
 
 	fc.local = &localStore{dir: fc.tmpPath, dirPerm: fc.defaultPermission}
-	cacheConfig := fc.GetPolicyConfig(conf)
+	cacheConfig := fc.GetPolicyConfig(conf.FileCacheOptions)
 	fc.policy = NewLRUPolicy(cacheConfig)
 
 	if fc.policy == nil {
@@ -238,28 +256,12 @@ func (fc *FileCache) Configure(_ bool) error {
 	return nil
 }
 
-// OnConfigChange : If component has registered, on config file change this method is called
+// OnConfigChange logs when the config changes file_cache settings, which can't be applied safely at runtime: file
+// operations and the eviction worker read them without locks. The config also changes, or is reloaded, for other
+// components, for example for a new log level.
 func (fc *FileCache) OnConfigChange() {
-	log.Trace("FileCache::OnConfigChange : %s", fc.Name())
-
-	conf := FileCacheOptions{}
-	err := config.UnmarshalKey(compName, &conf)
-	if err != nil {
-		log.Err("FileCache: config error [invalid config attributes]")
-		return
-	}
-
-	fc.createEmptyFile = conf.CreateEmptyFile
-	fc.cacheTimeout = float64(conf.Timeout)
-	fc.policyTrace = conf.EnablePolicyTrace
-	fc.offloadIO = conf.OffloadIO
-	if conf.MaxSizeMB > 0 {
-		fc.maxCacheSizeMB = conf.MaxSizeMB
-	}
-	fc.syncToFlush = conf.SyncToFlush
-	fc.syncToDelete = !conf.SyncNoOp
-	if fc.policy != nil {
-		_ = fc.policy.UpdateConfig(fc.GetPolicyConfig(conf))
+	if conf, err := readFileCacheConfig(); err != nil || conf != fc.options {
+		log.Warn("FileCache::OnConfigChange : config change detected but not applied; restart required to apply new file_cache settings")
 	}
 }
 
@@ -320,13 +322,13 @@ func init() {
 	cacheSizeMB := config.AddUint32Flag("cache-size-mb", 0, "max size in MB that file-cache can occupy on local disk for caching")
 	config.BindPFlag(compName+".max-size-mb", cacheSizeMB)
 
-	highThreshold := config.AddUint32Flag("high-disk-threshold", 90, "percentage of cache utilization which kicks in early eviction")
+	highThreshold := config.AddUint32Flag("high-disk-threshold", defaultMaxThreshold, "percentage of cache utilization which kicks in early eviction")
 	config.BindPFlag(compName+".high-threshold", highThreshold)
 
-	lowThreshold := config.AddUint32Flag("low-disk-threshold", 80, "percentage of cache utilization which stops early eviction started by high-disk-threshold")
+	lowThreshold := config.AddUint32Flag("low-disk-threshold", defaultMinThreshold, "percentage of cache utilization which stops early eviction started by high-disk-threshold")
 	config.BindPFlag(compName+".low-threshold", lowThreshold)
 
-	maxEviction := config.AddUint32Flag("max-eviction", 0, "Number of files to be evicted from cache at once.")
+	maxEviction := config.AddUint32Flag("max-eviction", defaultMaxEviction, "Number of files to be evicted from cache at once.")
 	config.BindPFlag(compName+".max-eviction", maxEviction)
 	maxEviction.Hidden = true
 

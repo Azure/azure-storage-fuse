@@ -113,6 +113,7 @@ block_cache:
   cleanup-on-start: true|false <clear the disk cache directory at startup; also enabled by --cleanup-on-start=true. Default - false>
 
 # Disk cache related configuration
+# Remount to apply changes to file_cache settings. Logging changes do not require a remount.
 file_cache:
   # Required
   path: <path to local disk cache>
@@ -157,10 +158,10 @@ azstorage:
   account-name: <name of the storage account>
   container: <name of the storage container to be mounted>
   endpoint: <specify this parameter only if storage account is behind a private endpoint>
-  mode: key|sas|spn|msi|azcli <kind of authentication to be used>
+  mode: key|sas|spn|msi|azcli <kind of authentication to be used. Changing authentication mode requires a remount.>
   account-key: <storage account key>
   # OR
-  sas: <storage account sas>
+  sas: <storage account SAS. Reload can rotate the token on a SAS mount, even when mode is inferred.>
   # OR
   appid: <storage account app id / client id for MSI>
   resid: <storage account resource id for MSI>
