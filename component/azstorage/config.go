@@ -315,15 +315,6 @@ func ParseAndValidateConfig(az *AzStorage, opt AzStorageOptions) error {
 		az.stConfig.authConfig.AccountType = accountType
 	}
 
-	if opt.BlockSize != 0 {
-		if opt.BlockSize > blockblob.MaxStageBlockBytes {
-			log.Err("ParseAndValidateConfig : Block size is too large. Block size has to be smaller than %d Bytes",
-				int64(blockblob.MaxStageBlockBytes))
-			return errors.New("block size is too large")
-		}
-		az.stConfig.blockSize = opt.BlockSize * 1024 * 1024
-	}
-
 	// Validate container name is present or not
 	err := config.UnmarshalKey("mount-all-containers", &az.stConfig.mountAllContainers)
 	if err != nil {
@@ -565,9 +556,33 @@ func filterReferencesTag(filter string) bool {
 	return false
 }
 
+// blockSizeInBytes : Convert the block-size-mb config to bytes, after checking that a block can have that size.
+func blockSizeInBytes(sizeMB int64) (int64, error) {
+	const maxSizeMB = blockblob.MaxStageBlockBytes / (1024 * 1024)
+	if sizeMB < 0 {
+		return 0, fmt.Errorf("block size can not be negative: %d MB", sizeMB)
+	}
+	if sizeMB > maxSizeMB {
+		return 0, fmt.Errorf("block size is too large: %d MB, a block can have at most %d MB", sizeMB, int64(maxSizeMB))
+	}
+	return sizeMB * 1024 * 1024, nil
+}
+
 // ParseAndReadDynamicConfig : On config change read only the required config
 func ParseAndReadDynamicConfig(az *AzStorage, opt AzStorageOptions, reload bool) error {
 	log.Trace("ParseAndReadDynamicConfig : Reparsing config")
+
+	// If block size and max concurrency is configured use those
+	// A user provided value of 0 doesn't make sense for BlockSize, or MaxConcurrency.
+	blockSize := az.stConfig.blockSize
+	if opt.BlockSize != 0 {
+		var err error
+		blockSize, err = blockSizeInBytes(opt.BlockSize)
+		if err != nil {
+			log.Err("ParseAndReadDynamicConfig : %s", err.Error())
+			return err
+		}
+	}
 
 	if reload {
 		if err := reloadAuth(az, opt); err != nil {
@@ -575,11 +590,7 @@ func ParseAndReadDynamicConfig(az *AzStorage, opt AzStorageOptions, reload bool)
 		}
 	}
 
-	// If block size and max concurrency is configured use those
-	// A user provided value of 0 doesn't make sense for BlockSize, or MaxConcurrency.
-	if opt.BlockSize != 0 {
-		az.stConfig.blockSize = opt.BlockSize * 1024 * 1024
-	}
+	az.stConfig.blockSize = blockSize
 
 	if opt.MaxConcurrency != 0 {
 		az.stConfig.maxConcurrency = opt.MaxConcurrency
