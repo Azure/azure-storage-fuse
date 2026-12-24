@@ -1561,6 +1561,48 @@ func (suite *fileCacheTestSuite) TestWriteFileErrorBadFd() {
 	suite.assert.Equal(0, bytesWritten)
 }
 
+// cacheTouchCounter counts the calls of CacheTouch, with which a handle's reads and writes mark its file as recently
+// used.
+type cacheTouchCounter struct {
+	cachePolicy
+	calls atomic.Int32
+}
+
+func (p *cacheTouchCounter) CacheTouch(name string) {
+	p.calls.Add(1)
+	p.cachePolicy.CacheTouch(name)
+}
+
+// With offload-io, libfuse can run the reads and writes of a handle in parallel. Every defaultCacheUpdateCount-th of
+// them marks the file as recently used, and counting them must not race.
+func (suite *fileCacheTestSuite) TestParallelReadsAndWritesOfOneHandle() {
+	defer suite.cleanupTest()
+	fc := suite.fileCache
+	handle, err := fc.CreateFile(internal.CreateFileOptions{Name: "parallel", Mode: 0644})
+	suite.Require().NoError(err)
+	counter := &cacheTouchCounter{cachePolicy: fc.policy}
+	fc.policy = counter
+
+	const ops = 10 * defaultCacheUpdateCount // reads, and as many writes
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for range ops {
+			_, err := fc.ReadInBuffer(&internal.ReadInBufferOptions{Handle: handle, Data: make([]byte, 1)})
+			suite.NoError(err)
+		}
+	})
+	wg.Go(func() {
+		for range ops {
+			_, err := fc.WriteFile(&internal.WriteFileOptions{Handle: handle, Data: []byte("x")})
+			suite.NoError(err)
+		}
+	})
+	wg.Wait()
+
+	suite.EqualValues(2*ops/defaultCacheUpdateCount, counter.calls.Load())
+	suite.NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: handle}))
+}
+
 func (suite *fileCacheTestSuite) TestFlushFileEmpty() {
 	defer suite.cleanupTest()
 	// Setup
