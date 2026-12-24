@@ -24,12 +24,9 @@ var disableMicrosoftTelemetry bool
 
 const telemetryHandoff = "_BLOBFUSE_TELEMETRY_HANDOFF"
 
-// telemetryConnectionString currently targets the personal TEST resource only.
-// TODO: Before merging to main or releasing, remove this test connection string
-// and replace it with the approved BlobFuse production destination.
-// BLOBFUSE_TELEMETRY_CONNECTION_STRING is the only runtime destination override.
-const telemetryConnectionString = "InstrumentationKey=5caab1e6-8d2e-4ba1-b211-94ba93ba0308;" +
-	"IngestionEndpoint=https://eastus-8.in.applicationinsights.azure.com/"
+// Leave the default empty until a production destination is approved.
+// Tests can supply a destination through BLOBFUSE_TELEMETRY_CONNECTION_STRING.
+const telemetryConnectionString = ""
 
 type microsoftTelemetryOptions struct {
 	Disabled bool `config:"disabled"`

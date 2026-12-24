@@ -8,10 +8,12 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -19,6 +21,7 @@ import (
 	"github.com/Azure/azure-storage-fuse/v2/internal/telemetry"
 	"github.com/Azure/azure-storage-fuse/v2/internal/telemetry/telemetrytest"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 	"gopkg.in/yaml.v2"
 )
 
@@ -82,23 +85,111 @@ func startTelemetryMount(t *testing.T, handler http.HandlerFunc) *telemetryMount
 	}
 	go func() { m.exitErr = m.cmd.Wait(); _ = output.Close(); close(m.done) }()
 	t.Cleanup(func() {
-		if mounted, err := isMounted(m.mountPath); err != nil || mounted {
-			if err := unmount(binary, m.mountPath, false); err != nil {
-				t.Error("normal test cleanup unmount failed:", err)
-				if err := unmount(binary, m.mountPath, true); err != nil {
-					t.Error("lazy test cleanup unmount failed:", err)
-				}
-			}
-		}
 		select {
 		case <-m.done:
 		case <-time.After(15 * time.Second):
-			_ = m.cmd.Process.Kill()
-			<-m.done
-			t.Error("test worker required forced cleanup")
+			t.Error("mount launcher required forced cleanup")
+			if err := m.cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
+				t.Error("stop mount launcher:", err)
+				return
+			}
+			select {
+			case <-m.done:
+			case <-time.After(5 * time.Second):
+				t.Error("mount launcher did not exit")
+				return
+			}
+		}
+		if err := cleanupDaemonMount(binary, m.mountPath, m.cmd.Args); err != nil {
+			t.Error("mount daemon cleanup:", err)
 		}
 	})
 	return m
+}
+
+func cleanupDaemonMount(binary, mountPath string, args []string) error {
+	mounted, mountErr := isMounted(mountPath)
+	if mounted {
+		mountErr = unmount(binary, mountPath, false)
+	}
+	daemonErr := stopMountDaemons(args, mounted && mountErr == nil)
+	// A daemon might have mounted after the first check but before it was stopped.
+	stillMounted, checkErr := isMounted(mountPath)
+	if stillMounted {
+		checkErr = unmount(binary, mountPath, true)
+	}
+	return errors.Join(mountErr, daemonErr, checkErr)
+}
+
+// The launcher has exited. Match the inherited arguments, including the unique
+// mount and config paths, because a stalled daemon may not have written its PID.
+func stopMountDaemons(args []string, graceful bool) error {
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return err
+	}
+	want := strings.Join(args, "\x00") + "\x00"
+	var errs []error
+	for _, entry := range entries {
+		pid, err := strconv.Atoi(entry.Name())
+		if err != nil || pid <= 1 {
+			continue
+		}
+		cmdlinePath := filepath.Join("/proc", entry.Name(), "cmdline")
+		cmdline, err := os.ReadFile(cmdlinePath)
+		if err != nil || string(cmdline) != want {
+			continue
+		}
+		if err := stopMountDaemon(pid, cmdlinePath, want, graceful); err != nil {
+			errs = append(errs, fmt.Errorf("stop mount daemon %d: %w", pid, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func stopMountDaemon(pid int, cmdlinePath, want string, graceful bool) error {
+	fd, err := unix.PidfdOpen(pid, 0)
+	if errors.Is(err, unix.ESRCH) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer unix.Close(fd)
+	// Recheck identity after opening the pidfd so a reused PID is never killed.
+	cmdline, err := os.ReadFile(cmdlinePath)
+	if errors.Is(err, os.ErrNotExist) || (err == nil && string(cmdline) != want) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if graceful {
+		exited, err := waitMountDaemon(fd, 7*time.Second)
+		if err != nil || exited {
+			return err
+		}
+	}
+	if err := unix.PidfdSendSignal(fd, unix.SIGKILL, nil, 0); err != nil && !errors.Is(err, unix.ESRCH) {
+		return err
+	}
+	exited, err := waitMountDaemon(fd, 5*time.Second)
+	if err == nil && !exited {
+		return errors.New("did not exit after SIGKILL")
+	}
+	return err
+}
+
+func waitMountDaemon(fd int, timeout time.Duration) (bool, error) {
+	deadline := time.Now().Add(timeout)
+	poll := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
+	for {
+		n, err := unix.Poll(poll, int(max(0, time.Until(deadline).Milliseconds())))
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		return n > 0 && poll[0].Revents&unix.POLLIN != 0, err
+	}
 }
 
 func isMounted(path string) (bool, error) {
