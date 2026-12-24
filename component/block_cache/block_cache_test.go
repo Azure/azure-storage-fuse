@@ -304,7 +304,9 @@ func (suite *blockCacheTestSuite) TestConfigureBlockSize() {
 		suite.Run(tc.name, func() {
 			config.ResetConfig()
 			suite.T().Cleanup(config.ResetConfig)
-			cfg := fmt.Sprintf("block_cache:\n  %s\n  mem-size-mb: 1\n  prefetch: 0\n  path: %s\n  disk-size-mb: 64\n", tc.setting, suite.T().TempDir())
+			cache := suite.T().TempDir()
+			suite.Require().NoError(os.Chmod(cache, 0700))
+			cfg := fmt.Sprintf("block_cache:\n  %s\n  mem-size-mb: 1\n  prefetch: 0\n  path: %s\n  disk-size-mb: 64\n", tc.setting, cache)
 			suite.Require().NoError(config.ReadConfigFromReader(strings.NewReader(cfg)))
 			bc := NewBlockCacheComponent().(*BlockCache)
 			err := bc.Configure(true)
@@ -312,6 +314,7 @@ func (suite *blockCacheTestSuite) TestConfigureBlockSize() {
 				suite.assert.ErrorContains(err, "block size must be at least one byte")
 			} else {
 				suite.Require().NoError(err)
+				suite.T().Cleanup(func() { suite.NoError(bc.diskRoot.Close()) })
 				suite.assert.Equal(tc.wantBytes, bc.blockSize)
 			}
 		})
