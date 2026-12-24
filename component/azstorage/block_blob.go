@@ -396,9 +396,7 @@ func (bb *BlockBlob) RenameFile(source string, target string, srcAttr *internal.
 		return err
 	}
 
-	if dstLMT != nil {
-		modifyLMTandEtag(srcAttr, dstLMT, dstETag)
-	}
+	modifyLMTandEtag(srcAttr, dstLMT, dstETag)
 
 	log.Trace("BlockBlob::RenameFile : %s -> %s done", source, target)
 

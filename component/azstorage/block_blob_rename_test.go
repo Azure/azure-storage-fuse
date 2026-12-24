@@ -29,6 +29,7 @@ type fakeCopy struct {
 	start   string   // copy status that Copy Blob returns
 	polls   []string // copy status that each poll returns, "error" fails the poll, "other" reports another copy
 	deletes []string // paths of the deleted blobs, with their If-Match condition if any
+	noLMT   bool
 }
 
 func (f *fakeCopy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -36,7 +37,9 @@ func (f *fakeCopy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer f.mu.Unlock()
 
 	w.Header().Set("ETag", `"0x8D1"`)
-	w.Header().Set("Last-Modified", "Mon, 01 Jan 2024 00:00:00 GMT")
+	if !f.noLMT {
+		w.Header().Set("Last-Modified", "Mon, 01 Jan 2024 00:00:00 GMT")
+	}
 	switch r.Method {
 	case http.MethodPut:
 		w.Header().Set("x-ms-copy-id", "copy-1")
@@ -84,8 +87,10 @@ func TestBlockBlobRenameFileDeletesSourceOnlyAfterCopySucceeds(t *testing.T) {
 		polls   []string
 		renamed bool
 		deletes []string
+		noLMT   bool
 	}{
 		{name: "copy succeeds at once", start: "success", renamed: true, deletes: []string{"/account/container/src"}},
+		{name: "copy succeeds without last modified", start: "success", renamed: true, noLMT: true, deletes: []string{"/account/container/src"}},
 		{name: "copy succeeds later", start: "pending", polls: []string{"pending", "success"}, renamed: true, deletes: []string{"/account/container/src"}},
 		{name: "copy fails", start: "pending", polls: []string{"failed"}, deletes: []string{`/account/container/dst "0x8D1"`}},
 		{name: "copy is aborted", start: "pending", polls: []string{"aborted"}, deletes: []string{`/account/container/dst "0x8D1"`}},
@@ -93,7 +98,7 @@ func TestBlockBlobRenameFileDeletesSourceOnlyAfterCopySucceeds(t *testing.T) {
 		{name: "copy is replaced by another copy", start: "pending", polls: []string{"other"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			fake := &fakeCopy{start: tc.start, polls: tc.polls}
+			fake := &fakeCopy{start: tc.start, polls: tc.polls, noLMT: tc.noLMT}
 			srv := httptest.NewServer(fake)
 			t.Cleanup(srv.Close)
 
@@ -103,14 +108,18 @@ func TestBlockBlobRenameFileDeletesSourceOnlyAfterCopySucceeds(t *testing.T) {
 			require.NoError(t, err)
 			bb := &BlockBlob{Container: cli}
 
-			attr := &internal.ObjAttr{}
+			originalTime := time.Unix(123, 0)
+			attr := &internal.ObjAttr{ETag: "old-etag", Mtime: originalTime}
 			err = bb.RenameFile("src", "dst", attr)
 			if tc.renamed {
 				require.NoError(t, err)
 				assert.Equal(t, "0x8D1", attr.ETag)
+				if tc.noLMT {
+					assert.Equal(t, originalTime, attr.Mtime)
+				}
 			} else {
 				require.Error(t, err)
-				assert.Empty(t, attr.ETag)
+				assert.Equal(t, "old-etag", attr.ETag)
 			}
 			assert.Equal(t, tc.deletes, fake.deletes)
 			assert.Empty(t, fake.polls)
