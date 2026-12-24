@@ -148,7 +148,7 @@ func (p *lruPolicy) CachePurge(name string) {
 }
 
 func (p *lruPolicy) CachePurgeNow(name string) {
-	p.files.uncache(name)
+	p.files.requestPurge(name)
 	if !p.deleteItem(name) {
 		p.queuePurge(name)
 	}
@@ -306,18 +306,24 @@ func (p *lruPolicy) deleteItem(name string) bool {
 
 	// The file was removed from the cached files when its deletion was decided, without its lock. If it's cached again,
 	// an operation has used it since, or put a new local copy at its name, for example by renaming another file over it.
-	if p.files.isCached(name) {
+	pending := entry.pendingPurge.Load()
+	if !pending && p.files.isCached(name) {
 		log.Debug("lruPolicy::DeleteItem : %s was cached again, keeping it", name)
 		return true
 	}
 
 	// A failed upload can leave the only copy on disk even after the last handle closes.
-	if len(entry.handles) > 0 || entry.failedUpload.Load() {
+	if entry.failedUpload.Load() || len(entry.handles) > 0 {
 		log.Debug("lruPolicy::DeleteItem : Keeping open or unuploaded file %s", name)
-		p.CacheValid(name)
+		if !pending || entry.failedUpload.Load() {
+			p.CacheValid(name)
+		}
 		return true
 	}
 
+	if pending {
+		p.files.uncache(name)
+	}
 	err := p.files.deleteLocalCopy(entry, p.local)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		log.Err("lruPolicy::DeleteItem : failed to delete local file %s [%s]", name, err.Error())

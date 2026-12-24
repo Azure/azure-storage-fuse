@@ -162,7 +162,7 @@ func (fc *FileCache) ReadDir(options internal.ReadDirOptions) ([]*internal.ObjAt
 			entryPath := filepath.Join(options.Name, entry.Name())
 
 			info, err := fc.local.stat(entryPath) // Grab local cache attributes
-			if err == nil && !info.IsDir() {
+			if err == nil && !info.IsDir() && !fc.files.copyInvalidated(entryPath) {
 				idx, ok := pathToIndex[entryPath] // Grab the index of the corresponding storage attributes
 
 				if ok { // Case 3 (file in storage and in local cache) so update the relevant attributes
@@ -199,14 +199,33 @@ func (fc *FileCache) StreamDir(options internal.StreamDirOptions) ([]*internal.O
 	}
 
 	attrs, token, err := fc.NextComponent().StreamDir(options)
-	if err != nil && (!errors.Is(err, fs.ErrNotExist) || !fc.hasRetainedDescendant(options.Name)) {
+	// Scan at most once per page, and only when storage missed the directory or a local child directory.
+	var retainedChildren map[string]bool
+	loadRetainedChildren := func() map[string]bool {
+		if retainedChildren == nil {
+			retainedChildren = make(map[string]bool)
+			prefix := options.Name
+			if prefix != "" {
+				prefix = internal.ExtendDirName(prefix)
+			}
+			fc.files.rangeFailedUploads(func(path string) bool {
+				if relative, ok := strings.CutPrefix(path, prefix); ok {
+					child, _, nested := strings.Cut(relative, "/")
+					// Direct files count for the missing-directory check but do not expose a child directory.
+					retainedChildren[child] = retainedChildren[child] || nested
+				}
+				return true
+			})
+		}
+		return retainedChildren
+	}
+	if err != nil && (!errors.Is(err, fs.ErrNotExist) || len(loadRetainedChildren()) == 0) {
 		log.Err("FileCache::StreamDir : error fetching storage list of %s [%s]", options.Name, err.Error())
 		return attrs, token, err
 	}
 
 	if token == "" {
 		// This is the last set of objects retrieved from container so we need to add local files here
-		storageEntries := len(attrs)
 		dirents, readErr := fc.local.readDir(options.Name)
 
 		if readErr == nil {
@@ -217,18 +236,18 @@ func (fc *FileCache) StreamDir(options internal.StreamDirOptions) ([]*internal.O
 			for _, entry := range dirents {
 				entryPath := filepath.Join(options.Name, entry.Name())
 
-				info, statErr := fc.local.stat(entryPath) // Grab local cache attributes
-				if statErr == nil && !fc.files.localStale(entryPath) &&
-					(!info.IsDir() || fc.hasRetainedDescendant(entryPath)) {
-					if listed == nil {
-						listed = make(map[string]struct{}, len(attrs))
-						for _, attr := range attrs {
-							listed[attr.Path] = struct{}{}
-						}
+				if listed == nil {
+					listed = make(map[string]struct{}, len(attrs))
+					for _, attr := range attrs {
+						listed[attr.Path] = struct{}{}
 					}
-					if _, ok := listed[entryPath]; ok {
-						continue
-					}
+				}
+				if _, ok := listed[entryPath]; ok {
+					continue
+				}
+				info, statErr := fc.local.stat(entryPath)
+				if statErr == nil && !fc.files.localStale(entryPath) && !fc.files.copyInvalidated(entryPath) &&
+					(!info.IsDir() || loadRetainedChildren()[entry.Name()]) {
 					// This is an overhead for streamdir for now
 					// As list is paginated we have no way to know whether this particular item exists both in local cache
 					// and container or not. So we rely on getAttr to tell if entry was cached then it exists in storage too
@@ -239,9 +258,6 @@ func (fc *FileCache) StreamDir(options internal.StreamDirOptions) ([]*internal.O
 						attr := newObjAttr(entryPath, info)
 						attrs = append(attrs, attr)
 					}
-				}
-				if len(attrs) > storageEntries {
-					err = nil // A local listing is available even if the directory no longer exists in storage.
 				}
 			}
 		}

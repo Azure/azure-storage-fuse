@@ -118,7 +118,7 @@ func (fc *FileCache) GetAttr(options internal.GetAttrOptions) (*internal.ObjAttr
 	if !exists && err == nil && info.IsDir() && fc.hasRetainedDescendant(options.Name) {
 		return newObjAttr(options.Name, info), nil
 	}
-	if err == nil && !info.IsDir() {
+	if err == nil && !info.IsDir() && !fc.files.copyInvalidated(options.Name) {
 		if exists { // Case 3 (file in storage and in local cache) so update the relevant attributes
 			// Use the local copy's size and time unless an operation is downloading, changing or deleting it to match
 			// storage: then they may be wrong.
@@ -235,6 +235,7 @@ func (fc *FileCache) RenameFile(options internal.RenameFileOptions) error {
 		fc.policy.CachePurge(options.Dst)
 	} else {
 		dstEntry.failedUpload.Store(false)
+		dstEntry.pendingPurge.Store(false)
 		// The local copy has the new name now, and so does what file_cache knows about it: when it was downloaded,
 		// that storage doesn't have its mode yet, and its open handles, which upload it under the new name. A pending
 		// chmod of the destination stays, because a Chmod of the destination can record one for the renamed copy

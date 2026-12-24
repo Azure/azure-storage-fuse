@@ -1288,7 +1288,7 @@ func (suite *fileCacheTestSuite) TestRenameDirKeepsLateFailedUploadAtSource() {
 	ac := attr_cache.NewAttrCacheComponent()
 	ac.SetNextComponent(mockComponent)
 	suite.Require().NoError(ac.Configure(true))
-	fc, cachePath, cleanup := suite.setupFileCacheForFlush(ac)
+	fc, cachePath, cleanup := suite.setupFileCacheForFlush(ac, 0)
 	defer cleanup()
 
 	options := internal.RenameDirOptions{Src: "drafts", Dst: "published"}
@@ -1346,6 +1346,77 @@ func (suite *fileCacheTestSuite) TestRenameDirKeepsLateFailedUploadAtSource() {
 	suite.Require().Len(attrs, 1)
 	suite.Equal(src, attrs[0].Path)
 	suite.expectRetainedData(fc, src, data)
+}
+
+func (suite *fileCacheTestSuite) TestRenameDirFailurePurgesOpenCleanCopiesOnLastClose() {
+	mockComponent := internal.NewMockComponent(gomock.NewController(suite.T()))
+	mockComponent.EXPECT().Start(gomock.Any()).Return(nil)
+	mockComponent.EXPECT().Stop().Return(nil)
+	fc, cachePath, cleanup := suite.setupFileCacheForFlush(mockComponent, 120)
+	defer cleanup()
+
+	options := internal.RenameDirOptions{Src: "drafts", Dst: "published"}
+	name := filepath.Join(options.Src, "report.txt")
+	path := filepath.Join(cachePath, name)
+	suite.Require().NoError(os.MkdirAll(filepath.Dir(path), 0700))
+	suite.Require().NoError(os.WriteFile(path, []byte("cached"), 0600))
+	open := internal.OpenFileOptions{Name: name, Flags: os.O_RDONLY}
+	first, err := fc.OpenFile(open)
+	suite.Require().NoError(err)
+	mockComponent.EXPECT().RenameDir(options).Return(syscall.EIO)
+	suite.Require().ErrorIs(fc.RenameDir(options), syscall.EIO)
+
+	// A second open can cache the name again but must not cancel the pending purge.
+	second, err := fc.OpenFile(open)
+	suite.Require().NoError(err)
+	suite.Require().NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: first}))
+	data, err := io.ReadAll(second.GetFileObject())
+	suite.Require().NoError(err)
+	suite.Equal("cached", string(data))
+	suite.FileExists(path)
+	suite.Require().NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: second}))
+	suite.NoFileExists(path)
+
+	mockComponent.EXPECT().GetAttr(internal.GetAttrOptions{Name: name}).Return(nil, syscall.ENOENT)
+	_, err = fc.GetAttr(internal.GetAttrOptions{Name: name})
+	suite.ErrorIs(err, syscall.ENOENT)
+}
+
+func (suite *fileCacheTestSuite) TestRenameDirFailureHidesCleanCopyWhenDeletionFails() {
+	fc, mockComponent, cachePath, cleanup := suite.setupMockFileCacheForFlush(gomock.NewController(suite.T()))
+	defer cleanup()
+
+	options := internal.RenameDirOptions{Src: "drafts", Dst: "published"}
+	name := filepath.Join(options.Src, "report.txt")
+	path := filepath.Join(cachePath, name)
+	parent := filepath.Dir(path)
+	suite.Require().NoError(os.Mkdir(parent, 0700))
+	suite.Require().NoError(os.WriteFile(path, []byte("cached"), 0600))
+	probe := filepath.Join(parent, "probe")
+	suite.Require().NoError(os.WriteFile(probe, nil, 0600))
+	suite.Require().NoError(os.Chmod(parent, 0500))
+	defer func() { suite.NoError(os.Chmod(parent, 0700)) }()
+	if err := os.Remove(probe); err == nil {
+		suite.T().Skip("removal succeeded; directory permission denial cannot be exercised")
+	} else {
+		suite.Require().ErrorIs(err, fs.ErrPermission)
+	}
+	fc.policy.CacheValid(name)
+	mockComponent.EXPECT().RenameDir(options).Return(syscall.EIO)
+	suite.Require().ErrorIs(fc.RenameDir(options), syscall.EIO)
+	suite.FileExists(path)
+
+	mockComponent.EXPECT().GetAttr(internal.GetAttrOptions{Name: name}).Return(nil, syscall.ENOENT).Times(2)
+	_, err := fc.GetAttr(internal.GetAttrOptions{Name: name})
+	suite.ErrorIs(err, syscall.ENOENT)
+	_, err = fc.OpenFile(internal.OpenFileOptions{Name: name, Flags: os.O_RDONLY})
+	suite.ErrorIs(err, syscall.ENOENT)
+
+	stream := internal.StreamDirOptions{Name: options.Src}
+	mockComponent.EXPECT().StreamDir(stream).Return(nil, "", nil)
+	attrs, _, err := fc.StreamDir(stream)
+	suite.NoError(err)
+	suite.Empty(attrs)
 }
 
 func (suite *fileCacheTestSuite) TestRenameDirFailureDuringFailedUpload() {
@@ -2168,13 +2239,13 @@ func (suite *fileCacheTestSuite) setupMockFileCacheForFlush(mockCtrl *gomock.Con
 	mockComponent := internal.NewMockComponent(mockCtrl)
 	mockComponent.EXPECT().Start(gomock.Any()).Return(nil).Times(1)
 	mockComponent.EXPECT().Stop().Return(nil).Times(1)
-	fc, cachePath, cleanup := suite.setupFileCacheForFlush(mockComponent)
+	fc, cachePath, cleanup := suite.setupFileCacheForFlush(mockComponent, 0)
 	return fc, mockComponent, cachePath, cleanup
 }
 
-func (suite *fileCacheTestSuite) setupFileCacheForFlush(next internal.Component) (*FileCache, string, func()) {
+func (suite *fileCacheTestSuite) setupFileCacheForFlush(next internal.Component, timeout int) (*FileCache, string, func()) {
 	cachePath := filepath.Join(suite.T().TempDir(), "file_cache")
-	cfg := fmt.Sprintf("file_cache:\n  path: %s\n  offload-io: true\n  timeout-sec: 0", cachePath)
+	cfg := fmt.Sprintf("file_cache:\n  path: %s\n  offload-io: true\n  timeout-sec: %d", cachePath, timeout)
 
 	// Overwrite global config to configure the independent FileCache, then immediately
 	// restore the original config so the suite-level components are unaffected.
@@ -5307,6 +5378,26 @@ func (suite *fileCacheTestSuite) TestStreamDirListsCommittedFileOnce() {
 		listed = append(listed, a.Path)
 	}
 	suite.ElementsMatch([]string{"committed", "local-only"}, listed)
+}
+
+func BenchmarkStreamDirWithCachedSubdirectories(b *testing.B) {
+	require.NoError(b, log.SetDefaultLogger("silent", common.LogConfig{Level: common.ELogLevel.LOG_DEBUG()}))
+	mockComponent := internal.NewMockComponent(gomock.NewController(b))
+	fc := &FileCache{local: &localStore{dir: b.TempDir()}, files: newFileTable()}
+	fc.SetNextComponent(mockComponent)
+	for i := range 1000 {
+		name := strconv.Itoa(i)
+		require.NoError(b, os.Mkdir(filepath.Join(fc.local.dir, name), 0700))
+		fc.files.used(name + "/cached")
+	}
+	opts := internal.StreamDirOptions{}
+	mockComponent.EXPECT().StreamDir(opts).Return(nil, "", nil).AnyTimes()
+	for b.Loop() {
+		_, _, err := fc.StreamDir(opts)
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
 }
 
 // DeleteFile, RenameFile and TruncateFile change a file in storage before they change its local copy to match. Until

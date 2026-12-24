@@ -52,6 +52,7 @@ func (fc *FileCache) CreateFile(options internal.CreateFileOptions) (*handlemap.
 		return nil, err
 	}
 	entry.failedUpload.Store(false)
+	entry.pendingPurge.Store(false)
 	// The user might change permissions WHILE creating the file therefore we need to account for that
 	if options.Mode != common.DefaultFilePermissionBits {
 		entry.chmodPending.Store(true)
@@ -119,6 +120,7 @@ func (fc *FileCache) isDownloadRequired(name string, entry *fileEntry) (download
 		downloadRequired = true
 	}
 
+	invalidated := len(entry.handles) == 0 && entry.copyInvalidated()
 	retainLocal := fileExists && entry.failedUpload.Load()
 	if retainLocal {
 		downloadRequired = false
@@ -127,6 +129,8 @@ func (fc *FileCache) isDownloadRequired(name string, entry *fileEntry) (download
 		// In this case we cannot redownload the file from container
 		log.Info("FileCache::isDownloadRequired : Need to re-download %s, but skipping as handle is already open", name)
 		downloadRequired = false
+	} else if invalidated {
+		downloadRequired = true
 	}
 
 	// A file with open handles isn't downloaded again, see above: that would replace the local copy that the handles
@@ -147,7 +151,7 @@ func (fc *FileCache) isDownloadRequired(name string, entry *fileEntry) (download
 		}
 	}
 
-	if downloadRequired && fileExists && errors.Is(err, fs.ErrNotExist) {
+	if downloadRequired && fileExists && !invalidated && errors.Is(err, fs.ErrNotExist) {
 		// Storage doesn't have the file, so the local copy is all there is, for example because its upload failed.
 		log.Info("FileCache::isDownloadRequired : %s is not in storage, keeping the local copy", name)
 		downloadRequired = false
@@ -194,6 +198,9 @@ func (fc *FileCache) OpenFile(options internal.OpenFileOptions) (*handlemap.Hand
 
 	// return err in case of authorization permission mismatch
 	if errors.Is(err, syscall.EACCES) {
+		return nil, err
+	}
+	if decision.required && entry.copyInvalidated() && errors.Is(err, fs.ErrNotExist) {
 		return nil, err
 	}
 
@@ -295,6 +302,7 @@ func (fc *FileCache) download(entry *fileEntry, options internal.OpenFileOptions
 
 	// Update the last download time of this file
 	entry.downloadTime = time.Now()
+	entry.pendingPurge.Store(false)
 
 	log.Debug("FileCache::OpenFile : Download of %s is complete", options.Name)
 	_ = f.Close()
@@ -430,9 +438,8 @@ func (fc *FileCache) ReleaseFile(options internal.ReleaseFileOptions) error {
 		return err
 	}
 
-	// If it is an fsync op then purge the file
-	if options.Handle.Fsynced() {
-		log.Trace("FileCache::releaseFileInternal : fsync/sync op, purging %s", name)
+	if options.Handle.Fsynced() || entry.pendingPurge.Load() {
+		log.Trace("FileCache::releaseFileInternal : purging %s", name)
 
 		// Another handle may still have the local copy open. In that case, leave deletion to the cache policy, which
 		// skips files with open handles.

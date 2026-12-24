@@ -47,6 +47,13 @@ type fileEntry struct {
 
 	// Written under mu; directory scans read it without taking individual file locks.
 	failedUpload atomic.Bool
+
+	// Explicit rename cleanup survives touches and reopens while the old copy is still open.
+	pendingPurge atomic.Bool
+}
+
+func (e *fileEntry) copyInvalidated() bool {
+	return e.pendingPurge.Load() && !e.failedUpload.Load()
 }
 
 // openFile is what file_cache keeps for an open handle: the name of the file whose local copy the handle has open.
@@ -174,6 +181,11 @@ func (t *fileTable) localStale(name string) bool {
 	return ok && v.(*fileEntry).localStale.Load()
 }
 
+func (t *fileTable) copyInvalidated(name string) bool {
+	v, ok := t.entries.Load(name)
+	return ok && v.(*fileEntry).copyInvalidated()
+}
+
 // rangeFailedUploads visits retained files until visit returns false.
 func (t *fileTable) rangeFailedUploads(visit func(name string) bool) {
 	t.entries.Range(func(key, value any) bool {
@@ -193,6 +205,7 @@ func (t *fileTable) deleteLocalCopy(e *fileEntry, local *localStore) error {
 		e.downloadTime = time.Time{}
 		e.chmodPending.Store(false)
 		e.failedUpload.Store(false)
+		e.pendingPurge.Store(false)
 	}
 	return err
 }
@@ -217,6 +230,8 @@ func (t *fileTable) moveRetainedCopy(src, dst *fileEntry, local *localStore) err
 	dst.chmodPending.Store(src.chmodPending.Swap(false))
 	dst.failedUpload.Store(true)
 	src.failedUpload.Store(false)
+	dst.pendingPurge.Store(false)
+	src.pendingPurge.Store(false)
 	return nil
 }
 
@@ -274,7 +289,7 @@ func (t *fileTable) release(e *fileEntry) {
 func (t *fileTable) removeIfUnneeded(e *fileEntry) {
 	// Without references, only the caller can hold the entry's lock, so its fields can be read here.
 	if e.refs == 0 && e.cached == nil && len(e.handles) == 0 && e.downloadTime.IsZero() &&
-		!e.chmodPending.Load() && !e.failedUpload.Load() {
+		!e.chmodPending.Load() && !e.failedUpload.Load() && !e.pendingPurge.Load() {
 		t.entries.Delete(e.name)
 	}
 }
@@ -320,6 +335,14 @@ func (t *fileTable) uncache(name string) {
 	if v, ok := t.entries.Load(name); ok {
 		t.removeCached(v.(*fileEntry))
 	}
+}
+
+func (t *fileTable) requestPurge(name string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	entry := t.get(name)
+	entry.pendingPurge.Store(true)
+	t.removeCached(entry)
 }
 
 // takeUnused removes up to limit files that weren't used since cutoff from the cached files, least recently used
