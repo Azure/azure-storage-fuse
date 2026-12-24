@@ -530,11 +530,12 @@ func TestLRUPolicyTestSuite(t *testing.T) {
 
 // startBenchmarkPolicy returns a started policy with files cached files, and their names.
 func startBenchmarkPolicy(b *testing.B, files int) (*lruPolicy, []string) {
+	b.Helper()
 	if err := log.SetDefaultLogger("silent", common.LogConfig{Level: common.ELogLevel.LOG_DEBUG()}); err != nil {
 		b.Fatal(err)
 	}
 	p := NewLRUPolicy(cachePolicyConfig{
-		local:         &localStore{dir: b.TempDir()},
+		local:         newTestLocalStore(b),
 		maxEviction:   defaultMaxEviction,
 		highThreshold: defaultMaxThreshold,
 		lowThreshold:  defaultMinThreshold,
@@ -543,7 +544,11 @@ func startBenchmarkPolicy(b *testing.B, files int) (*lruPolicy, []string) {
 	if err := p.StartPolicy(); err != nil {
 		b.Fatal(err)
 	}
-	b.Cleanup(func() { _ = p.ShutdownPolicy() })
+	b.Cleanup(func() {
+		if err := p.ShutdownPolicy(); err != nil {
+			b.Error(err)
+		}
+	})
 
 	names := make([]string, files)
 	for i := range names {

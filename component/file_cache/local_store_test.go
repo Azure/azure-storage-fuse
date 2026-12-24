@@ -29,7 +29,7 @@ func (suite *localStoreTestSuite) SetupTest() {
 	suite.store = newTestLocalStore(suite.T())
 }
 
-func newTestLocalStore(t *testing.T) *localStore {
+func newTestLocalStore(t testing.TB) *localStore {
 	t.Helper()
 	dir := t.TempDir()
 	require.NoError(t, os.Chmod(dir, 0700))
