@@ -4266,10 +4266,13 @@ func TestConfigChangeRestartWarning(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			logConfig := common.LogConfig{Level: common.ELogLevel.LOG_WARNING(), FilePath: filepath.Join(t.TempDir(), "reload.log")}
 			require.NoError(t, log.SetDefaultLogger("silent", logConfig))
-			cfg := fmt.Sprintf("file_cache:\n  path: %q\n", t.TempDir())
+			cache := t.TempDir()
+			require.NoError(t, os.Chmod(cache, 0700))
+			cfg := fmt.Sprintf("file_cache:\n  path: %q\n", cache)
 			require.NoError(t, config.ReadConfigFromReader(strings.NewReader(cfg+tc.before)))
 			fc := NewFileCacheComponent().(*FileCache)
 			require.NoError(t, fc.Configure(true))
+			t.Cleanup(func() { assert.NoError(t, fc.local.root.Close()) })
 			mountTimeout, mountAllowNonEmpty := fc.cacheTimeout, fc.allowNonEmpty
 
 			require.NoError(t, config.ReadConfigFromReader(strings.NewReader(cfg+tc.after)))
