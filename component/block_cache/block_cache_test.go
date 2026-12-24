@@ -1343,6 +1343,35 @@ func (suite *blockCacheTestSuite) TestDeleteFilePreservesStorageResultOnCacheFai
 	suite.ErrorIs(tobj.blockCache.DeleteFile(opts), os.ErrNotExist)
 }
 
+func (suite *blockCacheTestSuite) TestRenameFilePreservesStorageResultOnCacheFailure() {
+	tobj, err := setupPipeline("")
+	suite.Require().NoError(err)
+	defer tobj.cleanupPipeline()
+
+	bc := tobj.blockCache
+	opts := internal.RenameFileOptions{Src: "report", Dst: "archive"}
+	src := filepath.Join(tobj.fake_storage_path, opts.Src)
+	dst := filepath.Join(tobj.fake_storage_path, opts.Dst)
+	suite.Require().NoError(os.WriteFile(src, []byte("new"), 0600))
+	srcBlock := filepath.Join(bc.tmpPath, opts.Src+"::0")
+	staleBlock := filepath.Join(bc.tmpPath, opts.Dst+"::1")
+	suite.Require().NoError(os.WriteFile(srcBlock, []byte("new"), 0600))
+	suite.Require().NoError(os.WriteFile(staleBlock, []byte("old"), 0600))
+	blocked := filepath.Join(bc.tmpPath, opts.Dst+"::0")
+	suite.Require().NoError(os.Mkdir(blocked, 0700))
+	suite.Require().NoError(os.WriteFile(filepath.Join(blocked, "child"), nil, 0600))
+
+	suite.Require().NoError(bc.RenameFile(opts))
+	data, err := os.ReadFile(dst)
+	suite.Require().NoError(err)
+	suite.Equal("new", string(data))
+	for _, path := range []string{src, srcBlock, staleBlock} {
+		_, err := os.Lstat(path)
+		suite.ErrorIs(err, os.ErrNotExist)
+	}
+	suite.FileExists(filepath.Join(blocked, "child"))
+}
+
 func (suite *blockCacheTestSuite) TestDeleteAndRenameDirAndFile() {
 	tobj, err := setupPipeline("")
 	defer tobj.cleanupPipeline()

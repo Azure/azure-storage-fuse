@@ -1889,12 +1889,18 @@ func (bc *BlockCache) RenameFile(options internal.RenameFileOptions) error {
 		return err
 	}
 
-	return bc.forDiskFileBlock(options.Src, func(path, suffix string) error {
-		if !filepath.IsLocal(options.Dst) || filepath.Clean(options.Dst) != options.Dst || options.Dst == "." {
-			return fs.ErrInvalid
-		}
-		return common.RenameCacheEntry(bc.diskRoot, path, options.Dst+"::"+suffix)
-	})
+	// Old destination blocks are stale even if the source had no cached blocks.
+	cacheErr := bc.invalidateDiskFile(options.Dst)
+	if cacheErr == nil {
+		cacheErr = bc.forDiskFileBlock(options.Src, func(path, suffix string) error {
+			return common.RenameCacheEntry(bc.diskRoot, path, options.Dst+"::"+suffix)
+		})
+	}
+	if cacheErr != nil {
+		cleanupErr := errors.Join(bc.invalidateDiskFile(options.Src), bc.invalidateDiskFile(options.Dst))
+		log.Warn("BlockCache::RenameFile : renamed %s to %s in storage but failed to update cached blocks [%v]", options.Src, options.Dst, errors.Join(cacheErr, cleanupErr))
+	}
+	return nil
 }
 
 func (bc *BlockCache) invalidateDiskFile(name string) error {
@@ -1930,9 +1936,7 @@ func (bc *BlockCache) forDiskFileBlock(name string, visit func(path, suffix stri
 			if suffix == "" || strings.Trim(suffix, "0123456789") != "" {
 				continue
 			}
-			if visitErr := visit(filepath.Join(dir, entry), suffix); visitErr != nil {
-				return errors.Join(err, visitErr)
-			}
+			err = errors.Join(err, visit(filepath.Join(dir, entry), suffix))
 		}
 	}
 	return err
