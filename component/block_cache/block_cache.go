@@ -7,8 +7,10 @@ import (
 	"bytes"
 	"container/list"
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"math"
 	"os"
 	"path/filepath"
@@ -25,6 +27,7 @@ import (
 	"github.com/Azure/azure-storage-fuse/v2/internal"
 	"github.com/Azure/azure-storage-fuse/v2/internal/handlemap"
 	"github.com/vibhansa-msft/tlru"
+	"golang.org/x/sys/unix"
 )
 
 /* NOTES:
@@ -38,10 +41,11 @@ import (
 type BlockCache struct {
 	internal.BaseComponent
 
-	blockSize       uint64          // Size of each block to be cached
-	memSize         uint64          // Mem size to be used for caching at the startup
-	mntPath         string          // Mount path
-	tmpPath         string          // Disk path where these blocks will be cached
+	blockSize       uint64 // Size of each block to be cached
+	memSize         uint64 // Mem size to be used for caching at the startup
+	mntPath         string // Mount path
+	tmpPath         string // Disk path where these blocks will be cached
+	diskRoot        *os.Root
 	diskSize        uint64          // Size of disk space allocated for the caching
 	diskTimeout     uint32          // Timeout for which disk blocks will be cached
 	workers         uint32          // Number of threads working to fetch the blocks
@@ -58,6 +62,10 @@ type BlockCache struct {
 	stream          *Stream
 	lazyWrite       bool           // Flag to indicate if lazy write is enabled
 	fileCloseOpt    sync.WaitGroup // Wait group to wait for all async close operations to complete
+	releaseMu       sync.Mutex
+	stopping        bool
+	workersStopped  bool
+	lateReleases    []*handlemap.Handle
 }
 
 // Structure defining your config parameters
@@ -104,14 +112,27 @@ func (bc *BlockCache) SetNextComponent(nc internal.Component) {
 // Start : Pipeline calls this method to start the component functionality
 //
 //	this shall not Block the call otherwise pipeline will not start
-func (bc *BlockCache) Start(ctx context.Context) error {
+func (bc *BlockCache) Start(ctx context.Context) (retErr error) {
 	log.Trace("BlockCache::Start : Starting component %s", bc.Name())
+
+	defer func() {
+		if retErr != nil && bc.diskRoot != nil {
+			retErr = errors.Join(retErr, bc.diskRoot.Close())
+			bc.diskRoot = nil
+		}
+	}()
 
 	bc.blockPool = NewBlockPool(bc.blockSize, bc.memSize)
 	if bc.blockPool == nil {
 		log.Err("BlockCache::Start : failed to init block pool")
 		return fmt.Errorf("config error in %s [failed to init block pool]", bc.Name())
 	}
+	defer func() {
+		if retErr != nil {
+			bc.blockPool.Terminate()
+			bc.blockPool = nil
+		}
+	}()
 
 	bc.threadPool = newThreadPool(bc.workers, bc.download, bc.upload)
 	if bc.threadPool == nil {
@@ -119,18 +140,18 @@ func (bc *BlockCache) Start(ctx context.Context) error {
 		return fmt.Errorf("config error in %s [failed to init thread pool]", bc.Name())
 	}
 
-	// Start the thread pool and keep it ready for download
-	log.Debug("BlockCache::Start : Starting thread pool")
-	bc.threadPool.Start()
-
 	// If disk caching is enabled then start the disk eviction policy
-	if bc.tmpPath != "" {
+	if bc.diskRoot != nil {
 		err := bc.diskPolicy.Start()
 		if err != nil {
 			log.Err("BlockCache::Start : failed to start diskpolicy [%s]", err.Error())
-			return fmt.Errorf("failed to start  disk-policy for block-cache")
+			return fmt.Errorf("failed to start disk policy for block-cache: %w", err)
 		}
 	}
+
+	// Start workers only once all fallible initialization has succeeded.
+	log.Debug("BlockCache::Start : Starting thread pool")
+	bc.threadPool.Start()
 
 	return nil
 }
@@ -139,22 +160,33 @@ func (bc *BlockCache) Start(ctx context.Context) error {
 func (bc *BlockCache) Stop() error {
 	log.Trace("BlockCache::Stop : Stopping component %s", bc.Name())
 
-	if bc.lazyWrite {
-		// Wait for all async upload to complete if any
-		log.Info("BlockCache::Stop : Waiting for async close to complete")
-		bc.fileCloseOpt.Wait()
-	}
+	bc.releaseMu.Lock()
+	bc.stopping = true
+	bc.releaseMu.Unlock()
+	// Let admitted releases finish uploading before stopping the workers.
+	bc.fileCloseOpt.Wait()
 
 	// Wait for thread pool to stop
 	bc.threadPool.Stop()
 
-	// Clear the disk cache on exit
-	if bc.tmpPath != "" {
-		_ = bc.diskPolicy.Stop()
-		_ = common.TempCacheCleanup(bc.tmpPath)
+	bc.releaseMu.Lock()
+	bc.workersStopped = true
+	lateReleases := bc.lateReleases
+	bc.lateReleases = nil
+	bc.releaseMu.Unlock()
+
+	var err error
+	for _, handle := range lateReleases {
+		err = errors.Join(err, discardReleasedBuffers(handle))
 	}
 
-	return nil
+	// Clear the disk cache on exit
+	if bc.diskRoot != nil {
+		policyErr := bc.diskPolicy.Stop()
+		err = errors.Join(err, policyErr, common.CleanCacheRoot(bc.diskRoot), bc.diskRoot.Close())
+	}
+
+	return err
 }
 
 // GenConfig : Generate the default config for the component
@@ -189,7 +221,7 @@ func (bc *BlockCache) GenConfig() string {
 // Configure : Pipeline will call this method after constructor so that you can read config and initialize yourself
 //
 //	Return failure if any config is not valid to exit the process
-func (bc *BlockCache) Configure(_ bool) error {
+func (bc *BlockCache) Configure(_ bool) (retErr error) {
 	log.Trace("BlockCache::Configure : %s", bc.Name())
 	if common.IsStream {
 		err := bc.stream.Configure(true)
@@ -259,9 +291,11 @@ func (bc *BlockCache) Configure(_ bool) error {
 		bc.workers = conf.Workers
 	}
 
-	bc.tmpPath = common.ExpandPath(conf.TmpPath)
-
-	if bc.tmpPath != "" {
+	if conf.TmpPath != "" {
+		bc.tmpPath, err = common.ExpandCachePath(conf.TmpPath)
+		if err != nil {
+			return fmt.Errorf("configure %s cache path: %w", bc.Name(), err)
+		}
 		//check mnt path is not same as temp path
 		err = config.UnmarshalKey("mount-path", &bc.mntPath)
 		if err != nil {
@@ -275,22 +309,26 @@ func (bc *BlockCache) Configure(_ bool) error {
 		}
 
 		// Extract values from 'conf' and store them as you wish here
-		_, err = os.Stat(bc.tmpPath)
-		if os.IsNotExist(err) {
-			log.Info("BlockCache: config error [tmp-path does not exist. attempting to create tmp-path.]")
-			err := os.Mkdir(bc.tmpPath, os.FileMode(0755))
-			if err != nil {
-				log.Err("BlockCache: config error creating directory of temp path after clean [%s]", err.Error())
-				return fmt.Errorf("config error in %s [%s]", bc.Name(), err.Error())
-			}
+		root, err := common.OpenCacheRoot(bc.tmpPath, true)
+		if err != nil {
+			return fmt.Errorf("configure %s cache root: %w", bc.Name(), err)
 		}
-
-		if !common.IsDirectoryEmpty(bc.tmpPath) {
+		defer func() {
+			if retErr != nil {
+				retErr = errors.Join(retErr, root.Close())
+			}
+		}()
+		empty, err := common.CacheDirEmpty(root)
+		if err != nil {
+			return fmt.Errorf("inspect %s cache directory: %w", bc.Name(), err)
+		}
+		if !empty {
 			log.Err("BlockCache: config error %s directory is not empty", bc.tmpPath)
 			return fmt.Errorf("config error in %s [%s]", bc.Name(), "temp directory not empty")
 		}
-
-		bc.diskSize = bc.getDefaultDiskSize(bc.tmpPath)
+		bc.diskRoot = root
+		stat, err := common.CacheRootStatFS(root)
+		bc.diskSize = bc.defaultDiskSize(stat, err)
 		if config.IsSet(compName + ".disk-size-mb") {
 			bc.diskSize = conf.DiskSize * _1MB
 		}
@@ -320,6 +358,10 @@ func (bc *BlockCache) Configure(_ bool) error {
 func (bc *BlockCache) getDefaultDiskSize(path string) uint64 {
 	var stat syscall.Statfs_t
 	err := syscall.Statfs(path, &stat)
+	return bc.defaultDiskSize(stat, err)
+}
+
+func (bc *BlockCache) defaultDiskSize(stat syscall.Statfs_t, err error) uint64 {
 	if err != nil {
 		log.Info("BlockCache::getDefaultDiskSize : config error %s [%s]. Assigning a default value of 4GB or if any value is assigned to .disk-size-mb in config.", bc.Name(), err.Error())
 		return uint64(4192) * _1MB
@@ -483,7 +525,23 @@ func (bc *BlockCache) FlushFile(options internal.FlushFileOptions) error {
 
 // ReleaseFile: File is closed by application so release all the blocks and submit back to blockPool
 func (bc *BlockCache) ReleaseFile(options internal.ReleaseFileOptions) error {
+	bc.releaseMu.Lock()
+	if bc.stopping {
+		workersStopped := bc.workersStopped
+		if !workersStopped {
+			// A worker may still be using these buffers. Don't wait here:
+			// shutdown may still be draining another handle's upload.
+			bc.lateReleases = append(bc.lateReleases, options.Handle)
+		}
+		bc.releaseMu.Unlock()
+		err := fmt.Errorf("cannot flush %s after block cache shutdown began: %w", options.Handle.Path, syscall.EIO)
+		if workersStopped {
+			err = errors.Join(err, discardReleasedBuffers(options.Handle))
+		}
+		return err
+	}
 	bc.fileCloseOpt.Add(1)
+	bc.releaseMu.Unlock()
 	if !bc.lazyWrite {
 		// Sync close is called so wait till the upload completes
 		return bc.releaseFileInternal(options)
@@ -541,6 +599,30 @@ func (bc *BlockCache) releaseFileInternal(options internal.ReleaseFileOptions) e
 	options.Handle.Buffers.Cooked = nil
 
 	return err
+}
+
+// discardReleasedBuffers frees a late handle's buffers once workers can no
+// longer use them. A queued block may never signal completion during shutdown.
+func discardReleasedBuffers(handle *handlemap.Handle) error {
+	handle.Cleanup()
+	if handle.Buffers == nil {
+		return nil
+	}
+	var result error
+	for _, blocks := range []*list.List{handle.Buffers.Cooking, handle.Buffers.Cooked} {
+		if blocks == nil {
+			continue
+		}
+		for node := blocks.Front(); node != nil; node = blocks.Front() {
+			block := blocks.Remove(node).(*Block)
+			block.node = nil
+			if err := block.Delete(); err != nil {
+				result = errors.Join(result, fmt.Errorf("free block-cache buffer for %s: %w", handle.Path, err))
+			}
+		}
+	}
+	handle.Buffers = nil
+	return result
 }
 
 func (bc *BlockCache) getBlockSize(fileSize uint64, block *Block) uint64 {
@@ -969,9 +1051,8 @@ func (bc *BlockCache) download(item *workItem) {
 
 	var diskNode any
 	found := false
-	localPath := ""
 
-	if bc.tmpPath != "" {
+	if bc.diskRoot != nil {
 		// Update diskpolicy to reflect the new file
 		diskNode, found = bc.fileNodeMap.Load(fileName)
 		if !found {
@@ -982,48 +1063,36 @@ func (bc *BlockCache) download(item *workItem) {
 		}
 
 		// Check local file exists for this offset and file combination or not
-		localPath = filepath.Join(bc.tmpPath, fileName)
-		_, err := os.Stat(localPath)
-
+		f, err := common.OpenCacheFile(bc.diskRoot, fileName, os.O_RDONLY, 0)
 		if err == nil {
-			// If file exists then read the block from the local file
-			f, err := os.Open(localPath)
-			if err != nil {
-				// On any disk failure we do not fail the download flow
-				log.Err("BlockCache::download : Failed to open file %s [%s]", fileName, err.Error())
-				_ = os.Remove(localPath)
-			} else {
-				var successfulRead = true
-				numberOfBytes, err := f.Read(item.block.data)
-				if err != nil {
-					log.Err("BlockCache::download : Failed to read data from disk cache %s [%s]", fileName, err.Error())
-					successfulRead = false
-					_ = os.Remove(localPath)
-				}
-
-				if numberOfBytes != int(bc.blockSize) && item.block.offset+uint64(numberOfBytes) != uint64(item.handle.Size) {
-					log.Err("BlockCache::download : Local data retrieved from disk size mismatch, Expected %v, OnDisk %v, fileSize %v", bc.getBlockSize(uint64(item.handle.Size), item.block), numberOfBytes, item.handle.Size)
-					successfulRead = false
-					_ = os.Remove(localPath)
-				}
-
-				f.Close()
-
-				if successfulRead {
-					// If user has enabled consistency check then compute the md5sum and match it in xattr
-					successfulRead = checkBlockConsistency(bc, item, numberOfBytes, localPath, fileName)
-
-					// We have read the data from disk so there is no need to go over network
-					// Just mark the block that download is complete
-					if successfulRead {
-						item.block.Ready(BlockStatusDownloaded)
-						return
-					}
+			n, readErr := f.Read(item.block.data)
+			if readErr == nil && n != int(bc.blockSize) && item.block.offset+uint64(n) != uint64(item.handle.Size) {
+				readErr = fmt.Errorf("disk block has unexpected size %d", n)
+			}
+			if readErr == nil && bc.consistency {
+				// Compare the CRC64 of the bytes read with the checksum on the
+				// same open file. The xattr keeps its historical name.
+				hash := make([]byte, 8)
+				if _, err := unix.Fgetxattr(int(f.Fd()), "user.md5sum", hash); err != nil {
+					log.Err("BlockCache::download : Failed to read checksum for disk block %s [%v]", fileName, err)
+				} else if !bytes.Equal(common.GetCRC64(item.block.data, n), hash) {
+					readErr = fmt.Errorf("disk block checksum mismatch")
 				}
 			}
+			err = errors.Join(readErr, f.Close())
+			if err == nil {
+				// A valid disk cache hit needs no storage request.
+				item.block.Ready(BlockStatusDownloaded)
+				return
+			}
+			bc.removeDiskBlock(fileName)
+		}
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			log.Warn("BlockCache::download : ignoring unusable disk block %s [%v]", fileName, err)
 		}
 	}
 
+	// If the disk copy is missing or unusable, fetch the block from storage.
 	etag := item.ETag
 	n, err := bc.NextComponent().ReadInBuffer(&internal.ReadInBufferOptions{
 		Handle: item.handle,
@@ -1064,33 +1133,12 @@ func (bc *BlockCache) download(item *workItem) {
 		}
 	}
 
-	if bc.tmpPath != "" {
-		err := os.MkdirAll(filepath.Dir(localPath), 0777)
-		if err != nil {
-			log.Err("BlockCache::download : error creating directory structure for file %s [%s]", localPath, err.Error())
-			return
-		}
-
-		// Dump this block to local disk cache
-		f, err := os.Create(localPath)
-		if err == nil {
-			_, err := f.Write(item.block.data[:n])
-			if err != nil {
-				log.Err("BlockCache::download : Failed to write %s to disk [%v]", localPath, err.Error())
-				_ = os.Remove(localPath)
-			}
-
-			f.Close()
+	if bc.diskRoot != nil {
+		if err := bc.writeDiskBlock(fileName, item.block.data[:n]); err != nil {
+			// A failed cache write doesn't prevent serving the downloaded bytes.
+			log.Warn("BlockCache::download : unable to cache disk block %s [%v]", fileName, err)
+		} else {
 			bc.diskPolicy.Refresh(diskNode.(*list.Element))
-
-			// If user has enabled consistency check then compute the md5sum and save it in xattr
-			if bc.consistency {
-				hash := common.GetCRC64(item.block.data, n)
-				err = syscall.Setxattr(localPath, "user.md5sum", hash, 0)
-				if err != nil {
-					log.Err("BlockCache::download : Failed to set md5sum for file %s [%v]", localPath, err.Error())
-				}
-			}
 		}
 	}
 
@@ -1098,28 +1146,30 @@ func (bc *BlockCache) download(item *workItem) {
 	item.block.Ready(BlockStatusDownloaded)
 }
 
-func checkBlockConsistency(blockCache *BlockCache, item *workItem, numberOfBytes int, localPath, fileName string) bool {
-	if !blockCache.consistency {
-		return true
+// writeDiskBlock saves a local copy of a downloaded or uploaded block.
+func (bc *BlockCache) writeDiskBlock(name string, data []byte) error {
+	if !filepath.IsLocal(name) || filepath.Clean(name) != name || name == "." {
+		return fs.ErrInvalid
 	}
-	// Calculate MD5 checksum of the read data
-	actualHash := common.GetCRC64(item.block.data, numberOfBytes)
-
-	// Retrieve MD5 checksum from xattr
-	xattrHash := make([]byte, 8)
-	_, err := syscall.Getxattr(localPath, "user.md5sum", xattrHash)
+	if err := common.MakeCacheDirs(bc.diskRoot, filepath.Dir(name), 0700); err != nil {
+		return err
+	}
+	f, err := common.OpenCacheFile(bc.diskRoot, name, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
 	if err != nil {
-		log.Err("BlockCache::download : Failed to get md5sum for file %s [%v]", fileName, err.Error())
-	} else {
-		// Compare checksums
-		if !bytes.Equal(actualHash, xattrHash) {
-			log.Err("BlockCache::download : MD5 checksum mismatch for file %s, expected %v, got %v", fileName, xattrHash, actualHash)
-			_ = os.Remove(localPath)
-			return false
+		return err
+	}
+	_, err = f.Write(data)
+	if err == nil && bc.consistency {
+		// Store the CRC64 on the descriptor used to write the block.
+		if attrErr := unix.Fsetxattr(int(f.Fd()), "user.md5sum", common.GetCRC64(data, len(data)), 0); attrErr != nil {
+			log.Err("BlockCache::writeDiskBlock : Failed to store checksum for disk block %s [%v]", name, attrErr)
 		}
 	}
-
-	return true
+	err = errors.Join(err, f.Close())
+	if err != nil {
+		bc.removeDiskBlock(name)
+	}
+	return err
 }
 
 // WriteFile: Write to the local file
@@ -1481,26 +1531,10 @@ func (bc *BlockCache) upload(item *workItem) {
 		return
 	}
 
-	if bc.tmpPath != "" {
-		localPath := filepath.Join(bc.tmpPath, fileName)
-
-		err := os.MkdirAll(filepath.Dir(localPath), 0777)
-		if err != nil {
-			log.Err("BlockCache::upload : error creating directory structure for file %s [%s]", localPath, err.Error())
-			goto return_safe
-		}
-
-		// Dump this block to local disk cache
-		f, err := os.Create(localPath)
-		if err == nil {
-			_, err := f.Write(item.block.data[0:blockSize])
-			if err != nil {
-				log.Err("BlockCache::upload : Failed to write %s to disk [%v]", localPath, err.Error())
-				_ = os.Remove(localPath)
-				goto return_safe
-			}
-
-			f.Close()
+	if bc.diskRoot != nil {
+		if err := bc.writeDiskBlock(fileName, item.block.data[:blockSize]); err != nil {
+			log.Warn("BlockCache::upload : unable to cache disk block %s [%v]", fileName, err)
+		} else {
 			diskNode, found := bc.fileNodeMap.Load(fileName)
 			if !found {
 				diskNode = bc.diskPolicy.Add(fileName)
@@ -1508,19 +1542,9 @@ func (bc *BlockCache) upload(item *workItem) {
 			} else {
 				bc.diskPolicy.Refresh(diskNode.(*list.Element))
 			}
-
-			// If user has enabled consistency check then compute the md5sum and save it in xattr
-			if bc.consistency {
-				hash := common.GetCRC64(item.block.data, int(blockSize))
-				err = syscall.Setxattr(localPath, "user.md5sum", hash, 0)
-				if err != nil {
-					log.Err("BlockCache::download : Failed to set md5sum for file %s [%v]", localPath, err.Error())
-				}
-			}
 		}
 	}
 
-return_safe:
 	item.block.flags.Set(BlockFlagSynced)
 	item.block.NoMoreDirty()
 	item.block.Ready(BlockStatusUploaded)
@@ -1755,13 +1779,18 @@ func (bc *BlockCache) diskEvict(node *list.Element) {
 
 	bc.fileNodeMap.Delete(fileName)
 
-	localPath := filepath.Join(bc.tmpPath, fileName)
-	_ = os.Remove(localPath)
+	bc.removeDiskBlock(fileName)
+}
+
+func (bc *BlockCache) removeDiskBlock(name string) {
+	if err := common.RemoveCacheEntry(bc.diskRoot, name); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		log.Warn("BlockCache::removeDiskBlock : unable to remove disk block %s [%v]", name, err)
+	}
 }
 
 // checkDiskUsage : Callback to check usage of disk and decide whether eviction is needed
 func (bc *BlockCache) checkDiskUsage() bool {
-	data, _ := common.GetUsage(bc.tmpPath)
+	data, _ := common.CacheRootUsage(bc.diskRoot)
 	usage := uint32((data * 100) / float64(bc.diskSize/_1MB))
 
 	if bc.maxDiskUsageHit {
@@ -1785,12 +1814,13 @@ func (bc *BlockCache) checkDiskUsage() bool {
 func (bc *BlockCache) invalidateDirectory(name string) {
 	log.Trace("BlockCache::invalidateDirectory : %s", name)
 
-	if bc.tmpPath == "" {
+	if bc.diskRoot == nil || !filepath.IsLocal(name) || filepath.Clean(name) != name || name == "." {
 		return
 	}
 
-	localPath := filepath.Join(bc.tmpPath, name)
-	_ = os.RemoveAll(localPath)
+	if err := bc.diskRoot.RemoveAll(name); err != nil {
+		log.Warn("BlockCache::invalidateDirectory : unable to remove cached directory %s [%v]", name, err)
+	}
 }
 
 // DeleteDir: Recursively invalidate the directory and its children
@@ -1835,20 +1865,13 @@ func (bc *BlockCache) DeleteFile(options internal.DeleteFileOptions) error {
 		return err
 	}
 
-	localPath := filepath.Join(bc.tmpPath, options.Name)
-	files, err := filepath.Glob(localPath + "*")
-	if err == nil {
-		for _, f := range files {
-			if err := os.Remove(f); err != nil {
-				break
-			}
-		}
+	if err := bc.invalidateDiskFile(options.Name); err != nil {
+		log.Warn("BlockCache::DeleteFile : deleted %s in storage but failed to remove cached blocks [%v]", options.Name, err)
 	}
-
-	return err
+	return nil
 }
 
-// RenameFile: Invalidate the file in local cache.
+// RenameFile: Rename the file's cached blocks.
 func (bc *BlockCache) RenameFile(options internal.RenameFileOptions) error {
 	log.Trace("BlockCache::RenameFile : src=%s, dst=%s", options.Src, options.Dst)
 
@@ -1866,19 +1889,56 @@ func (bc *BlockCache) RenameFile(options internal.RenameFileOptions) error {
 		return err
 	}
 
-	localSrcPath := filepath.Join(bc.tmpPath, options.Src)
-	localDstPath := filepath.Join(bc.tmpPath, options.Dst)
+	// Old destination blocks are stale even if the source had no cached blocks.
+	cacheErr := bc.invalidateDiskFile(options.Dst)
+	if cacheErr == nil {
+		cacheErr = bc.forDiskFileBlock(options.Src, func(path, suffix string) error {
+			return common.RenameCacheEntry(bc.diskRoot, path, options.Dst+"::"+suffix)
+		})
+	}
+	if cacheErr != nil {
+		cleanupErr := errors.Join(bc.invalidateDiskFile(options.Src), bc.invalidateDiskFile(options.Dst))
+		log.Warn("BlockCache::RenameFile : renamed %s to %s in storage but failed to update cached blocks [%v]", options.Src, options.Dst, errors.Join(cacheErr, cleanupErr))
+	}
+	return nil
+}
 
-	files, err := filepath.Glob(localSrcPath + "*")
-	if err == nil {
-		for _, f := range files {
-			err = os.Rename(f, strings.Replace(f, localSrcPath, localDstPath, 1))
-			if err != nil {
-				break
+func (bc *BlockCache) invalidateDiskFile(name string) error {
+	return bc.forDiskFileBlock(name, func(path, _ string) error {
+		err := common.RemoveCacheEntry(bc.diskRoot, path)
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		return err
+	})
+}
+
+func (bc *BlockCache) forDiskFileBlock(name string, visit func(path, suffix string) error) error {
+	if bc.diskRoot == nil {
+		return nil
+	}
+	if !filepath.IsLocal(name) || filepath.Clean(name) != name || name == "." {
+		return fs.ErrInvalid
+	}
+	dir := filepath.Dir(name)
+	f, err := common.OpenCacheFile(bc.diskRoot, dir, unix.O_DIRECTORY, 0)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	names, err := f.Readdirnames(-1)
+	err = errors.Join(err, f.Close())
+	prefix := filepath.Base(name) + "::"
+	for _, entry := range names {
+		if suffix, matched := strings.CutPrefix(entry, prefix); matched {
+			if suffix == "" || strings.Trim(suffix, "0123456789") != "" {
+				continue
 			}
+			err = errors.Join(err, visit(filepath.Join(dir, entry), suffix))
 		}
 	}
-
 	return err
 }
 
@@ -1921,7 +1981,10 @@ func (bc *BlockCache) StatFs() (*syscall.Statfs_t, bool, error) {
 		return nil, false, nil
 	}
 
-	usage, _ := common.GetUsage(bc.tmpPath)
+	var usage float64
+	if bc.diskRoot != nil {
+		usage, _ = common.CacheRootUsage(bc.diskRoot)
+	}
 	usage = usage * float64(_1MB)
 
 	available := (float64)(maxCacheSize) - usage
