@@ -26,21 +26,20 @@ func (fc *FileCache) scheduleInvalidateDir(name string) {
 	}()
 }
 
-// invalidateDirectory recursively invalidates a directory in the file cache.
-func (fc *FileCache) invalidateDirectory(name string, purge func(string)) {
+// invalidateDirectory purges files it can walk and returns paths it could not inspect.
+func (fc *FileCache) invalidateDirectory(name string, purge func(string)) map[string]struct{} {
 	log.Trace("FileCache::invalidateDirectory : %s", name)
 
-	_, err := fc.local.stat(name)
-	if errors.Is(err, fs.ErrNotExist) {
-		log.Info("FileCache::invalidateDirectory : %s does not exist in local cache.", name)
-		return
-	} else if err != nil {
-		log.Debug("FileCache::invalidateDirectory : %s stat err [%s].", name, err.Error())
-		return
-	}
+	var unwalked map[string]struct{}
 	// TODO : wouldn't this cause a race condition? a thread might get the lock before we purge - and the file would be non-existent
-	err = fc.local.walk(name, func(fileName string, d fs.DirEntry, err error) error {
-		if err == nil && d != nil {
+	err := fc.local.walk(name, func(fileName string, d fs.DirEntry, err error) error {
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			log.Debug("FileCache::invalidateDirectory : Failed to inspect %s [%s].", fileName, err.Error())
+			if unwalked == nil {
+				unwalked = make(map[string]struct{})
+			}
+			unwalked[fileName] = struct{}{}
+		} else if err == nil && d != nil {
 			log.Debug("FileCache::invalidateDirectory : %s (%v) getting removed from cache", fileName, d.IsDir())
 			if !d.IsDir() {
 				purge(fileName)
@@ -53,10 +52,22 @@ func (fc *FileCache) invalidateDirectory(name string, purge func(string)) {
 
 	if err != nil {
 		log.Debug("FileCache::invalidateDirectory : Failed to iterate directory %s [%s].", name, err.Error())
-		return
+		return map[string]struct{}{name: {}}
 	}
 
 	_ = fc.local.deleteFile(name)
+	return unwalked
+}
+
+func (fc *FileCache) invalidateAfterFailedRename(name string) {
+	unwalked := fc.invalidateDirectory(name, fc.policy.CachePurgeNow)
+	if len(unwalked) == 0 {
+		return
+	}
+	// Known cache entries remain usable by name even when their parent cannot be listed.
+	for _, path := range fc.files.namesUnder(unwalked) {
+		fc.policy.CachePurgeNow(path)
+	}
 }
 
 // Note: The primary purpose of the file cache is to keep track of files that are opened by the user.
@@ -361,14 +372,8 @@ func (fc *FileCache) RenameDir(options internal.RenameDirOptions) error {
 		localErr := fc.relocateRetained(moves)
 		// A new failed upload may belong to a file created at the old name after storage moved it.
 		// Only the files locked before the rename are eligible for relocation.
-		if localErr == nil {
-			fc.files.rangeFailedUploads(func(name string) bool {
-				if strings.HasPrefix(name, options.Src+"/") {
-					localErr = fmt.Errorf("unuploaded file retained at %s", name)
-					return false
-				}
-				return true
-			})
+		if localErr == nil && fc.hasRetainedDescendant(options.Src) {
+			localErr = errors.New("unuploaded files remain at the source")
 		}
 		if localErr != nil {
 			err = fmt.Errorf("storage renamed %s to %s but cache reconciliation failed: %v: %w", options.Src, options.Dst, localErr, syscall.EIO)
@@ -381,8 +386,8 @@ func (fc *FileCache) RenameDir(options internal.RenameDirOptions) error {
 	if err != nil {
 		log.Err("FileCache::RenameDir : error %s [%s]", options.Src, err.Error())
 		// A partial move can leave stale cache entries under either name.
-		fc.invalidateDirectory(options.Src, fc.policy.CachePurgeNow)
-		fc.invalidateDirectory(options.Dst, fc.policy.CachePurgeNow)
+		fc.invalidateAfterFailedRename(options.Src)
+		fc.invalidateAfterFailedRename(options.Dst)
 	} else {
 		fc.scheduleInvalidateDir(options.Src)
 	}
@@ -402,7 +407,7 @@ func (fc *FileCache) unlockRetainedMoves(moves []retainedMove) {
 
 // lockRetainedMoves locks each file under src whose upload failed, and its destination, without waiting. It returns
 // EBUSY, holding no locks, if any of them is in use or if the destination also holds unuploaded data.
-func (fc *FileCache) lockRetainedMoves(src, dst string) ([]retainedMove, error) {
+func (fc *FileCache) lockRetainedMoves(src, dst string) (_ []retainedMove, err error) {
 	var names []string
 	fc.files.rangeFailedUploads(func(name string) bool {
 		if strings.HasPrefix(name, src+"/") {
@@ -411,10 +416,14 @@ func (fc *FileCache) lockRetainedMoves(src, dst string) ([]retainedMove, error) 
 		return true
 	})
 	moves := make([]retainedMove, 0, len(names))
+	defer func() {
+		if err != nil {
+			fc.unlockRetainedMoves(moves)
+		}
+	}()
 	for _, name := range names {
 		srcEntry, ok := fc.files.tryLock(name)
 		if !ok {
-			fc.unlockRetainedMoves(moves)
 			return nil, fmt.Errorf("%s with unuploaded data is in use: %w", name, syscall.EBUSY)
 		}
 		if !srcEntry.failedUpload.Load() {
@@ -425,17 +434,14 @@ func (fc *FileCache) lockRetainedMoves(src, dst string) ([]retainedMove, error) 
 		dstEntry, ok := fc.files.tryLock(dstName)
 		if !ok {
 			fc.files.unlock(srcEntry)
-			fc.unlockRetainedMoves(moves)
 			return nil, fmt.Errorf("%s is in use: %w", dstName, syscall.EBUSY)
 		}
 		moves = append(moves, retainedMove{src: srcEntry, dst: dstEntry})
 
 		switch {
 		case len(srcEntry.handles) > 0 || len(dstEntry.handles) > 0:
-			fc.unlockRetainedMoves(moves)
 			return nil, fmt.Errorf("%s with unuploaded data is open: %w", name, syscall.EBUSY)
 		case dstEntry.failedUpload.Load():
-			fc.unlockRetainedMoves(moves)
 			return nil, fmt.Errorf("%s and %s both hold unuploaded data: %w", name, dstName, syscall.EBUSY)
 		}
 	}

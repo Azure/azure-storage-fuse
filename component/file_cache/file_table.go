@@ -7,6 +7,7 @@ import (
 	"container/list"
 	"errors"
 	"io/fs"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -48,12 +49,12 @@ type fileEntry struct {
 	// Written under mu; directory scans read it without taking individual file locks.
 	failedUpload atomic.Bool
 
-	// Explicit rename cleanup survives touches and reopens while the old copy is still open.
-	pendingPurge atomic.Bool
+	// Nonzero is the generation of a rename invalidation that has not been cleared.
+	pendingPurge atomic.Uint64
 }
 
 func (e *fileEntry) copyInvalidated() bool {
-	return e.pendingPurge.Load() && !e.failedUpload.Load()
+	return e.pendingPurge.Load() != 0 && !e.failedUpload.Load()
 }
 
 // openFile is what file_cache keeps for an open handle: the name of the file whose local copy the handle has open.
@@ -111,8 +112,9 @@ func (e *fileEntry) dropHandles() {
 // an operation holds or waits for its lock, while it has open handles, while it's cached, and while its local copy
 // has a download time, pending permissions, or retained data from a failed upload.
 type fileTable struct {
-	mu      sync.Mutex // serializes adding and removing entries, changing their refs, and changing the cached files
-	entries sync.Map   // object name -> *fileEntry; localStale reads it without mu
+	mu              sync.Mutex // serializes adding and removing entries, changing their refs, and changing the cached files
+	entries         sync.Map   // object name -> *fileEntry; localStale reads it without mu
+	purgeGeneration uint64     // guarded by mu
 
 	// cached lists the entries of the files that the cache policy considers cached, most recently used first, see
 	// used. The policy evicts the files at the back. Guarded by mu.
@@ -186,6 +188,22 @@ func (t *fileTable) copyInvalidated(name string) bool {
 	return ok && v.(*fileEntry).copyInvalidated()
 }
 
+// namesUnder returns known files at or below any of the given paths.
+func (t *fileTable) namesUnder(paths map[string]struct{}) []string {
+	var names []string
+	t.entries.Range(func(key, _ any) bool {
+		name := key.(string)
+		for path := name; path != "." && path != "/"; path = filepath.Dir(path) {
+			if _, ok := paths[path]; ok {
+				names = append(names, name)
+				break
+			}
+		}
+		return true
+	})
+	return names
+}
+
 // rangeFailedUploads visits retained files until visit returns false.
 func (t *fileTable) rangeFailedUploads(visit func(name string) bool) {
 	t.entries.Range(func(key, value any) bool {
@@ -197,6 +215,11 @@ func (t *fileTable) rangeFailedUploads(visit func(name string) bool) {
 // file_cache knew about it, including pending permissions and failed uploads. It marks the copy stale first, so
 // that GetAttr, ReadDir and StreamDir don't use a copy that is being deleted. The caller holds the entry's lock.
 func (t *fileTable) deleteLocalCopy(e *fileEntry, local *localStore) error {
+	return t.deleteLocalCopyThrough(e, local, e.pendingPurge.Load())
+}
+
+// deleteLocalCopyThrough clears only the purge observed before replacing a copy.
+func (t *fileTable) deleteLocalCopyThrough(e *fileEntry, local *localStore, purge uint64) error {
 	e.localStale.Store(true)
 	e.copyMu.Lock()
 	defer e.copyMu.Unlock()
@@ -205,7 +228,7 @@ func (t *fileTable) deleteLocalCopy(e *fileEntry, local *localStore) error {
 		e.downloadTime = time.Time{}
 		e.chmodPending.Store(false)
 		e.failedUpload.Store(false)
-		e.pendingPurge.Store(false)
+		e.pendingPurge.CompareAndSwap(purge, 0)
 	}
 	return err
 }
@@ -230,8 +253,8 @@ func (t *fileTable) moveRetainedCopy(src, dst *fileEntry, local *localStore) err
 	dst.chmodPending.Store(src.chmodPending.Swap(false))
 	dst.failedUpload.Store(true)
 	src.failedUpload.Store(false)
-	dst.pendingPurge.Store(false)
-	src.pendingPurge.Store(false)
+	dst.pendingPurge.Store(0)
+	src.pendingPurge.Store(0)
 	return nil
 }
 
@@ -289,7 +312,7 @@ func (t *fileTable) release(e *fileEntry) {
 func (t *fileTable) removeIfUnneeded(e *fileEntry) {
 	// Without references, only the caller can hold the entry's lock, so its fields can be read here.
 	if e.refs == 0 && e.cached == nil && len(e.handles) == 0 && e.downloadTime.IsZero() &&
-		!e.chmodPending.Load() && !e.failedUpload.Load() && !e.pendingPurge.Load() {
+		!e.chmodPending.Load() && !e.failedUpload.Load() && e.pendingPurge.Load() == 0 {
 		t.entries.Delete(e.name)
 	}
 }
@@ -341,7 +364,8 @@ func (t *fileTable) requestPurge(name string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	entry := t.get(name)
-	entry.pendingPurge.Store(true)
+	t.purgeGeneration++
+	entry.pendingPurge.Store(t.purgeGeneration)
 	t.removeCached(entry)
 }
 

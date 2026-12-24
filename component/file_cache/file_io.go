@@ -52,7 +52,7 @@ func (fc *FileCache) CreateFile(options internal.CreateFileOptions) (*handlemap.
 		return nil, err
 	}
 	entry.failedUpload.Store(false)
-	entry.pendingPurge.Store(false)
+	entry.pendingPurge.Store(0)
 	// The user might change permissions WHILE creating the file therefore we need to account for that
 	if options.Mode != common.DefaultFilePermissionBits {
 		entry.chmodPending.Store(true)
@@ -194,6 +194,7 @@ func (fc *FileCache) OpenFile(options internal.OpenFileOptions) (*handlemap.Hand
 	defer fc.files.unlock(entry)
 
 	fc.policy.CacheValid(options.Name)
+	purge := entry.pendingPurge.Load()
 	decision, err := fc.isDownloadRequired(options.Name, entry)
 
 	// return err in case of authorization permission mismatch
@@ -210,7 +211,7 @@ func (fc *FileCache) OpenFile(options internal.OpenFileOptions) (*handlemap.Hand
 		if err != nil && !errors.Is(err, fs.ErrNotExist) && options.Flags&os.O_TRUNC == 0 {
 			return nil, err
 		}
-		if err := fc.download(entry, options, decision); err != nil {
+		if err := fc.download(entry, options, decision, purge); err != nil {
 			return nil, err
 		}
 		fc.updateStats(stats_manager.Increment, dlFiles, int64(1))
@@ -223,7 +224,7 @@ func (fc *FileCache) OpenFile(options internal.OpenFileOptions) (*handlemap.Hand
 }
 
 // download replaces the file's local copy with the file in storage, for OpenFile. The caller holds the entry's lock.
-func (fc *FileCache) download(entry *fileEntry, options internal.OpenFileOptions, decision downloadDecision) error {
+func (fc *FileCache) download(entry *fileEntry, options internal.OpenFileOptions, decision downloadDecision, purge uint64) error {
 	log.Debug("FileCache::OpenFile : Need to re-download %s", options.Name)
 	entry.localStale.Store(true) // the local copy is incomplete until the download is done
 
@@ -235,7 +236,7 @@ func (fc *FileCache) download(entry *fileEntry, options internal.OpenFileOptions
 	if decision.localExists {
 		log.Debug("FileCache::OpenFile : Delete cached file %s", options.Name)
 
-		err := fc.files.deleteLocalCopy(entry, fc.local)
+		err := fc.files.deleteLocalCopyThrough(entry, fc.local, purge)
 		if err != nil && !errors.Is(err, fs.ErrNotExist) {
 			log.Err("FileCache::OpenFile : Failed to delete old file %s", options.Name)
 		}
@@ -302,7 +303,7 @@ func (fc *FileCache) download(entry *fileEntry, options internal.OpenFileOptions
 
 	// Update the last download time of this file
 	entry.downloadTime = time.Now()
-	entry.pendingPurge.Store(false)
+	entry.pendingPurge.CompareAndSwap(purge, 0)
 
 	log.Debug("FileCache::OpenFile : Download of %s is complete", options.Name)
 	_ = f.Close()
@@ -438,7 +439,7 @@ func (fc *FileCache) ReleaseFile(options internal.ReleaseFileOptions) error {
 		return err
 	}
 
-	if options.Handle.Fsynced() || entry.pendingPurge.Load() {
+	if options.Handle.Fsynced() || entry.pendingPurge.Load() != 0 {
 		log.Trace("FileCache::releaseFileInternal : purging %s", name)
 
 		// Another handle may still have the local copy open. In that case, leave deletion to the cache policy, which

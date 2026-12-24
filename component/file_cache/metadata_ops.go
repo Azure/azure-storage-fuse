@@ -169,6 +169,7 @@ func (fc *FileCache) RenameFile(options internal.RenameFileOptions) error {
 	}
 
 	dstEntry := fc.files.lock(options.Dst)
+	dstPurge := dstEntry.pendingPurge.Load()
 	invalidateDst := false
 	defer func() {
 		fc.files.unlock(dstEntry)
@@ -235,7 +236,8 @@ func (fc *FileCache) RenameFile(options internal.RenameFileOptions) error {
 		fc.policy.CachePurge(options.Dst)
 	} else {
 		dstEntry.failedUpload.Store(false)
-		dstEntry.pendingPurge.Store(false)
+		// The destination inherits the moved copy's invalidation unless a newer request already marks it.
+		dstEntry.pendingPurge.CompareAndSwap(dstPurge, srcEntry.pendingPurge.Load())
 		// The local copy has the new name now, and so does what file_cache knows about it: when it was downloaded,
 		// that storage doesn't have its mode yet, and its open handles, which upload it under the new name. A pending
 		// chmod of the destination stays, because a Chmod of the destination can record one for the renamed copy

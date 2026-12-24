@@ -306,7 +306,7 @@ func (p *lruPolicy) deleteItem(name string) bool {
 
 	// The file was removed from the cached files when its deletion was decided, without its lock. If it's cached again,
 	// an operation has used it since, or put a new local copy at its name, for example by renaming another file over it.
-	pending := entry.pendingPurge.Load()
+	pending := entry.pendingPurge.Load() != 0
 	if !pending && p.files.isCached(name) {
 		log.Debug("lruPolicy::DeleteItem : %s was cached again, keeping it", name)
 		return true

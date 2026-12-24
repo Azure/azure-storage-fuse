@@ -959,10 +959,7 @@ func (suite *fileCacheTestSuite) TestRenameDirFailureInvalidatesCleanFilesAndPre
 	srcName := filepath.Join("src", "jan.pdf")
 	src, dst := filepath.Join(cachePath, srcName), filepath.Join(cachePath, name)
 	for _, entry := range []string{srcName, name} {
-		path := filepath.Join(cachePath, entry)
-		suite.Require().NoError(os.MkdirAll(filepath.Dir(path), 0700))
-		suite.Require().NoError(os.WriteFile(path, []byte("old"), 0600))
-		fc.policy.CacheValid(entry)
+		suite.cacheFile(fc, cachePath, entry, "old")
 	}
 
 	options := internal.RenameDirOptions{Src: "src", Dst: "dst"}
@@ -984,18 +981,31 @@ func (suite *fileCacheTestSuite) TestRenameDirFailureInvalidatesCleanFilesAndPre
 	suite.Require().NoError(err)
 	suite.Equal(data, got)
 
-	mockComponent.EXPECT().GetAttr(internal.GetAttrOptions{Name: name}).
-		Return(&internal.ObjAttr{Path: name, Size: 3, Mode: 0600, Flags: internal.NewFileBitMap()}, nil)
-	mockComponent.EXPECT().CopyToFile(gomock.Any()).DoAndReturn(func(opts internal.CopyToFileOptions) error {
-		_, err := opts.File.WriteString("new")
+	suite.expectFreshDownload(fc, mockComponent, name, "new")
+}
+
+func (suite *fileCacheTestSuite) cacheFile(fc *FileCache, cachePath, name, contents string) string {
+	path := filepath.Join(cachePath, name)
+	suite.Require().NoError(os.MkdirAll(filepath.Dir(path), 0700))
+	suite.Require().NoError(os.WriteFile(path, []byte(contents), 0600))
+	fc.policy.CacheValid(name)
+	return path
+}
+
+func (suite *fileCacheTestSuite) expectFreshDownload(fc *FileCache, mock *internal.MockComponent, name, contents string) {
+	mock.EXPECT().GetAttr(internal.GetAttrOptions{Name: name}).
+		Return(&internal.ObjAttr{Path: name, Size: int64(len(contents)), Mode: 0600, Flags: internal.NewFileBitMap()}, nil)
+	mock.EXPECT().CopyToFile(gomock.Any()).DoAndReturn(func(opts internal.CopyToFileOptions) error {
+		suite.Equal(name, opts.Name)
+		_, err := opts.File.WriteString(contents)
 		return err
 	})
-	handle, err := fc.OpenFile(internal.OpenFileOptions{Name: name, Mode: 0600})
+	handle, err := fc.OpenFile(internal.OpenFileOptions{Name: name, Flags: os.O_RDONLY, Mode: 0600})
 	suite.Require().NoError(err)
 	defer func() { suite.NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: handle})) }()
-	got, err = io.ReadAll(handle.GetFileObject())
+	got, err := io.ReadAll(handle.GetFileObject())
 	suite.Require().NoError(err)
-	suite.Equal("new", string(got))
+	suite.Equal(contents, string(got))
 }
 
 // failUpload creates name with data whose upload fails on close, leaving the local file as the only copy.
@@ -1130,18 +1140,7 @@ func (suite *fileCacheTestSuite) TestRenameUncachedFileOverFailedUploadRefreshes
 	suite.Require().NoError(fc.RenameFile(options))
 
 	for _, contents := range []string{"remote-v1", "remote-v2"} {
-		mockComponent.EXPECT().GetAttr(internal.GetAttrOptions{Name: options.Dst}).
-			Return(&internal.ObjAttr{Path: options.Dst, Size: int64(len(contents)), Mode: 0600, Flags: internal.NewFileBitMap()}, nil)
-		mockComponent.EXPECT().CopyToFile(gomock.Any()).DoAndReturn(func(opts internal.CopyToFileOptions) error {
-			_, err := opts.File.WriteString(contents)
-			return err
-		})
-		handle, err := fc.OpenFile(internal.OpenFileOptions{Name: options.Dst, Flags: os.O_RDONLY, Mode: 0600})
-		suite.Require().NoError(err)
-		got, err := io.ReadAll(handle.GetFileObject())
-		suite.NoError(err)
-		suite.Equal(contents, string(got))
-		suite.Require().NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: handle}))
+		suite.expectFreshDownload(fc, mockComponent, options.Dst, contents)
 	}
 }
 
@@ -1166,12 +1165,8 @@ func (suite *fileCacheTestSuite) TestRenameDirMovesUnuploadedFile() {
 	fc.bgWG.Wait()
 
 	suite.NoFileExists(filepath.Join(cachePath, src))
-	srcEntry := fc.files.lock(src)
-	suite.False(srcEntry.chmodPending.Load())
-	fc.files.unlock(srcEntry)
-	entry, exists := fc.files.entries.Load(dst)
-	suite.Require().True(exists)
-	suite.True(entry.(*fileEntry).chmodPending.Load())
+	suite.False(chmodPending(fc, src))
+	suite.True(chmodPending(fc, dst))
 	suite.expectRetainedData(fc, dst, data)
 }
 
@@ -1349,17 +1344,12 @@ func (suite *fileCacheTestSuite) TestRenameDirKeepsLateFailedUploadAtSource() {
 }
 
 func (suite *fileCacheTestSuite) TestRenameDirFailurePurgesOpenCleanCopiesOnLastClose() {
-	mockComponent := internal.NewMockComponent(gomock.NewController(suite.T()))
-	mockComponent.EXPECT().Start(gomock.Any()).Return(nil)
-	mockComponent.EXPECT().Stop().Return(nil)
-	fc, cachePath, cleanup := suite.setupFileCacheForFlush(mockComponent, 120)
+	fc, mockComponent, cachePath, cleanup := suite.setupMockFileCacheForFlushWithTimeout(gomock.NewController(suite.T()), 120)
 	defer cleanup()
 
 	options := internal.RenameDirOptions{Src: "drafts", Dst: "published"}
 	name := filepath.Join(options.Src, "report.txt")
-	path := filepath.Join(cachePath, name)
-	suite.Require().NoError(os.MkdirAll(filepath.Dir(path), 0700))
-	suite.Require().NoError(os.WriteFile(path, []byte("cached"), 0600))
+	path := suite.cacheFile(fc, cachePath, name, "cached")
 	open := internal.OpenFileOptions{Name: name, Flags: os.O_RDONLY}
 	first, err := fc.OpenFile(open)
 	suite.Require().NoError(err)
@@ -1382,41 +1372,135 @@ func (suite *fileCacheTestSuite) TestRenameDirFailurePurgesOpenCleanCopiesOnLast
 	suite.ErrorIs(err, syscall.ENOENT)
 }
 
+func (suite *fileCacheTestSuite) TestRenameDirFailureInvalidationSurvivesDownload() {
+	fc, mock, cachePath, cleanup := suite.setupMockFileCacheForFlushWithTimeout(gomock.NewController(suite.T()), 120)
+	defer cleanup()
+
+	options := internal.RenameDirOptions{Src: "drafts", Dst: "published"}
+	name := "drafts/report.txt"
+	get := internal.GetAttrOptions{Name: name}
+	mock.EXPECT().GetAttr(get).Return(&internal.ObjAttr{Path: name, Size: 5, Mode: 0600}, nil)
+	started := make(chan struct{})
+	resume := make(chan struct{})
+	finishDownload := sync.OnceFunc(func() { close(resume) })
+	defer finishDownload()
+	mock.EXPECT().CopyToFile(gomock.Any()).DoAndReturn(func(opts internal.CopyToFileOptions) error {
+		_, err := opts.File.WriteString("stale")
+		close(started)
+		<-resume
+		return err
+	})
+	type openResult struct {
+		handle *handlemap.Handle
+		err    error
+	}
+	opened := make(chan openResult, 1)
+	go func() {
+		h, err := fc.OpenFile(internal.OpenFileOptions{Name: name, Flags: os.O_RDONLY})
+		opened <- openResult{h, err}
+	}()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		suite.FailNow("download did not start")
+	}
+	mock.EXPECT().RenameDir(options).Return(syscall.EIO)
+	suite.ErrorIs(fc.RenameDir(options), syscall.EIO)
+	finishDownload()
+	result := <-opened
+	suite.Require().NoError(result.err)
+
+	mock.EXPECT().GetAttr(get).Return(nil, syscall.ENOENT)
+	_, err := fc.GetAttr(get)
+	suite.ErrorIs(err, syscall.ENOENT)
+	fc.policy.CacheValid(name) // A revalidated cache entry must still be purged at last close.
+	suite.Require().NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: result.handle}))
+	suite.NoFileExists(filepath.Join(cachePath, name))
+}
+
 func (suite *fileCacheTestSuite) TestRenameDirFailureHidesCleanCopyWhenDeletionFails() {
-	fc, mockComponent, cachePath, cleanup := suite.setupMockFileCacheForFlush(gomock.NewController(suite.T()))
+	fc, mockComponent, cachePath, cleanup := suite.setupMockFileCacheForFlushWithTimeout(gomock.NewController(suite.T()), 120)
 	defer cleanup()
 
 	options := internal.RenameDirOptions{Src: "drafts", Dst: "published"}
 	name := filepath.Join(options.Src, "report.txt")
-	path := filepath.Join(cachePath, name)
+	path := suite.cacheFile(fc, cachePath, name, "cached")
 	parent := filepath.Dir(path)
-	suite.Require().NoError(os.Mkdir(parent, 0700))
-	suite.Require().NoError(os.WriteFile(path, []byte("cached"), 0600))
 	probe := filepath.Join(parent, "probe")
 	suite.Require().NoError(os.WriteFile(probe, nil, 0600))
-	suite.Require().NoError(os.Chmod(parent, 0500))
 	defer func() { suite.NoError(os.Chmod(parent, 0700)) }()
-	if err := os.Remove(probe); err == nil {
-		suite.T().Skip("removal succeeded; directory permission denial cannot be exercised")
-	} else {
-		suite.Require().ErrorIs(err, fs.ErrPermission)
-	}
-	fc.policy.CacheValid(name)
+	suite.requireDirectoryPermissionDenied(parent, 0500, func() error { return os.Remove(probe) })
 	mockComponent.EXPECT().RenameDir(options).Return(syscall.EIO)
 	suite.Require().ErrorIs(fc.RenameDir(options), syscall.EIO)
 	suite.FileExists(path)
 
-	mockComponent.EXPECT().GetAttr(internal.GetAttrOptions{Name: name}).Return(nil, syscall.ENOENT).Times(2)
-	_, err := fc.GetAttr(internal.GetAttrOptions{Name: name})
-	suite.ErrorIs(err, syscall.ENOENT)
-	_, err = fc.OpenFile(internal.OpenFileOptions{Name: name, Flags: os.O_RDONLY})
-	suite.ErrorIs(err, syscall.ENOENT)
+	suite.expectMissingCachedFile(fc, mockComponent, name)
 
 	stream := internal.StreamDirOptions{Name: options.Src}
 	mockComponent.EXPECT().StreamDir(stream).Return(nil, "", nil)
 	attrs, _, err := fc.StreamDir(stream)
 	suite.NoError(err)
 	suite.Empty(attrs)
+
+	// If storage still has a child at the source, a later rename must not make the stale bytes current again.
+	suite.Require().NoError(os.Chmod(parent, 0700))
+	rename := internal.RenameFileOptions{Src: name, Dst: "report.txt"}
+	stored := &internal.ObjAttr{Path: name, Size: 3, Mode: 0600}
+	mockComponent.EXPECT().GetAttr(internal.GetAttrOptions{Name: name}).Return(stored, nil)
+	withAttr := rename
+	withAttr.SrcAttr = stored
+	mockComponent.EXPECT().RenameFile(withAttr).Return(nil)
+	suite.Require().NoError(fc.RenameFile(rename))
+
+	dstAttr := &internal.ObjAttr{Path: rename.Dst, Size: 3, Mode: 0600}
+	mockComponent.EXPECT().GetAttr(internal.GetAttrOptions{Name: rename.Dst}).Return(dstAttr, nil)
+	attr, err := fc.GetAttr(internal.GetAttrOptions{Name: rename.Dst})
+	suite.Require().NoError(err)
+	suite.Equal(int64(3), attr.Size)
+	suite.expectFreshDownload(fc, mockComponent, rename.Dst, "new")
+}
+
+func (suite *fileCacheTestSuite) TestRenameDirFailureInvalidatesKnownFilesInUnreadableDirectory() {
+	fc, mock, cachePath, cleanup := suite.setupMockFileCacheForFlush(gomock.NewController(suite.T()))
+	defer cleanup()
+
+	options := internal.RenameDirOptions{Src: "drafts", Dst: "published"}
+	name := "drafts/nested/report.txt"
+	retained := "drafts/nested/edited.txt"
+	data := []byte("unuploaded edits")
+	suite.failUpload(fc, mock, retained, data)
+	path := suite.cacheFile(fc, cachePath, name, "stale")
+	dir := filepath.Dir(path)
+	defer func() { suite.NoError(os.Chmod(dir, 0700)) }()
+	suite.requireDirectoryPermissionDenied(dir, 0111, func() error {
+		_, err := os.ReadDir(dir)
+		return err
+	})
+	suite.Require().FileExists(path)
+
+	mock.EXPECT().RenameDir(options).Return(syscall.EIO)
+	suite.Require().ErrorIs(fc.RenameDir(options), syscall.EIO)
+	suite.Require().FileExists(path)
+	suite.expectMissingCachedFile(fc, mock, name)
+	suite.expectRetainedData(fc, retained, data)
+}
+
+func (suite *fileCacheTestSuite) requireDirectoryPermissionDenied(dir string, mode fs.FileMode, probe func() error) {
+	suite.Require().NoError(os.Chmod(dir, mode))
+	err := probe()
+	if err == nil {
+		suite.T().Skip("operation succeeded; directory permission denial cannot be exercised")
+	}
+	suite.Require().ErrorIs(err, fs.ErrPermission)
+}
+
+func (suite *fileCacheTestSuite) expectMissingCachedFile(fc *FileCache, mock *internal.MockComponent, name string) {
+	opts := internal.GetAttrOptions{Name: name}
+	mock.EXPECT().GetAttr(opts).Return(nil, syscall.ENOENT).Times(2)
+	_, err := fc.GetAttr(opts)
+	suite.ErrorIs(err, syscall.ENOENT)
+	_, err = fc.OpenFile(internal.OpenFileOptions{Name: name, Flags: os.O_RDONLY})
+	suite.ErrorIs(err, syscall.ENOENT)
 }
 
 func (suite *fileCacheTestSuite) TestRenameDirFailureDuringFailedUpload() {
@@ -2236,10 +2320,14 @@ func (suite *fileCacheTestSuite) TestFlushFileErrorBadFd() {
 // The caller must defer cleanup() to stop the independent file cache and remove its temp dir.
 // The suite-level loopback and fileCache are left running throughout and are not affected.
 func (suite *fileCacheTestSuite) setupMockFileCacheForFlush(mockCtrl *gomock.Controller) (*FileCache, *internal.MockComponent, string, func()) {
+	return suite.setupMockFileCacheForFlushWithTimeout(mockCtrl, 0)
+}
+
+func (suite *fileCacheTestSuite) setupMockFileCacheForFlushWithTimeout(mockCtrl *gomock.Controller, timeout int) (*FileCache, *internal.MockComponent, string, func()) {
 	mockComponent := internal.NewMockComponent(mockCtrl)
 	mockComponent.EXPECT().Start(gomock.Any()).Return(nil).Times(1)
 	mockComponent.EXPECT().Stop().Return(nil).Times(1)
-	fc, cachePath, cleanup := suite.setupFileCacheForFlush(mockComponent, 0)
+	fc, cachePath, cleanup := suite.setupFileCacheForFlush(mockComponent, timeout)
 	return fc, mockComponent, cachePath, cleanup
 }
 
