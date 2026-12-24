@@ -212,7 +212,6 @@ func (t *fileTable) moveRetainedCopy(src, dst *fileEntry, local *localStore) err
 	}
 
 	dst.dropHandles()
-	dst.moveHandles(src)
 	dst.downloadTime = src.downloadTime
 	src.downloadTime = time.Time{}
 	dst.chmodPending.Store(src.chmodPending.Swap(false))
