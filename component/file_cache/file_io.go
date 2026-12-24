@@ -51,6 +51,8 @@ func (fc *FileCache) CreateFile(options internal.CreateFileOptions) (*handlemap.
 		log.Err("FileCache::CreateFile : error creating local file %s [%s]", options.Name, err.Error())
 		return nil, err
 	}
+	entry.failedUpload.Store(false)
+	entry.pendingPurge.Store(0)
 	// The user might change permissions WHILE creating the file therefore we need to account for that
 	if options.Mode != common.DefaultFilePermissionBits {
 		entry.chmodPending.Store(true)
@@ -118,16 +120,22 @@ func (fc *FileCache) isDownloadRequired(name string, entry *fileEntry) (download
 		downloadRequired = true
 	}
 
-	if fileExists && len(entry.handles) > 0 {
+	invalidated := len(entry.handles) == 0 && entry.copyInvalidated()
+	retainLocal := fileExists && entry.failedUpload.Load()
+	if retainLocal {
+		downloadRequired = false
+	} else if fileExists && len(entry.handles) > 0 {
 		// file exists in local cache and there is already a handle open for it
 		// In this case we cannot redownload the file from container
 		log.Info("FileCache::isDownloadRequired : Need to re-download %s, but skipping as handle is already open", name)
 		downloadRequired = false
+	} else if invalidated {
+		downloadRequired = true
 	}
 
 	// A file with open handles isn't downloaded again, see above: that would replace the local copy that the handles
 	// use, and lose what they wrote. So refresh-sec doesn't apply to it either.
-	refreshDue := fc.refreshSec != 0 && len(entry.handles) == 0 &&
+	refreshDue := fc.refreshSec != 0 && len(entry.handles) == 0 && !retainLocal &&
 		time.Since(entry.downloadTime).Seconds() > float64(fc.refreshSec)
 
 	err = nil // reset err variable
@@ -143,7 +151,7 @@ func (fc *FileCache) isDownloadRequired(name string, entry *fileEntry) (download
 		}
 	}
 
-	if downloadRequired && fileExists && errors.Is(err, fs.ErrNotExist) {
+	if downloadRequired && fileExists && !invalidated && errors.Is(err, fs.ErrNotExist) {
 		// Storage doesn't have the file, so the local copy is all there is, for example because its upload failed.
 		log.Info("FileCache::isDownloadRequired : %s is not in storage, keeping the local copy", name)
 		downloadRequired = false
@@ -186,10 +194,14 @@ func (fc *FileCache) OpenFile(options internal.OpenFileOptions) (*handlemap.Hand
 	defer fc.files.unlock(entry)
 
 	fc.policy.CacheValid(options.Name)
+	purge := entry.pendingPurge.Load()
 	decision, err := fc.isDownloadRequired(options.Name, entry)
 
 	// return err in case of authorization permission mismatch
 	if errors.Is(err, syscall.EACCES) {
+		return nil, err
+	}
+	if decision.required && entry.copyInvalidated() && errors.Is(err, fs.ErrNotExist) {
 		return nil, err
 	}
 
@@ -199,7 +211,7 @@ func (fc *FileCache) OpenFile(options internal.OpenFileOptions) (*handlemap.Hand
 		if err != nil && !errors.Is(err, fs.ErrNotExist) && options.Flags&os.O_TRUNC == 0 {
 			return nil, err
 		}
-		if err := fc.download(entry, options, decision); err != nil {
+		if err := fc.download(entry, options, decision, purge); err != nil {
 			return nil, err
 		}
 		fc.updateStats(stats_manager.Increment, dlFiles, int64(1))
@@ -212,7 +224,7 @@ func (fc *FileCache) OpenFile(options internal.OpenFileOptions) (*handlemap.Hand
 }
 
 // download replaces the file's local copy with the file in storage, for OpenFile. The caller holds the entry's lock.
-func (fc *FileCache) download(entry *fileEntry, options internal.OpenFileOptions, decision downloadDecision) error {
+func (fc *FileCache) download(entry *fileEntry, options internal.OpenFileOptions, decision downloadDecision, purge uint64) error {
 	log.Debug("FileCache::OpenFile : Need to re-download %s", options.Name)
 	entry.localStale.Store(true) // the local copy is incomplete until the download is done
 
@@ -224,7 +236,7 @@ func (fc *FileCache) download(entry *fileEntry, options internal.OpenFileOptions
 	if decision.localExists {
 		log.Debug("FileCache::OpenFile : Delete cached file %s", options.Name)
 
-		err := fc.files.deleteLocalCopy(entry, fc.local)
+		err := fc.files.deleteLocalCopyThrough(entry, fc.local, purge)
 		if err != nil && !errors.Is(err, fs.ErrNotExist) {
 			log.Err("FileCache::OpenFile : Failed to delete old file %s", options.Name)
 		}
@@ -291,6 +303,7 @@ func (fc *FileCache) download(entry *fileEntry, options internal.OpenFileOptions
 
 	// Update the last download time of this file
 	entry.downloadTime = time.Now()
+	entry.pendingPurge.CompareAndSwap(purge, 0)
 
 	log.Debug("FileCache::OpenFile : Download of %s is complete", options.Name)
 	_ = f.Close()
@@ -426,13 +439,12 @@ func (fc *FileCache) ReleaseFile(options internal.ReleaseFileOptions) error {
 		return err
 	}
 
-	// If it is an fsync op then purge the file
-	if options.Handle.Fsynced() {
-		log.Trace("FileCache::releaseFileInternal : fsync/sync op, purging %s", name)
+	if options.Handle.Fsynced() || entry.pendingPurge.Load() != 0 {
+		log.Trace("FileCache::releaseFileInternal : purging %s", name)
 
 		// Another handle may still have the local copy open. In that case, leave deletion to the cache policy, which
 		// skips files with open handles.
-		if len(entry.handles) == 0 {
+		if len(entry.handles) == 0 && !entry.failedUpload.Load() {
 			err = fc.files.deleteLocalCopy(entry, fc.local)
 			if err != nil && !errors.Is(err, fs.ErrNotExist) {
 				log.Err("FileCache::releaseFileInternal : failed to delete local file %s [%s]", name, err.Error())
@@ -630,6 +642,7 @@ func (fc *FileCache) FlushFile(options internal.FlushFileOptions) error {
 	}
 
 	if err := flushWrites(f, name); err != nil {
+		entry.failedUpload.Store(true)
 		return err
 	}
 
@@ -644,9 +657,12 @@ func (fc *FileCache) FlushFile(options internal.FlushFileOptions) error {
 	defer options.Handle.Flags.Clear(handlemap.HandleFlagFlushing)
 
 	if err := fc.upload(entry, name, f); err != nil {
+		// lockOpen resolved the handle's current entry, even if the local path can't be stat'ed.
+		entry.failedUpload.Store(true)
 		options.Handle.Flags.Set(handlemap.HandleFlagDirty) // the next flush or close retries the upload
 		return err
 	}
+	entry.failedUpload.Store(false)
 
 	fc.applyPendingChmod(entry, name)
 	return nil

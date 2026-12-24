@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -21,28 +22,27 @@ func (fc *FileCache) scheduleInvalidateDir(name string) {
 	fc.bgWG.Add(1)
 	go func() {
 		defer fc.bgWG.Done()
-		fc.invalidateDirectory(name)
+		fc.invalidateDirectory(name, fc.policy.CachePurge)
 	}()
 }
 
-// invalidateDirectory recursively invalidates a directory in the file cache.
-func (fc *FileCache) invalidateDirectory(name string) {
+// invalidateDirectory purges files it can walk and returns paths it could not inspect.
+func (fc *FileCache) invalidateDirectory(name string, purge func(string)) map[string]struct{} {
 	log.Trace("FileCache::invalidateDirectory : %s", name)
 
-	_, err := fc.local.stat(name)
-	if errors.Is(err, fs.ErrNotExist) {
-		log.Info("FileCache::invalidateDirectory : %s does not exist in local cache.", name)
-		return
-	} else if err != nil {
-		log.Debug("FileCache::invalidateDirectory : %s stat err [%s].", name, err.Error())
-		return
-	}
+	var unwalked map[string]struct{}
 	// TODO : wouldn't this cause a race condition? a thread might get the lock before we purge - and the file would be non-existent
-	err = fc.local.walk(name, func(fileName string, d fs.DirEntry, err error) error {
-		if err == nil && d != nil {
+	err := fc.local.walk(name, func(fileName string, d fs.DirEntry, err error) error {
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			log.Debug("FileCache::invalidateDirectory : Failed to inspect %s [%s].", fileName, err.Error())
+			if unwalked == nil {
+				unwalked = make(map[string]struct{})
+			}
+			unwalked[fileName] = struct{}{}
+		} else if err == nil && d != nil {
 			log.Debug("FileCache::invalidateDirectory : %s (%v) getting removed from cache", fileName, d.IsDir())
 			if !d.IsDir() {
-				fc.policy.CachePurge(fileName)
+				purge(fileName)
 			} else {
 				_ = fc.local.deleteFile(fileName)
 			}
@@ -52,10 +52,22 @@ func (fc *FileCache) invalidateDirectory(name string) {
 
 	if err != nil {
 		log.Debug("FileCache::invalidateDirectory : Failed to iterate directory %s [%s].", name, err.Error())
-		return
+		return map[string]struct{}{name: {}}
 	}
 
 	_ = fc.local.deleteFile(name)
+	return unwalked
+}
+
+func (fc *FileCache) invalidateAfterFailedRename(name string) {
+	unwalked := fc.invalidateDirectory(name, fc.policy.CachePurgeNow)
+	if len(unwalked) == 0 {
+		return
+	}
+	// Known cache entries remain usable by name even when their parent cannot be listed.
+	for _, path := range fc.files.namesUnder(unwalked) {
+		fc.policy.CachePurgeNow(path)
+	}
 }
 
 // Note: The primary purpose of the file cache is to keep track of files that are opened by the user.
@@ -108,6 +120,20 @@ func newObjAttr(path string, info fs.FileInfo) *internal.ObjAttr {
 	return attrs
 }
 
+// hasRetainedDescendant keeps a local-only ancestor reachable while it holds unuploaded data.
+func (fc *FileCache) hasRetainedDescendant(name string) bool {
+	prefix := strings.TrimSuffix(name, "/")
+	if prefix != "" {
+		prefix += "/"
+	}
+	found := false
+	fc.files.rangeFailedUploads(func(path string) bool {
+		found = strings.HasPrefix(path, prefix)
+		return !found
+	})
+	return found
+}
+
 // ReadDir: Consolidate entries in storage and local cache to return the children under this path.
 func (fc *FileCache) ReadDir(options internal.ReadDirOptions) ([]*internal.ObjAttr, error) {
 	log.Trace("FileCache::ReadDir : %s", options.Name)
@@ -147,8 +173,7 @@ func (fc *FileCache) ReadDir(options internal.ReadDirOptions) ([]*internal.ObjAt
 			entryPath := filepath.Join(options.Name, entry.Name())
 
 			info, err := fc.local.stat(entryPath) // Grab local cache attributes
-			// All directory operations are guaranteed to be synced with storage so they cannot be in a case 2 or 3 state.
-			if err == nil && !info.IsDir() {
+			if err == nil && !info.IsDir() && !fc.files.copyInvalidated(entryPath) {
 				idx, ok := pathToIndex[entryPath] // Grab the index of the corresponding storage attributes
 
 				if ok { // Case 3 (file in storage and in local cache) so update the relevant attributes
@@ -185,7 +210,27 @@ func (fc *FileCache) StreamDir(options internal.StreamDirOptions) ([]*internal.O
 	}
 
 	attrs, token, err := fc.NextComponent().StreamDir(options)
-	if err != nil {
+	// Scan at most once per page, and only when storage missed the directory or a local child directory.
+	var retainedChildren map[string]bool
+	loadRetainedChildren := func() map[string]bool {
+		if retainedChildren == nil {
+			retainedChildren = make(map[string]bool)
+			prefix := options.Name
+			if prefix != "" {
+				prefix = internal.ExtendDirName(prefix)
+			}
+			fc.files.rangeFailedUploads(func(path string) bool {
+				if relative, ok := strings.CutPrefix(path, prefix); ok {
+					child, _, nested := strings.Cut(relative, "/")
+					// Direct files count for the missing-directory check but do not expose a child directory.
+					retainedChildren[child] = retainedChildren[child] || nested
+				}
+				return true
+			})
+		}
+		return retainedChildren
+	}
+	if err != nil && (!errors.Is(err, fs.ErrNotExist) || len(loadRetainedChildren()) == 0) {
 		log.Err("FileCache::StreamDir : error fetching storage list of %s [%s]", options.Name, err.Error())
 		return attrs, token, err
 	}
@@ -202,18 +247,18 @@ func (fc *FileCache) StreamDir(options internal.StreamDirOptions) ([]*internal.O
 			for _, entry := range dirents {
 				entryPath := filepath.Join(options.Name, entry.Name())
 
-				info, statErr := fc.local.stat(entryPath) // Grab local cache attributes
-				// Use the local file unless an operation is downloading, changing or deleting it to match storage
-				if statErr == nil && !info.IsDir() && !fc.files.localStale(entryPath) {
-					if listed == nil {
-						listed = make(map[string]struct{}, len(attrs))
-						for _, attr := range attrs {
-							listed[attr.Path] = struct{}{}
-						}
+				if listed == nil {
+					listed = make(map[string]struct{}, len(attrs))
+					for _, attr := range attrs {
+						listed[attr.Path] = struct{}{}
 					}
-					if _, ok := listed[entryPath]; ok {
-						continue
-					}
+				}
+				if _, ok := listed[entryPath]; ok {
+					continue
+				}
+				info, statErr := fc.local.stat(entryPath)
+				if statErr == nil && !fc.files.localStale(entryPath) && !fc.files.copyInvalidated(entryPath) &&
+					(!info.IsDir() || loadRetainedChildren()[entry.Name()]) {
 					// This is an overhead for streamdir for now
 					// As list is paginated we have no way to know whether this particular item exists both in local cache
 					// and container or not. So we rely on getAttr to tell if entry was cached then it exists in storage too
@@ -314,14 +359,102 @@ func (fc *FileCache) RenameDir(options internal.RenameDirOptions) error {
 		return err
 	}
 
-	err := fc.NextComponent().RenameDir(options)
+	// Files whose upload failed exist only locally. Check them before storage changes, and keep them locked until they
+	// have moved, so a failed check leaves both storage and the cache unchanged.
+	moves, err := fc.lockRetainedMoves(options.Src, options.Dst)
 	if err != nil {
-		log.Err("FileCache::RenameDir : error %s [%s]", options.Src, err.Error())
+		log.Err("FileCache::RenameDir : cannot rename %s [%s]", options.Src, err.Error())
 		return err
 	}
 
-	fc.scheduleInvalidateDir(options.Src)
-	// TLDR: Dst is guaranteed to be non-existent or empty.
-	// Note: We do not need to invalidate Dst due to the logic in our FUSE connector, see comments there.
-	return nil
+	err = fc.NextComponent().RenameDir(options)
+	if err == nil {
+		localErr := fc.relocateRetained(moves)
+		// A new failed upload may belong to a file created at the old name after storage moved it.
+		// Only the files locked before the rename are eligible for relocation.
+		if localErr == nil && fc.hasRetainedDescendant(options.Src) {
+			localErr = errors.New("unuploaded files remain at the source")
+		}
+		if localErr != nil {
+			err = fmt.Errorf("storage renamed %s to %s but cache reconciliation failed: %v: %w", options.Src, options.Dst, localErr, syscall.EIO)
+		}
+	} else if errors.Is(err, syscall.EBUSY) {
+		// Once storage has been called, EBUSY must not imply that nothing moved.
+		err = fmt.Errorf("storage rename %s to %s returned %v: %w", options.Src, options.Dst, err, syscall.EIO)
+	}
+	fc.unlockRetainedMoves(moves)
+	if err != nil {
+		log.Err("FileCache::RenameDir : error %s [%s]", options.Src, err.Error())
+		// A partial move can leave stale cache entries under either name.
+		fc.invalidateAfterFailedRename(options.Src)
+		fc.invalidateAfterFailedRename(options.Dst)
+	} else {
+		fc.scheduleInvalidateDir(options.Src)
+	}
+	return err
+}
+
+type retainedMove struct {
+	src, dst *fileEntry
+}
+
+func (fc *FileCache) unlockRetainedMoves(moves []retainedMove) {
+	for _, m := range moves {
+		fc.files.unlock(m.dst)
+		fc.files.unlock(m.src)
+	}
+}
+
+// lockRetainedMoves locks each file under src whose upload failed, and its destination, without waiting. It returns
+// EBUSY, holding no locks, if any of them is in use or if the destination also holds unuploaded data.
+func (fc *FileCache) lockRetainedMoves(src, dst string) (_ []retainedMove, err error) {
+	var names []string
+	fc.files.rangeFailedUploads(func(name string) bool {
+		if strings.HasPrefix(name, src+"/") {
+			names = append(names, name)
+		}
+		return true
+	})
+	moves := make([]retainedMove, 0, len(names))
+	defer func() {
+		if err != nil {
+			fc.unlockRetainedMoves(moves)
+		}
+	}()
+	for _, name := range names {
+		srcEntry, ok := fc.files.tryLock(name)
+		if !ok {
+			return nil, fmt.Errorf("%s with unuploaded data is in use: %w", name, syscall.EBUSY)
+		}
+		if !srcEntry.failedUpload.Load() {
+			fc.files.unlock(srcEntry)
+			continue
+		}
+		dstName := dst + strings.TrimPrefix(name, src)
+		dstEntry, ok := fc.files.tryLock(dstName)
+		if !ok {
+			fc.files.unlock(srcEntry)
+			return nil, fmt.Errorf("%s is in use: %w", dstName, syscall.EBUSY)
+		}
+		moves = append(moves, retainedMove{src: srcEntry, dst: dstEntry})
+
+		switch {
+		case len(srcEntry.handles) > 0 || len(dstEntry.handles) > 0:
+			return nil, fmt.Errorf("%s with unuploaded data is open: %w", name, syscall.EBUSY)
+		case dstEntry.failedUpload.Load():
+			return nil, fmt.Errorf("%s and %s both hold unuploaded data: %w", name, dstName, syscall.EBUSY)
+		}
+	}
+	return moves, nil
+}
+
+// relocateRetained moves locked files whose upload failed to their destination paths.
+func (fc *FileCache) relocateRetained(moves []retainedMove) error {
+	var moveErr error
+	for _, m := range moves {
+		if err := fc.relocateRetainedFile(m.src, m.dst); err != nil {
+			moveErr = errors.Join(moveErr, fmt.Errorf("move retained %s to %s: %w", m.src.name, m.dst.name, err))
+		}
+	}
+	return moveErr
 }

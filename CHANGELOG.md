@@ -59,6 +59,7 @@ This release includes all changes of [2.5.7-preview.1](https://github.com/Azure/
 - `block_cache` preserves existing bytes when growing or shrinking blobs with no committed blocks that are at most 256 MiB before truncation. Growth zero-fills the added space. ([PR #2561](https://github.com/Azure/azure-storage-fuse/pull/2561))
 - On flat-namespace accounts, a file rename keeps the source and returns an error if the copy fails, is aborted, or its status cannot be read. A successful rename records the destination ETag even if the copy response omits `Last-Modified`. ([PR #2561](https://github.com/Azure/azure-storage-fuse/pull/2561))
 - Flat-namespace directory renames skip concurrently deleted files and preserve the first file rename error even if later listing fails. On failure, `attr_cache` and `block_cache` invalidate both paths; completed moves are not rolled back. ([PR #2561](https://github.com/Azure/azure-storage-fuse/pull/2561))
+- After a failed directory rename, `file_cache` invalidates stale copies under both paths while keeping unuploaded edits readable during the mount. A rename rejected with `EBUSY` has not reached storage; `EIO` can mean storage moved the path but the cache could not finish. Save unuploaded data before unmounting. ([PR #2574](https://github.com/Azure/azure-storage-fuse/pull/2574))
 
 **Other Changes**
 

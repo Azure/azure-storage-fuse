@@ -147,6 +147,13 @@ func (p *lruPolicy) CachePurge(name string) {
 	p.queuePurge(name)
 }
 
+func (p *lruPolicy) CachePurgeNow(name string) {
+	p.files.requestPurge(name)
+	if !p.deleteItem(name) {
+		p.queuePurge(name)
+	}
+}
+
 func (p *lruPolicy) queuePurge(name string) {
 	p.purgeLock.Lock()
 	p.purgePending[name] = struct{}{}
@@ -299,19 +306,24 @@ func (p *lruPolicy) deleteItem(name string) bool {
 
 	// The file was removed from the cached files when its deletion was decided, without its lock. If it's cached again,
 	// an operation has used it since, or put a new local copy at its name, for example by renaming another file over it.
-	if p.files.isCached(name) {
+	pending := entry.pendingPurge.Load() != 0
+	if !pending && p.files.isCached(name) {
 		log.Debug("lruPolicy::DeleteItem : %s was cached again, keeping it", name)
 		return true
 	}
 
-	// Check if there are any open handles to this file or not
-	if len(entry.handles) > 0 {
-		log.Warn("lruPolicy::DeleteItem : File in use %s", name)
-		p.CacheValid(name)
+	// A failed upload can leave the only copy on disk even after the last handle closes.
+	if entry.failedUpload.Load() || len(entry.handles) > 0 {
+		log.Debug("lruPolicy::DeleteItem : Keeping open or unuploaded file %s", name)
+		if !pending || entry.failedUpload.Load() {
+			p.CacheValid(name)
+		}
 		return true
 	}
 
-	// There are no open handles for this file so its safe to remove this
+	if pending {
+		p.files.uncache(name)
+	}
 	err := p.files.deleteLocalCopy(entry, p.local)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		log.Err("lruPolicy::DeleteItem : failed to delete local file %s [%s]", name, err.Error())
