@@ -3624,6 +3624,38 @@ func (suite *fileCacheTestSuite) TestCachePathSymlink() {
 	}
 }
 
+func (suite *fileCacheTestSuite) TestSharedCacheRootRejected() {
+	for _, tc := range []struct {
+		name              string
+		allowOther, reuse bool
+	}{
+		{"allow-other", true, false},
+		{"reuse", false, true},
+	} {
+		suite.Run(tc.name, func() {
+			cache := filepath.Join(filepath.Dir(suite.cache_path), tc.name)
+			suite.Require().NoError(os.Mkdir(cache, 0700))
+			cached := filepath.Join(cache, "cached")
+			if tc.reuse {
+				suite.Require().NoError(os.WriteFile(cached, []byte("keep"), 0600))
+			}
+			suite.Require().NoError(os.Chmod(cache, 0755))
+			cfg := fmt.Sprintf("allow-other: %t\nfile_cache:\n  path: %s\n  allow-non-empty-temp: %t\n", tc.allowOther, cache, tc.reuse)
+			suite.Require().NoError(config.ReadConfigFromReader(strings.NewReader(cfg)))
+
+			suite.Require().ErrorIs(NewFileCacheComponent().Configure(true), os.ErrPermission)
+			info, err := os.Stat(cache)
+			suite.Require().NoError(err)
+			suite.Equal(os.FileMode(0755), info.Mode().Perm())
+			if tc.reuse {
+				data, err := os.ReadFile(cached)
+				suite.Require().NoError(err)
+				suite.Equal("keep", string(data))
+			}
+		})
+	}
+}
+
 func (suite *fileCacheTestSuite) TestLateReleaseClosesHandleAfterCleanup() {
 	fc := suite.fileCache
 	const name = "pending"
@@ -3724,7 +3756,6 @@ func (suite *fileCacheTestSuite) TestStatFS() {
 	maxSizeMb := 2
 	config := fmt.Sprintf("file_cache:\n  path: %s\n  max-size-mb: %d\n  offload-io: true\n  timeout-sec: %d\n\nloopbackfs:\n  path: %s",
 		suite.cache_path, maxSizeMb, cacheTimeout, suite.fake_storage_path)
-	_ = os.Mkdir(suite.cache_path, 0777)
 	suite.setupTestHelper(config) // setup a new file cache with a custom config (teardown will occur after the test as usual)
 
 	file := "file41"
@@ -4235,10 +4266,13 @@ func TestConfigChangeRestartWarning(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			logConfig := common.LogConfig{Level: common.ELogLevel.LOG_WARNING(), FilePath: filepath.Join(t.TempDir(), "reload.log")}
 			require.NoError(t, log.SetDefaultLogger("silent", logConfig))
-			cfg := fmt.Sprintf("file_cache:\n  path: %q\n", t.TempDir())
+			cache := t.TempDir()
+			require.NoError(t, os.Chmod(cache, 0700))
+			cfg := fmt.Sprintf("file_cache:\n  path: %q\n", cache)
 			require.NoError(t, config.ReadConfigFromReader(strings.NewReader(cfg+tc.before)))
 			fc := NewFileCacheComponent().(*FileCache)
 			require.NoError(t, fc.Configure(true))
+			t.Cleanup(func() { assert.NoError(t, fc.local.root.Close()) })
 			mountTimeout, mountAllowNonEmpty := fc.cacheTimeout, fc.allowNonEmpty
 
 			require.NoError(t, config.ReadConfigFromReader(strings.NewReader(cfg+tc.after)))

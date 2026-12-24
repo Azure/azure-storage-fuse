@@ -54,7 +54,7 @@ logging:
   type: syslog
 default-working-dir: /tmp/blobfuse2
 file_cache:
-  path: /tmp/fileCachePath
+  path: %s
 libfuse:
   attribute-expiration-sec: 120
   entry-expiration-sec: 60
@@ -279,7 +279,9 @@ func (suite *mountTestSuite) TestComponentPrioritySetWrong() {
 	confFilePriorityTest = confFile.Name()
 	defer os.Remove(confFilePriorityTest)
 
-	_, err = confFile.WriteString(configPriorityTest)
+	cacheParent := suite.T().TempDir()
+	suite.Require().NoError(os.Chmod(cacheParent, 0700))
+	_, err = fmt.Fprintf(confFile, configPriorityTest, filepath.Join(cacheParent, "cache"))
 	suite.assert.NoError(err)
 	confFile.Close()
 
@@ -733,6 +735,26 @@ func (suite *mountTestSuite) TestCleanupOnStartRejectsUnsafeCachePath() {
 	data, err := os.ReadFile(protected)
 	require.NoError(t, err)
 	assert.Equal(t, "keep", string(data))
+}
+
+func (suite *mountTestSuite) TestCleanupOnStartLeavesSharedDiskCacheUntouched() {
+	defer suite.cleanupTest()
+	t := suite.T()
+	for _, component := range []string{"file_cache", "block_cache"} {
+		t.Run(component, func(t *testing.T) {
+			cache := t.TempDir()
+			require.NoError(t, os.Chmod(cache, 0755))
+			cached := filepath.Join(cache, "cached")
+			require.NoError(t, os.WriteFile(cached, []byte("keep"), 0600))
+			cfg := fmt.Sprintf("%s:\n  path: %s\n", component, cache)
+			require.NoError(t, config.ReadConfigFromReader(strings.NewReader(cfg)))
+
+			require.ErrorIs(t, cleanupCachePath(component, true), os.ErrPermission)
+			data, err := os.ReadFile(cached)
+			require.NoError(t, err)
+			assert.Equal(t, "keep", string(data))
+		})
+	}
 }
 
 func (suite *mountTestSuite) TestCleanupOnStartRejectsMissingPathVariable() {

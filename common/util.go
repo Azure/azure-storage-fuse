@@ -124,7 +124,16 @@ func IsDirectoryEmpty(path string) bool {
 }
 
 func TempCacheCleanup(path string) error {
-	root, err := OpenCacheRoot(path, false)
+	return tempCacheCleanup(path, false)
+}
+
+// TempPrivateCacheCleanup clears an existing cache only if its root is private.
+func TempPrivateCacheCleanup(path string) error {
+	return tempCacheCleanup(path, true)
+}
+
+func tempCacheCleanup(path string, private bool) error {
+	root, err := openCacheRoot(path, false, private)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
