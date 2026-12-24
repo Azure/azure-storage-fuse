@@ -35,7 +35,8 @@ func (suite *lruPolicyTestSuite) SetupTest() {
 	suite.assert = assert.New(suite.T())
 	suite.cachePath = filepath.Join(suite.T().TempDir(), "file_cache")
 
-	err = os.Mkdir(suite.cachePath, fs.FileMode(0777))
+	suite.Require().NoError(os.Chmod(filepath.Dir(suite.cachePath), 0700))
+	err = os.Mkdir(suite.cachePath, fs.FileMode(0700))
 	suite.assert.NoError(err)
 
 	cfg := cachePolicyConfig{
@@ -52,9 +53,13 @@ func (suite *lruPolicyTestSuite) SetupTest() {
 }
 
 func (suite *lruPolicyTestSuite) setupTestHelper(cfg cachePolicyConfig) {
+	root, err := common.OpenCacheRoot(cfg.local.dir, true)
+	suite.Require().NoError(err)
+	suite.T().Cleanup(func() { suite.NoError(root.Close()) })
+	cfg.local.root = root
 	suite.policy = NewLRUPolicy(cfg).(*lruPolicy)
 
-	err := suite.policy.StartPolicy()
+	err = suite.policy.StartPolicy()
 	suite.assert.NoError(err)
 }
 
@@ -178,7 +183,7 @@ func (suite *lruPolicyTestSuite) TestPurgeRetriesBusyFile() {
 
 	name := filepath.Join("dir", "busy")
 	path := filepath.Join(suite.cachePath, name)
-	suite.Require().NoError(os.Mkdir(filepath.Dir(path), 0777))
+	suite.Require().NoError(os.Mkdir(filepath.Dir(path), 0700))
 	suite.Require().NoError(os.WriteFile(path, []byte("content"), 0600))
 
 	entry := suite.policy.files.lock(name)
@@ -525,11 +530,12 @@ func TestLRUPolicyTestSuite(t *testing.T) {
 
 // startBenchmarkPolicy returns a started policy with files cached files, and their names.
 func startBenchmarkPolicy(b *testing.B, files int) (*lruPolicy, []string) {
+	b.Helper()
 	if err := log.SetDefaultLogger("silent", common.LogConfig{Level: common.ELogLevel.LOG_DEBUG()}); err != nil {
 		b.Fatal(err)
 	}
 	p := NewLRUPolicy(cachePolicyConfig{
-		local:         &localStore{dir: b.TempDir()},
+		local:         newTestLocalStore(b),
 		maxEviction:   defaultMaxEviction,
 		highThreshold: defaultMaxThreshold,
 		lowThreshold:  defaultMinThreshold,
@@ -538,7 +544,11 @@ func startBenchmarkPolicy(b *testing.B, files int) (*lruPolicy, []string) {
 	if err := p.StartPolicy(); err != nil {
 		b.Fatal(err)
 	}
-	b.Cleanup(func() { _ = p.ShutdownPolicy() })
+	b.Cleanup(func() {
+		if err := p.ShutdownPolicy(); err != nil {
+			b.Error(err)
+		}
+	})
 
 	names := make([]string, files)
 	for i := range names {

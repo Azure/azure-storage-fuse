@@ -100,7 +100,7 @@ func (suite *fileTableTestSuite) TestFailedTryLockLeavesNoIdleEntry() {
 // A pending chmod is recorded only for a file with a local copy, and goes away with the copy. So a Chmod that found a
 // copy which was deleted before it recorded the pending chmod leaves no entry behind.
 func (suite *fileTableTestSuite) TestPendingChmodNeedsLocalCopy() {
-	local := &localStore{dir: suite.T().TempDir(), dirPerm: 0755}
+	local := newTestLocalStore(suite.T())
 	t := newFileTable()
 
 	t.setChmodPending("deleted", local)
@@ -119,7 +119,7 @@ func (suite *fileTableTestSuite) TestPendingChmodNeedsLocalCopy() {
 // Only a missing local copy skips the pending chmod. After another lstat error the copy may still exist, and without
 // the flag the next upload wouldn't send its mode to storage.
 func (suite *fileTableTestSuite) TestPendingChmodKeptWhenCopyCantBeChecked() {
-	local := &localStore{dir: suite.T().TempDir(), dirPerm: 0755}
+	local := newTestLocalStore(suite.T())
 	t := newFileTable()
 
 	// ENAMETOOLONG stands in for errors such as EIO, which a test can't cause.
@@ -136,7 +136,7 @@ func (suite *fileTableTestSuite) TestPendingChmodKeptWhenCopyCantBeChecked() {
 // Chmod doesn't take the file's lock, so setChmodPending can run while an operation deletes the local copy. Whichever
 // comes first, the pending chmod mustn't outlive the copy and keep the file's entry.
 func (suite *fileTableTestSuite) TestPendingChmodRacingDeletion() {
-	local := &localStore{dir: suite.T().TempDir(), dirPerm: 0755}
+	local := newTestLocalStore(suite.T())
 	t := newFileTable()
 	for round := 0; round < 2000; round++ {
 		suite.Require().NoError(os.WriteFile(filepath.Join(local.dir, "file"), nil, 0600))
@@ -164,7 +164,7 @@ func (suite *fileTableTestSuite) TestPendingChmodRacingDeletion() {
 // Deleting the local copy marks it stale until the operation that deletes it unlocks the file, so that eviction and
 // the purge after fsync don't let GetAttr, ReadDir and StreamDir use a copy that is being deleted.
 func (suite *fileTableTestSuite) TestDeletingLocalCopyMakesItStale() {
-	local := &localStore{dir: suite.T().TempDir(), dirPerm: 0755}
+	local := newTestLocalStore(suite.T())
 	t := newFileTable()
 	suite.Require().NoError(os.WriteFile(filepath.Join(local.dir, "file"), nil, 0600))
 
