@@ -8,12 +8,40 @@ package main
 import (
 	"encoding/json"
 	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 )
+
+func TestCleanupStopsDaemonWithoutMountOrPIDFile(t *testing.T) {
+	const helper = "BLOBFUSE_TEST_STALLED_DAEMON"
+	if os.Getenv(helper) == "true" {
+		time.Sleep(time.Minute)
+		return
+	}
+	dir := t.TempDir()
+	mount := filepath.Join(dir, "mount")
+	require.NoError(t, os.Mkdir(mount, 0700))
+	cmd := exec.Command(os.Args[0], "-test.run=^TestCleanupStopsDaemonWithoutMountOrPIDFile$", "--", mount)
+	cmd.Env = append(os.Environ(), helper+"=true")
+	require.NoError(t, cmd.Start())
+	exited := make(chan error, 1)
+	go func() { exited <- cmd.Wait() }()
+	t.Cleanup(func() { _ = cmd.Process.Kill() })
+
+	require.NoError(t, cleanupDaemonMount("", mount, cmd.Args))
+	select {
+	case err := <-exited:
+		require.Error(t, err, "stalled daemon was not terminated")
+	case <-time.After(time.Second):
+		t.Fatal("cleanup left the stalled daemon running")
+	}
+}
 
 func TestBackgroundStartupOwnedByDaemon(t *testing.T) {
 	type event struct {
