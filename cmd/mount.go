@@ -605,7 +605,9 @@ var mountCmd = &cobra.Command{
 				rmErr := os.Remove(pidFileName)
 				if rmErr != nil {
 					log.Err("mount : auto cleanup failed [%v]", rmErr.Error())
-					mountTelemetry.HandoffFailed()
+					if !daemon.WasReborn() {
+						mountTelemetry.HandoffFailed()
+					}
 					return fmt.Errorf("failed to daemonize application [%s]", err.Error())
 				}
 				goto retry
