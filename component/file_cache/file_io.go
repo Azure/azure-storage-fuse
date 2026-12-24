@@ -30,6 +30,10 @@ func (fc *FileCache) CreateFile(options internal.CreateFileOptions) (*handlemap.
 	entry := fc.files.lock(options.Name)
 	defer fc.files.unlock(entry)
 
+	if err := fc.deleteOrphanedCopy(entry); err != nil {
+		return nil, err
+	}
+
 	// createEmptyFile was added to optionally support immutable containers. If customers do not care about immutability they can set this to true.
 	if fc.createEmptyFile {
 		// We tried moving CreateFile to a separate thread for better perf.
@@ -184,6 +188,10 @@ func (fc *FileCache) OpenFile(options internal.OpenFileOptions) (*handlemap.Hand
 
 	entry := fc.files.lock(options.Name)
 	defer fc.files.unlock(entry)
+
+	if err := fc.deleteOrphanedCopy(entry); err != nil {
+		return nil, err
+	}
 
 	fc.policy.CacheValid(options.Name)
 	decision, err := fc.isDownloadRequired(options.Name, entry)
@@ -596,6 +604,12 @@ func (fc *FileCache) FlushFile(options internal.FlushFileOptions) error {
 	// attempt PutBlock + PutBlockList, causing InvalidBlockList errors on the storage side.
 	entry, name, named := fc.files.lockOpen(openFileOf(options.Handle))
 	if !named {
+		if openFileOf(options.Handle).lost.Load() {
+			// The local copy couldn't follow its file to the file's new name, see renameLocalCopy. The handle stays
+			// dirty, so that every flush and close reports that what it wrote didn't reach the file.
+			log.Err("FileCache::FlushFile : handle %d of %s lost its file, which was renamed", options.Handle.ID, options.Handle.Path)
+			return syscall.EIO
+		}
 		// The local copy was deleted or replaced, so what the handle wrote belongs to no file, as on a local file
 		// system.
 		log.Info("FileCache::FlushFile : handle %d of %s has a local copy without a name, skipping upload",
