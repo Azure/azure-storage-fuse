@@ -1022,6 +1022,30 @@ func (suite *fileCacheTestSuite) retainedUpload(fc *FileCache, name string) bool
 	return exists && entry.(*fileEntry).failedUpload.Load()
 }
 
+func (suite *fileCacheTestSuite) TestFailedFlushRetainsFileWithoutParentSearchPermission() {
+	fc, _, cachePath, cleanup := suite.setupMockFileCacheForFlush(gomock.NewController(suite.T()))
+	defer cleanup()
+
+	const name = "drafts/report.pdf"
+	data := []byte("unuploaded edits")
+	handle := suite.createFileForFlush(fc, name)
+	defer handle.GetFileObject().Close()
+	_, err := fc.WriteFile(&internal.WriteFileOptions{Handle: handle, Data: data})
+	suite.Require().NoError(err)
+
+	parent := filepath.Join(cachePath, "drafts")
+	defer func() { suite.NoError(os.Chmod(parent, 0700)) }()
+	suite.Require().NoError(os.Chmod(parent, 0600))
+	if _, err := os.Lstat(filepath.Join(cachePath, name)); err == nil {
+		suite.T().Skip("path lookup succeeded; parent search denial cannot be exercised")
+	} else {
+		suite.Require().ErrorIs(err, fs.ErrPermission)
+	}
+	suite.Require().ErrorIs(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: handle}), fs.ErrPermission)
+	suite.Require().NoError(os.Chmod(parent, 0700))
+	suite.expectRetainedData(fc, name, data)
+}
+
 func (suite *fileCacheTestSuite) TestRenameDirAfterDirtyFileDeleted() {
 	fc, mockComponent, _, cleanup := suite.setupMockFileCacheForFlush(gomock.NewController(suite.T()))
 	defer cleanup()
