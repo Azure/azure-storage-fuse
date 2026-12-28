@@ -123,6 +123,7 @@ file_cache:
   # If BlobFuse2 creates this directory, it respects the launcher process's umask.
   # $web, $logs and $changefeed are literal Azure container names, including during cleanup.
   # With startup cleanup enabled, use an explicit path if expanding a ~/ path before or after simplifying .. would select different directories.
+  # For mount all, --tmp-path overrides this base path; each container uses its own subdirectory.
   path: <path to local disk cache>
 
   # Optional 

@@ -103,10 +103,12 @@ func TestMountAllRejectsDistributedCache(t *testing.T) {
 
 func TestMountAllContainersFileCacheChildConfiguration(t *testing.T) {
 	tests := []struct {
-		name    string
-		ext     string
-		secure  bool
-		cleanup bool
+		name        string
+		ext         string
+		secure      bool
+		cleanup     bool
+		cliOverride bool
+		homeBase    string
 	}{
 		{name: "config file", ext: ".yaml"},
 		{name: "JSON config file", ext: ".json"},
@@ -114,6 +116,10 @@ func TestMountAllContainersFileCacheChildConfiguration(t *testing.T) {
 		{name: "CLI only"},
 		{name: "config file with cleanup", ext: ".yaml", cleanup: true},
 		{name: "CLI only with cleanup", cleanup: true},
+		{name: "config file with repeated CLI override", ext: ".yaml", cleanup: true, cliOverride: true},
+		{name: "CLI only with repeated temp path", cleanup: true, cliOverride: true},
+		{name: "home root from config", ext: ".yaml", cleanup: true, homeBase: "~/"},
+		{name: "home root after simplification from CLI", cleanup: true, homeBase: "~/cache/.."},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -141,26 +147,37 @@ func TestMountAllContainersFileCacheChildConfiguration(t *testing.T) {
 			if tc.cleanup {
 				cachePath = "${BLOBFUSE_MOUNT_ALL_CACHE}/cache"
 				t.Setenv("BLOBFUSE_MOUNT_ALL_CACHE", filepath.Join(workDir, "$literal"))
-				if tc.ext != "" {
+				if tc.ext != "" && !tc.cliOverride {
 					viper.Set("file_cache.cleanup-on-start", true)
 				} else {
 					mountFlags = append(mountFlags, "--cleanup-on-start=true")
 				}
 			}
+			if tc.homeBase != "" {
+				t.Setenv("HOME", workDir)
+				cachePath = tc.homeBase
+			}
 			if tc.ext != "" {
 				configFile = "input" + tc.ext
-				viper.Set("file_cache.path", cachePath)
+				if tc.cliOverride {
+					require.NoError(t, config.ReadConfigFromReader(strings.NewReader("file_cache:\n  path: /config-cache\n")))
+				} else {
+					viper.Set("file_cache.path", cachePath)
+				}
 				legacy := filepath.Join(workDir, "config_photos"+tc.ext)
 				if tc.secure {
 					legacy += SecureConfigExtension
 				}
 				require.NoError(t, os.WriteFile(legacy, []byte("old contents"), 0600))
 				require.NoError(t, os.Chmod(legacy, 0644))
-			} else {
-				mountFlags = append(mountFlags, "--tmp-path="+cachePath)
-				require.NoError(t, mountCmd.PersistentFlags().Parse(mountFlags))
-				os.Args = append(os.Args, mountFlags...)
 			}
+			if tc.cliOverride {
+				mountFlags = append(mountFlags, "--tmp-path=/discarded-cache", "--tmp-path", cachePath)
+			} else if tc.ext == "" {
+				mountFlags = append(mountFlags, "--tmp-path="+cachePath)
+			}
+			require.NoError(t, mountCmd.PersistentFlags().Parse(mountFlags))
+			os.Args = append(os.Args, mountFlags...)
 			containers := []string{"photos", "videos"}
 			require.NoError(t, mountAllContainers(containers, configFile, mountPath, configFile != ""))
 
@@ -173,8 +190,19 @@ func TestMountAllContainersFileCacheChildConfiguration(t *testing.T) {
 				assert.Equal(t, filepath.Join(mountPath, container), args[1])
 				assert.DirExists(t, args[1])
 				assert.Contains(t, args, "--disable-version-check=true")
+				var cacheArgs []string
+				for _, arg := range args {
+					if arg == "--tmp-path" || strings.HasPrefix(arg, "--tmp-path=") {
+						cacheArgs = append(cacheArgs, arg)
+					}
+				}
 
+				wantCachePath := filepath.Join(cachePath, container)
+				if tc.homeBase != "" {
+					wantCachePath = cachePath + "/" + container
+				}
 				if configFile != "" {
+					assert.Empty(t, cacheArgs)
 					childPath := filepath.Join(workDir, "config_"+container+tc.ext)
 					if tc.secure {
 						childPath += SecureConfigExtension
@@ -195,11 +223,20 @@ func TestMountAllContainersFileCacheChildConfiguration(t *testing.T) {
 					assert.Equal(t, args[1], childConfig.GetString("mount-path"))
 					assert.Equal(t, container, childConfig.GetString("azstorage.container"))
 					assert.False(t, childConfig.GetBool("foreground"))
-					assert.Equal(t, filepath.Join(cachePath, container), childConfig.GetString("file_cache.path"))
+					assert.Equal(t, wantCachePath, childConfig.GetString("file_cache.path"))
 				} else {
 					assert.Equal(t, "--foreground=false", args[2])
 					assert.Contains(t, args, "--container-name="+container)
-					assert.Contains(t, args, "--tmp-path="+filepath.Join(cachePath, container))
+					assert.Equal(t, []string{"--tmp-path=" + wantCachePath}, cacheArgs)
+				}
+				if tc.cliOverride {
+					assert.NotContains(t, args, cachePath, "do not forward the separate flag value")
+					assert.Contains(t, args, "--cleanup-on-start=true")
+				}
+				if tc.homeBase != "" {
+					expanded, err := common.ExpandPathForCleanup(wantCachePath)
+					require.NoError(t, err)
+					assert.Equal(t, filepath.Join(workDir, container), expanded)
 				}
 			}
 		})

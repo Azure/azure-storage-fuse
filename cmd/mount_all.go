@@ -263,6 +263,10 @@ func mountAllContainers(containerList []string, configFile string, mountPath str
 
 	// Generate slice containing all the argument which we need to pass to each mount command
 	cliParams := buildCliParamForMount()
+	cachePathArg := len(cliParams)
+	if !configFileExists {
+		cliParams = append(cliParams, "")
+	}
 
 	// Change the config file name per container
 	ext := filepath.Ext(configFile)
@@ -322,7 +326,7 @@ func mountAllContainers(containerList []string, configFile string, mountPath str
 		} else {
 			cliParams[2] = "--foreground=false"
 			updateCliParams(&cliParams, "container-name", container)
-			updateCliParams(&cliParams, "tmp-path", contCachePath)
+			cliParams[cachePathArg] = "--tmp-path=" + contCachePath
 		}
 
 		// Now that we have mount path and config file for this container fire a mount command for this one
@@ -351,6 +355,10 @@ func validateMountAllCleanupPath(path string) error {
 	}
 	// Joining the container used to clean the base path before expansion.
 	if cleaned := filepath.Clean(path); cleaned != path {
+		if cleaned == "~" {
+			// Appending a container would make this a home-relative path.
+			cleaned = "~/"
+		}
 		expandedAfterClean, err := common.ExpandPathForCleanup(cleaned)
 		if err != nil {
 			return err
@@ -413,7 +421,18 @@ func buildCliParamForMount() []string {
 	cliParam = append(cliParam, "mount")
 	cliParam = append(cliParam, "<mount-path>")
 	cliParam = append(cliParam, "--config-file=<conf_file>")
-	for _, opt := range os.Args[4:] {
+	args := os.Args[4:]
+	for i := 0; i < len(args); i++ {
+		opt := args[i]
+		// The parent has already read the base path. Forwarding it would override
+		// the per-container path in the generated config or child flags.
+		switch {
+		case opt == "--tmp-path":
+			i++
+			continue
+		case strings.HasPrefix(opt, "--tmp-path="):
+			continue
+		}
 		if !ignoreCliParam(opt) {
 			cliParam = append(cliParam, opt)
 		}
