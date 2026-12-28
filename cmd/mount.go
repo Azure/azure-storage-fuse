@@ -633,18 +633,8 @@ var mountCmd = &cobra.Command{
 
 			}
 		} else {
-			if options.CPUProfile != "" {
-				os.Remove(options.CPUProfile)
-				f, err := os.Create(options.CPUProfile)
-				if err != nil {
-					fmt.Printf("Error opening file for cpuprofile [%s]", err.Error())
-				}
-				defer f.Close()
-				if err := pprof.StartCPUProfile(f); err != nil {
-					fmt.Printf("Failed to start cpuprofile [%s]", err.Error())
-				}
-				defer pprof.StopCPUProfile()
-			}
+			stopCPUProfile := startCPUProfile(options.CPUProfile)
+			defer stopCPUProfile()
 
 			setGOConfig()
 			stopProfiler := startDynamicProfiler()
@@ -656,18 +646,7 @@ var mountCmd = &cobra.Command{
 				return err
 			}
 
-			if options.MemProfile != "" {
-				os.Remove(options.MemProfile)
-				f, err := os.Create(options.MemProfile)
-				if err != nil {
-					fmt.Printf("Error opening file for memprofile [%s]", err.Error())
-				}
-				defer f.Close()
-				runtime.GC()
-				if err = pprof.WriteHeapProfile(f); err != nil {
-					fmt.Printf("Error memory profiling [%s]", err.Error())
-				}
-			}
+			writeMemProfile(options.MemProfile)
 		}
 		return nil
 	},
@@ -931,6 +910,49 @@ func setGOConfig() {
 	// Golang's default behaviour is to GC when new objects = (100% of) total of objects surviving previous GC.
 	// Set it to lower level so that memory if freed up early
 	debug.SetGCPercent(80)
+}
+
+func startCPUProfile(path string) func() {
+	if path == "" {
+		return func() {}
+	}
+
+	os.Remove(path)
+	f, err := os.Create(path)
+	if err != nil {
+		fmt.Printf("Error opening file for cpuprofile [%s]", err.Error())
+		return func() {}
+	}
+
+	if err := pprof.StartCPUProfile(f); err != nil {
+		fmt.Printf("Failed to start cpuprofile [%s]", err.Error())
+		_ = f.Close()
+		return func() {}
+	}
+
+	return func() {
+		pprof.StopCPUProfile()
+		_ = f.Close()
+	}
+}
+
+func writeMemProfile(path string) {
+	if path == "" {
+		return
+	}
+
+	os.Remove(path)
+	f, err := os.Create(path)
+	if err != nil {
+		fmt.Printf("Error opening file for memprofile [%s]", err.Error())
+		return
+	}
+	defer f.Close()
+
+	runtime.GC()
+	if err = pprof.WriteHeapProfile(f); err != nil {
+		fmt.Printf("Error memory profiling [%s]", err.Error())
+	}
 }
 
 func startDynamicProfiler() func() {
