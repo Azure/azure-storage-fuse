@@ -292,19 +292,7 @@ var mountCmd = &cobra.Command{
 		}
 
 		if !configFileExists || len(options.Components) == 0 {
-			pipeline := []string{"libfuse"}
-
-			if config.IsSet("streaming") && options.Streaming {
-				pipeline = append(pipeline, "stream")
-			} else if config.IsSet("block-cache") && options.BlockCache {
-				pipeline = append(pipeline, "block_cache")
-			} else if options.Preload {
-				pipeline = append(pipeline, "xload")
-			} else if options.DistributedCache.isConfigured() {
-				pipeline = append(pipeline, "distributed_cache") // L2 cache
-			} else {
-				pipeline = append(pipeline, "file_cache")
-			}
+			pipeline := []string{"libfuse", options.defaultMountCache()}
 
 			// by default attr-cache is enable in v2
 			// only way to disable is to pass cli param and set it to false
@@ -704,6 +692,21 @@ func ignoreFuseOptions(opt string) bool {
 		}
 	}
 	return false
+}
+
+func (opt *mountOptions) defaultMountCache() string {
+	switch {
+	case config.IsSet("streaming") && opt.Streaming:
+		return "stream"
+	case config.IsSet("block-cache") && opt.BlockCache:
+		return "block_cache"
+	case opt.Preload:
+		return "xload"
+	case opt.DistributedCache.isConfigured():
+		return "distributed_cache"
+	default:
+		return "file_cache"
+	}
 }
 
 func runPipeline(pipeline *internal.Pipeline, ctx context.Context) error {

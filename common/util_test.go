@@ -415,8 +415,8 @@ func (suite *utilTestSuite) TestExpandPathForCleanup() {
 		{name: "unset variable", path: "/cache/$BLOBFUSE_TEST_UNSET", wantErr: `"BLOBFUSE_TEST_UNSET" is unset or empty`},
 		{name: "empty variable", path: "/cache/${BLOBFUSE_TEST_EMPTY}", wantErr: `"BLOBFUSE_TEST_EMPTY" is unset or empty`},
 		{name: "unset variable before parent traversal", path: "~/$BLOBFUSE_TEST_UNSET/..", wantErr: `"BLOBFUSE_TEST_UNSET" is unset or empty`},
-		{name: "empty braces", path: "/cache/${}", wantErr: "malformed environment variable reference"},
-		{name: "unclosed braces", path: "/cache/${BLOBFUSE_TEST_CACHE", wantErr: "malformed environment variable reference"},
+		{name: "empty braces", path: "/cache/${BLOBFUSE_TEST_CACHE}/${}/data", wantErr: `malformed environment variable reference "${}"`},
+		{name: "unclosed braces", path: "/cache/${BLOBFUSE_TEST_CACHE", wantErr: `malformed environment variable reference "${BLOBFUSE_TEST_CACHE"`},
 	} {
 		suite.Run(tc.name, func() {
 			got, err := ExpandPathForCleanup(tc.path)

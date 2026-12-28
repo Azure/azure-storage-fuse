@@ -129,7 +129,7 @@ file_cache:
   timeout-sec: <default cache eviction timeout (in sec). Default - 120 sec>
   max-size-mb: <maximum cache size allowed. Default - 80% of free disk space>
   allow-non-empty-temp: true|false <allow a non-empty cache directory at startup; logs whether it is empty or being reused>
-  cleanup-on-start: true|false <clear the file-cache directory at startup; also enabled by --cleanup-on-start=true. With cleanup enabled, all environment variables referenced by the path must be set and non-empty. Default - false>
+  cleanup-on-start: true|false <clear the file-cache directory at startup; also enabled by --cleanup-on-start=true. With cleanup enabled, all environment variables referenced by the path must be set and non-empty. Mount all rejects any file-cache base path where expanding before or after simplification selects different directories. Default - false>
   sync-to-flush: true|false <sync call to a file will force upload of the contents to storage account>
   refresh-sec: <number of seconds after which compare lmt of file in local cache and container and refresh file if container has the latest copy>
   ignore-sync: true|false <sync call will be ignored and locally cached file will not be deleted>

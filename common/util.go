@@ -415,8 +415,10 @@ func ExpandPathEnv(path string) string {
 var malformedPathVariable = regexp.MustCompile(`\$\{(?:\}|[^}]*$)`)
 
 func expandPathEnv(path string, strict bool) (string, error) {
-	if strict && malformedPathVariable.MatchString(path) {
-		return "", fmt.Errorf("malformed environment variable reference")
+	if strict {
+		if ref := malformedPathVariable.FindString(path); ref != "" {
+			return "", fmt.Errorf("malformed environment variable reference %q", ref)
+		}
 	}
 	var expansionErr error
 	expanded := os.Expand(path, func(key string) string {
