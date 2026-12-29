@@ -13,11 +13,13 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unicode/utf16"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/streaming"
@@ -535,56 +537,117 @@ func (bb *BlockBlob) getAttrUsingRest(name string) (attr *internal.ObjAttr, err 
 	return attr, nil
 }
 
-func (bb *BlockBlob) getAttrUsingList(name string) (attr *internal.ObjAttr, err error) {
+// getAttrUsingList : Get the attributes of a blob or of a directory from listings, which unlike get properties find a
+// virtual directory that has no marker blob. It makes at most two list calls, however many blobs share the name as a
+// prefix, and more only if the service returns pages without results. The filter applies to a blob of the name, not
+// to the children that show that a directory exists.
+func (bb *BlockBlob) getAttrUsingList(name string) (*internal.ObjAttr, error) {
 	log.Trace("BlockBlob::getAttrUsingList : name %s", name)
 
-	iteration := 0
-	var marker, new_marker *string
-	var blobs []*internal.ObjAttr
-	blobsRead := 0
+	path := filepath.Join(bb.Config.prefixPath, name)
 
-	for marker != nil || iteration == 0 {
-		blobs, new_marker, err = bb.List(name, marker, bb.Config.maxResultsForList)
+	maxResults := bb.Config.maxResultsForList
+	if maxResults <= 0 {
+		maxResults = common.MaxDirListCount
+	}
+
+	// A blob sorts before every other blob or prefix that starts with its name, so a blob of the name is the first blob
+	// of the listing. A directory of the name is listed as a prefix with a trailing "/", on this page or a later one.
+	page, err := bb.listPage(path, maxResults, bb.listDetails)
+	if err != nil {
+		return nil, listError("getAttrUsingList", name, err)
+	}
+
+	if items := page.Segment.BlobItems; len(items) > 0 && *items[0].Name == path {
+		attr, err := bb.processBlobItem(items[0])
 		if err != nil {
-			e := storeBlobErrToErr(err)
-			switch e {
-			case ErrInvalidArgument:
-				log.Err("BlockBlob::getAttrUsingList : Storage rejected blob name %s [%s]", name, err.Error())
-				return attr, syscall.EINVAL
-			case ErrFileNotFound:
-				return attr, syscall.ENOENT
-			case InvalidPermission:
-				log.Err("BlockBlob::getAttrUsingList : Insufficient permissions for %s [%s]", name, err.Error())
-				return attr, syscall.EACCES
-			default:
-				log.Warn("BlockBlob::getAttrUsingList : Failed to list blob properties for %s [%s]", name, err.Error())
-			}
+			return nil, err
 		}
-
-		for i, blob := range blobs {
-			log.Trace("BlockBlob::getAttrUsingList : Item %d Blob %s", i+blobsRead, blob.Name)
-			if blob.Path == name {
-				return blob, nil
-			}
+		if attr != nil {
+			return attr, nil
 		}
+		// The filter left the blob out, but a directory of the same name can exist
+	}
 
-		marker = new_marker
-		iteration++
-		blobsRead += len(blobs)
-
-		log.Trace("BlockBlob::getAttrUsingList : So far retrieved %d objects in %d iterations", blobsRead, iteration)
-		if new_marker == nil || *new_marker == "" {
-			break
+	for _, prefix := range page.Segment.BlobPrefixes {
+		if *prefix.Name == path+"/" {
+			if bb.listDetails.Permissions {
+				return bb.createDirAttrWithPermissions(prefix)
+			}
+			return bb.createDirAttr(*prefix.Name), nil
 		}
 	}
 
-	if err == nil {
-		log.Warn("BlockBlob::getAttrUsingList : blob %s does not exist", name)
-		return nil, syscall.ENOENT
+	if page.NextMarker != nil && *page.NextMarker != "" {
+		// The prefix of the directory can be on a later page, find out if the directory has any child instead. Accounts
+		// with a hierarchical namespace list a file for the prefix of its name with a trailing "/", which is no child.
+		page, err = bb.listPage(path+"/", 1, container.ListBlobsInclude{})
+		if err != nil {
+			return nil, listError("getAttrUsingList", name, err)
+		}
+		isChild := func(item *container.BlobItem) bool {
+			return strings.HasPrefix(*item.Name, path+"/")
+		}
+		if len(page.Segment.BlobPrefixes) > 0 || slices.ContainsFunc(page.Segment.BlobItems, isChild) {
+			return bb.createDirAttr(path), nil
+		}
 	}
 
-	log.Err("BlockBlob::getAttrUsingList : Failed to list blob properties for %s [%s]", name, err.Error())
-	return nil, err
+	log.Debug("BlockBlob::getAttrUsingList : blob %s does not exist", name)
+	return nil, syscall.ENOENT
+}
+
+// listPage : List the first page of the blobs and prefixes under the given prefix, using "/" as the delimiter, that has
+// any. The service can return a page without results that has a marker for more.
+func (bb *BlockBlob) listPage(prefix string, maxResults int32, include container.ListBlobsInclude) (container.ListBlobsHierarchyResponse, error) {
+	pager := bb.Container.NewListBlobsHierarchyPager("/", &container.ListBlobsHierarchyOptions{
+		MaxResults: &maxResults,
+		Prefix:     &prefix,
+		Include:    include,
+	})
+	for {
+		page, err := pager.NextPage(context.Background())
+		if err != nil {
+			return page, err
+		}
+		if page.Segment == nil {
+			if pager.More() {
+				continue
+			}
+			return page, errors.New("listing response is missing its result segment")
+		}
+		// An unnamed entry could be the exact file or directory being looked up.
+		for _, item := range page.Segment.BlobItems {
+			if item == nil || item.Name == nil || *item.Name == "" {
+				return page, errors.New("listing returned a blob without a name")
+			}
+		}
+		for _, entry := range page.Segment.BlobPrefixes {
+			if entry == nil || entry.Name == nil || *entry.Name == "" {
+				return page, errors.New("listing returned a blob prefix without a name")
+			}
+		}
+		if len(page.Segment.BlobItems) > 0 || len(page.Segment.BlobPrefixes) > 0 || !pager.More() {
+			return page, nil
+		}
+	}
+}
+
+// listError : Convert the error of a list call for the given name to the error to return for it.
+func listError(caller string, name string, err error) error {
+	switch storeBlobErrToErr(err) {
+	case ErrInvalidArgument:
+		log.Err("BlockBlob::%s : Storage rejected blob name %s [%s]", caller, name, err.Error())
+		return syscall.EINVAL
+	case ErrFileNotFound:
+		return syscall.ENOENT
+	case InvalidPermission:
+		log.Err("BlockBlob::%s : Insufficient permissions for %s [%s]", caller, name, err.Error())
+		return syscall.EACCES
+	default:
+		log.Err("BlockBlob::%s : Failed to list blob properties for %s [%s]", caller, name, err.Error())
+		return err
+	}
 }
 
 // GetAttr : Retrieve attributes of the blob
@@ -593,9 +656,9 @@ func (bb *BlockBlob) GetAttr(name string) (attr *internal.ObjAttr, err error) {
 
 	// To support virtual directories with no marker blob, we call list instead of get properties since list will not return a 404
 	if bb.Config.virtualDirectory {
-		// getAttrUsingList -> List -> processBlobItems already evaluates the
-		// filter (including tag filters), so a successful return means the blob
-		// passed the filter.
+		// getAttrUsingList -> processBlobItem already evaluates the filter
+		// (including tag filters) for a file, so a successful return means the
+		// blob passed the filter. Directories are not filtered, as in listings.
 		return bb.getAttrUsingList(name)
 	}
 
@@ -603,30 +666,39 @@ func (bb *BlockBlob) GetAttr(name string) (attr *internal.ObjAttr, err error) {
 	if err != nil {
 		return attr, err
 	}
-	if bb.Config.filter != nil && attr != nil {
-		filterAttr := blobfilter.BlobAttr{
-			Name:  attr.Name,
-			Mtime: attr.Mtime,
-			Size:  attr.Size,
+	// Directories are not filtered, as in listings
+	if bb.Config.filter != nil && attr != nil && !attr.IsDir() {
+		accepted, err := bb.acceptedByFilter(attr)
+		if err != nil {
+			log.Err("BlockBlob::GetAttr : Failed to get tags for %s [%s]", name, err.Error())
+			return attr, syscall.EACCES
 		}
-		// GetProperties does not return blob index tags. When the configured
-		// filter references tags, fetch them explicitly before deciding.
-		if bb.Config.filterHasTag && !attr.IsDir() {
-			tags, terr := bb.getBlobTags(name)
-			if terr != nil {
-				log.Err("BlockBlob::GetAttr : Failed to get tags for %s [%s]", name, terr.Error())
-				return attr, syscall.EACCES
-			}
-			filterAttr.Tags = tags
-		}
-
-		if !bb.Config.filter.IsAcceptable(&filterAttr) {
+		if !accepted {
 			log.Debug("BlockBlob::GetAttr : Filtered out %s", name)
 			return nil, syscall.ENOENT
 		}
 	}
 
 	return attr, err
+}
+
+// acceptedByFilter : Check whether the configured filter accepts a file that get properties returned the attributes of.
+func (bb *BlockBlob) acceptedByFilter(attr *internal.ObjAttr) (bool, error) {
+	filterAttr := blobfilter.BlobAttr{
+		Name:  attr.Name,
+		Mtime: attr.Mtime,
+		Size:  attr.Size,
+	}
+	// GetProperties does not return blob index tags. When the configured
+	// filter references tags, fetch them explicitly before deciding.
+	if bb.Config.filterHasTag {
+		tags, err := bb.getBlobTags(attr.Path)
+		if err != nil {
+			return false, err
+		}
+		filterAttr.Tags = tags
+	}
+	return bb.Config.filter.IsAcceptable(&filterAttr), nil
 }
 
 // getBlobTags fetches blob index tags for the given blob name and returns them
@@ -682,19 +754,15 @@ func (bb *BlockBlob) List(prefix string, marker *string, count int32) ([]*intern
 	// Process the blobs returned in this result segment (if the segment is empty, the loop body won't execute)
 	// Since block blob does not support acls, we set mode to 0 and FlagModeDefault to true so the fuse layer can return the default permission.
 
-	blobList, dirList, err := bb.processBlobItems(listBlob.Segment.BlobItems)
+	blobList, listed, err := bb.processBlobItems(listBlob.Segment.BlobItems)
 	if err != nil {
 		return nil, nil, err
 	}
 
 	// In case virtual directory exists but its corresponding 0 byte marker file is not there holding hdi_isfolder then just iterating
-	// over BlobItems will fail to identify that directory. In such cases BlobPrefixes help to list all directories
-	// dirList contains all dirs for which we got 0 byte meta file in this iteration, so exclude those and add rest to the list
-	// Note: Since listing is paginated, sometimes the marker file may come in a different iteration from the BlobPrefix. For such
-	// cases we manually call GetAttr to check the existence of the marker file. A single-page listing already contains every possible
-	// marker, so it does not need the additional REST calls.
-	err = bb.processBlobPrefixes(listBlob.Segment.BlobPrefixes, dirList, &blobList,
-		isSinglePageListing(marker, listBlob.NextMarker))
+	// over BlobItems will fail to identify that directory. In such cases BlobPrefixes help to list all directories, except those
+	// with a marker blob or a file of the same name, which are listed already.
+	err = bb.processBlobPrefixes(listBlob.Segment, listed, &blobList, marker == nil || *marker == "")
 	if err != nil {
 		return nil, nil, err
 	}
@@ -710,61 +778,86 @@ func (bb *BlockBlob) getListPath(prefix string) string {
 	return listPath
 }
 
-func isSinglePageListing(marker, nextMarker *string) bool {
-	return (marker == nil || *marker == "") && (nextMarker == nil || *nextMarker == "")
+// firstEntryName returns the name of the first entry, a blob or a prefix, of a page of a hierarchical listing. The SDK
+// returns the blobs and the prefixes of a page in separate lists, so it is the first of their first entries in the order
+// of the service. Only pages of accounts without a hierarchical namespace need it, which order names by UTF-16 code
+// units.
+func firstEntryName(segment *container.BlobHierarchyListSegment) string {
+	first := ""
+	if segment == nil {
+		return first
+	}
+	if len(segment.BlobItems) > 0 && segment.BlobItems[0].Name != nil {
+		first = *segment.BlobItems[0].Name
+	}
+	if len(segment.BlobPrefixes) > 0 && segment.BlobPrefixes[0].Name != nil {
+		if prefix := *segment.BlobPrefixes[0].Name; first == "" || compareUTF16(prefix, first) < 0 {
+			first = prefix
+		}
+	}
+	return first
 }
 
-func (bb *BlockBlob) processBlobItems(blobItems []*container.BlobItem) ([]*internal.ObjAttr, map[string]bool, error) {
-	blobList := make([]*internal.ObjAttr, 0)
-	// For some directories 0 byte meta file may not exists so just create a map to figure out such directories
-	dirList := make(map[string]bool)
-	filterAttr := blobfilter.BlobAttr{}
+// compareUTF16 compares two names in the order of their UTF-16 code units, in which accounts without a hierarchical
+// namespace list blobs. Unlike the byte order of Go strings, it sorts the characters from U+E000 to U+FFFF, such as
+// fullwidth forms, after the characters above U+FFFF, such as emoji.
+func compareUTF16(a, b string) int {
+	return slices.Compare(utf16.Encode([]rune(a)), utf16.Encode([]rune(b)))
+}
 
+// processBlobItems returns the attributes of the blobs of a listing that pass the filter, and the names of these blobs
+// with a trailing "/", which a directory of the same name is listed as.
+func (bb *BlockBlob) processBlobItems(blobItems []*container.BlobItem) ([]*internal.ObjAttr, map[string]bool, error) {
+	blobList := make([]*internal.ObjAttr, 0, len(blobItems))
+	listed := make(map[string]bool, len(blobItems))
 	for _, blobInfo := range blobItems {
-		blobAttr, err := bb.getBlobAttr(blobInfo)
+		blobAttr, err := bb.processBlobItem(blobInfo)
 		if err != nil {
 			return nil, nil, err
 		}
 
-		if blobAttr.IsDir() {
-			// 0 byte meta found so mark this directory in map
-			dirList[*blobInfo.Name+"/"] = true
-			blobAttr.Size = 4096
+		if blobAttr == nil {
+			continue
 		}
 
-		if bb.Config.filter != nil && !blobAttr.IsDir() {
-			filterAttr.Name = blobAttr.Name
-			filterAttr.Mtime = blobAttr.Mtime
-			filterAttr.Size = blobAttr.Size
-			filterAttr.Tags = nil
-			if bb.Config.filterHasTag {
-				// HNS (ADLS Gen2) does not return blob index tags in the list response
-				// (BlobTags is nil and BlobTagCount is not populated on list items even
-				// when Include.Tags is requested). Fetch tags per-blob via GetTags so
-				// the tag filter can be evaluated. This N+1 cost only applies when a
-				// tag= filter is configured on an HNS account.
-				if bb.Config.isHNS {
-					tags, err := bb.getBlobTags(blobAttr.Path)
-					if err != nil {
-						return nil, nil, syscall.EACCES
-					}
-					filterAttr.Tags = tags
-				} else {
-					filterAttr.Tags = parseBlobTags(blobInfo.BlobTags)
-				}
-			}
-
-			if bb.Config.filter.IsAcceptable(&filterAttr) {
-				blobList = append(blobList, blobAttr)
-			} else {
-				log.Debug("BlockBlob::List : Filtered out blob %s", blobAttr.Name)
-			}
-		} else {
-			blobList = append(blobList, blobAttr)
-		}
+		blobList = append(blobList, blobAttr)
+		listed[*blobInfo.Name+"/"] = true
 	}
 
-	return blobList, dirList, nil
+	return blobList, listed, nil
+}
+
+// processBlobItem returns nil without an error if the configured filter excludes the blob.
+func (bb *BlockBlob) processBlobItem(blobInfo *container.BlobItem) (*internal.ObjAttr, error) {
+	attr, err := bb.getBlobAttr(blobInfo)
+	if err != nil {
+		return nil, err
+	}
+	if attr.IsDir() {
+		attr.Size = 4096
+		return attr, nil
+	}
+	if bb.Config.filter == nil {
+		return attr, nil
+	}
+
+	filterAttr := blobfilter.BlobAttr{Name: attr.Name, Mtime: attr.Mtime, Size: attr.Size}
+	if bb.Config.filterHasTag {
+		if bb.Config.isHNS {
+			// HNS does not return blob index tags in the list response.
+			filterAttr.Tags, err = bb.getBlobTags(attr.Path)
+			if err != nil {
+				return nil, syscall.EACCES
+			}
+		} else {
+			filterAttr.Tags = parseBlobTags(blobInfo.BlobTags)
+		}
+	}
+	if !bb.Config.filter.IsAcceptable(&filterAttr) {
+		log.Debug("BlockBlob::processBlobItem : Filtered out blob %s", attr.Name)
+		return nil, nil
+	}
+	return attr, nil
 }
 
 func (bb *BlockBlob) getBlobAttr(blobInfo *container.BlobItem) (*internal.ObjAttr, error) {
@@ -820,45 +913,71 @@ func (bb *BlockBlob) dereferenceTime(input *time.Time, defaultTime time.Time) ti
 	return *input
 }
 
-func (bb *BlockBlob) processBlobPrefixes(blobPrefixes []*container.BlobPrefix, dirList map[string]bool, blobList *[]*internal.ObjAttr, singlePageListing bool) error {
-	for _, blobInfo := range blobPrefixes {
-		if _, ok := dirList[*blobInfo.Name]; ok {
-			// marker file found in current iteration, skip adding the directory
+// processBlobPrefixes adds the directories of a page of a hierarchical listing to blobList. listed holds the names of
+// the blobs of the page that are listed, with a trailing "/", and a directory of the same name is not listed again: a
+// marker blob is the directory itself, and a file of the same name is what GetAttr returns for the name.
+func (bb *BlockBlob) processBlobPrefixes(segment *container.BlobHierarchyListSegment, listed map[string]bool, blobList *[]*internal.ObjAttr,
+	firstPage bool) error {
+	var firstEntry string
+	for _, blobInfo := range segment.BlobPrefixes {
+		if listed[*blobInfo.Name] {
 			continue
-		} else {
-			//Check to see if its a HNS account and we received properties in blob prefixes
-			if bb.listDetails.Permissions {
-				attr, err := bb.createDirAttrWithPermissions(blobInfo)
-				if err != nil {
+		}
+
+		//Check to see if its a HNS account and we received properties in blob prefixes
+		if bb.listDetails.Permissions {
+			attr, err := bb.createDirAttrWithPermissions(blobInfo)
+			if err != nil {
+				return err
+			}
+			*blobList = append(*blobList, attr)
+			continue
+		}
+
+		// Accounts without a hierarchical namespace list names in one order, the order of their UTF-16 code units, and a
+		// blob sorts before a prefix of the same name with a trailing "/" with only names that start with its name in
+		// between. So a blob of the name of the directory is on this page, or only if the first entry of this page starts
+		// with that name, on an earlier one. Look it up only then. Accounts with a hierarchical namespace list a directory
+		// once, as a prefix with properties, so it needs no lookup and is listed as in blobfuse v1.
+		name := strings.TrimSuffix(*blobInfo.Name, "/")
+		if blobInfo.Properties == nil && !firstPage {
+			if firstEntry == "" {
+				firstEntry = firstEntryName(segment)
+			}
+			if firstEntry != name && strings.HasPrefix(firstEntry, name) {
+				attr, err := bb.getAttrUsingRest(removePrefixPath(bb.Config.prefixPath, name))
+				if err != nil && !errors.Is(err, syscall.ENOENT) {
 					return err
 				}
-				*blobList = append(*blobList, attr)
-			} else {
-				if singlePageListing {
-					attr := bb.createDirAttr(*blobInfo.Name)
-					*blobList = append(*blobList, attr)
-					continue
-				}
-
-				// marker file not found in current iteration, so we need to manually check attributes via REST
-				_, err := bb.getAttrUsingRest(*blobInfo.Name)
-				// marker file also not found via manual check, safe to add to list
-				// For HNS accounts mounted as FNS we used to list directories and files in blobfusev1,
-				// in blobfusev2 to replicate this behaviour the below check of blobInfo.Properties != nil is added.
-				if err == syscall.ENOENT || blobInfo.Properties != nil {
-					attr := bb.createDirAttr(*blobInfo.Name)
-					*blobList = append(*blobList, attr)
+				if err == nil {
+					alreadyListed, err := bb.listedOnEarlierPage(attr)
+					if err != nil {
+						return err
+					}
+					if alreadyListed {
+						continue
+					}
 				}
 			}
 		}
-	}
 
-	// Clean up the temp map as its no more needed
-	for k := range dirList {
-		delete(dirList, k)
+		*blobList = append(*blobList, bb.createDirAttr(*blobInfo.Name))
 	}
 
 	return nil
+}
+
+// listedOnEarlierPage : Check whether a blob with the name of a directory, which is not on the current page of a
+// listing, was listed on an earlier one. A marker blob was, and a file was unless the filter left it out.
+func (bb *BlockBlob) listedOnEarlierPage(attr *internal.ObjAttr) (bool, error) {
+	if attr.IsDir() || bb.Config.filter == nil {
+		return true, nil
+	}
+	accepted, err := bb.acceptedByFilter(attr)
+	if storeBlobErrToErr(err) == InvalidPermission {
+		return false, syscall.EACCES
+	}
+	return accepted, err
 }
 
 func (bb *BlockBlob) createDirAttr(name string) *internal.ObjAttr {
@@ -2029,7 +2148,7 @@ func (bb *BlockBlob) SetFilter(filter string) error {
 	}
 	bb.Config.filterHasTag = filterReferencesTag(filter)
 	// HNS accounts do not populate tags in the list response; leave Include.Tags off
-	// and let processBlobItems fetch tags per-blob when needed.
+	// and let processBlobItem fetch tags per-blob when needed.
 	bb.listDetails.Tags = bb.Config.filterHasTag && !bb.Config.isHNS
 	return nil
 }
