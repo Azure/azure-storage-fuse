@@ -1715,6 +1715,9 @@ func (bb *BlockBlob) Write(options *internal.WriteFileOptions) error {
 	offset := options.Offset
 	defer log.TimeTrack(time.Now(), "BlockBlob::Write", options.Handle.Path)
 	log.Trace("BlockBlob::Write : name %s offset %v", name, offset)
+	if offset < 0 {
+		return syscall.EINVAL
+	}
 	// tracks the case where our offset is great than our current file size (appending only - not modifying pre-existing data)
 	var dataBuffer *[]byte
 	// when the file offset mapping is cached we don't need to make a get block list call
