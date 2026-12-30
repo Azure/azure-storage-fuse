@@ -103,6 +103,20 @@ func TestBlockBlobWriteNegativeOffset(t *testing.T) {
 	}
 }
 
+func TestBlockBlobWriteZeroBytesAtNonZeroOffset(t *testing.T) {
+	_, bb, blob := newFakeBlobStorage(t, nil)
+
+	for _, data := range [][]byte{nil, {}} {
+		err := bb.Write(&internal.WriteFileOptions{
+			Handle: handlemap.NewHandle("f"),
+			Offset: 4,
+			Data:   data,
+		})
+		require.NoError(t, err)
+		assert.Empty(t, blob.takeUploads())
+	}
+}
+
 const MB = 1024 * 1024
 const GB = 1024 * MB
 

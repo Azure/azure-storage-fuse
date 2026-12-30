@@ -1718,6 +1718,10 @@ func (bb *BlockBlob) Write(options *internal.WriteFileOptions) error {
 	if offset < 0 {
 		return syscall.EINVAL
 	}
+	length := int64(len(options.Data))
+	if length == 0 {
+		return nil
+	}
 	// tracks the case where our offset is great than our current file size (appending only - not modifying pre-existing data)
 	var dataBuffer *[]byte
 	// when the file offset mapping is cached we don't need to make a get block list call
@@ -1725,7 +1729,6 @@ func (bb *BlockBlob) Write(options *internal.WriteFileOptions) error {
 	if err != nil {
 		return err
 	}
-	length := int64(len(options.Data))
 	data := options.Data
 	// case 1: file consists of no blocks (small file)
 	if fileOffsets.HasNoBlocks() {
