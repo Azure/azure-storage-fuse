@@ -164,7 +164,7 @@ func (fc *FileCache) Configure(_ bool) (retErr error) {
 	}
 
 	// Extract values from 'conf' and store them as you wish here
-	root, err := common.OpenCacheRoot(fc.tmpPath, true)
+	root, err := common.OpenPrivateCacheRoot(fc.tmpPath, true)
 	if err != nil {
 		return fmt.Errorf("configure %s cache root: %w", fc.Name(), err)
 	}

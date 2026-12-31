@@ -380,6 +380,8 @@ class WorkflowShapeTests(unittest.TestCase):
         self.assertIn('zip -q -r "$bundle" benchmark-results', scheduled)
         self.assertIn("for directory in report results", comparison)
         self.assertNotIn('cp -a "$PERF_ROOT/cache', comparison)
+        self.assertEqual(comparison.count('--cache-dir "$PERF_ROOT/cache"'), 2)
+        self.assertIn('--temp-path="$PERF_ROOT/cache"', comparison)
         self.assertIn("mount-config.redacted.yaml", comparison)
         self.assertIn("<redacted>", comparison)
         self.assertIn("container-name=results", helper)
@@ -448,6 +450,47 @@ class FioResultTests(unittest.TestCase):
             benchmark_runner.clear_local_state()
         rmtree.assert_not_called()
 
+    def cache_runner(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        benchmark_runner = runner.BenchmarkRunner.__new__(runner.BenchmarkRunner)
+        benchmark_runner.cache_dir = root / "blobfuse-scratch" / "cache"
+        benchmark_runner.mount_dir = root / "mount"
+        benchmark_runner.output_dir = root / "output"
+        benchmark_runner.binary = root / "blobfuse2"
+        benchmark_runner.config = root / "mount.yaml"
+        return benchmark_runner
+
+    def test_clear_local_state_requires_a_private_cache(self):
+        benchmark_runner = self.cache_runner()
+        cache = benchmark_runner.cache_dir
+        with mock.patch.object(runner, "run_command", return_value=mock.Mock(returncode=0)) as run:
+            benchmark_runner.clear_local_state()
+            self.assertEqual(cache.stat().st_mode & 0o077, 0)
+            run.reset_mock()
+
+            cached = cache / "cached"
+            cached.write_text("keep")
+            for path, mode, error in (
+                (cache, 0o755, "is not private"),
+                (cache.parent, 0o775, "untrusted ancestor"),
+            ):
+                with self.subTest(path=path):
+                    path.chmod(mode)
+                    with self.assertRaisesRegex(ValueError, error):
+                        benchmark_runner.clear_local_state()
+                    run.assert_not_called()
+                    self.assertEqual(cached.read_text(), "keep")
+                    self.assertEqual(path.stat().st_mode & 0o777, mode)
+                    path.chmod(0o700)
+
+            nested = cache / "nested"
+            nested.mkdir()
+            (nested / "entry").touch()
+            benchmark_runner.clear_local_state()
+            self.assertEqual(list(cache.iterdir()), [])
+
     def test_run_fio_times_the_complete_fio_process(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -472,27 +515,29 @@ class FioResultTests(unittest.TestCase):
         self.assertIn(f"--output={result_path}", command)
 
     def test_file_cache_validation_requires_sync_to_flush(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            binary = root / "blobfuse2"
-            binary.touch()
-            config = root / "config.yaml"
-            benchmark_runner = runner.BenchmarkRunner.__new__(runner.BenchmarkRunner)
-            benchmark_runner.binary = binary
-            benchmark_runner.config = config
-            benchmark_runner.cache_dir = root / "blobfuse-test" / "cache"
-            benchmark_runner.mount_dir = root / "mount"
-            benchmark_runner.output_dir = root / "results"
-            benchmark_runner.args = argparse.Namespace(cache_mode="file_cache", suite="regression")
-            benchmark_runner.suite = {"workloads": [], "fixture_jobs": []}
+        benchmark_runner = self.cache_runner()
+        benchmark_runner.binary.touch()
+        benchmark_runner.args = argparse.Namespace(cache_mode="file_cache", suite="regression")
+        benchmark_runner.suite = {"workloads": [], "fixture_jobs": []}
+        config, cache = benchmark_runner.config, benchmark_runner.cache_dir
 
-            with mock.patch.object(runner.shutil, "which", return_value="/usr/bin/fio"):
-                config.write_text("file_cache:\n  path: /tmp/cache\n")
-                with self.assertRaisesRegex(ValueError, "sync-to-flush"):
-                    benchmark_runner.validate()
-
-                config.write_text("file_cache:\n  path: /tmp/cache\n  sync-to-flush: true\n")
+        with mock.patch.object(runner.shutil, "which", return_value="/usr/bin/fio"):
+            config.write_text("file_cache:\n  path: /tmp/cache\n")
+            with self.assertRaisesRegex(ValueError, "sync-to-flush"):
                 benchmark_runner.validate()
+
+            config.write_text("file_cache:\n  path: /tmp/cache\n  sync-to-flush: true\n")
+            benchmark_runner.validate()
+            self.assertFalse(cache.exists())
+
+            cache.parent.mkdir(mode=0o700)
+            cache.mkdir(mode=0o700)
+            benchmark_runner.validate()
+
+            cache.chmod(0o755)
+            with self.assertRaisesRegex(ValueError, "is not private"):
+                benchmark_runner.validate()
+            self.assertEqual(cache.stat().st_mode & 0o777, 0o755)
 
     def test_durable_workload_validation_requires_end_fsync(self):
         with tempfile.TemporaryDirectory() as temporary:

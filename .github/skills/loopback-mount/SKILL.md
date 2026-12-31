@@ -19,7 +19,7 @@ This builds `./blobfuse2` and runs `test/loopback_e2e`, a concurrent close, fsyn
 
 ```bash
 make build
-W=$(mktemp -d) && mkdir -p "$W/mnt" "$W/cache" "$W/storage"
+W=$(mktemp -d) && mkdir -p "$W/mnt" "$W/storage" && mkdir -m 0700 "$W/cache"
 cat > "$W/config.yaml" <<EOF
 logging:
   type: base

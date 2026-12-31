@@ -16,9 +16,8 @@ steps:
   - script: cat $(BLOBFUSE2_CFG)
     displayName: Print config file
 
-  - script:
+  - script: |
       mkdir -p $(MOUNT_DIR)
-      mkdir -p $(TEMP_DIR)
     displayName: "Create directory structure"
 
   - template: 'mount.yml'

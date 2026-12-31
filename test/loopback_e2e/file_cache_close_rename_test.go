@@ -125,6 +125,77 @@ func TestFileCacheListsSubdirectory(t *testing.T) {
 	}
 }
 
+func TestFileCacheAllowOtherWithPrivateCache(t *testing.T) {
+	if os.Geteuid() != 0 {
+		conf, err := os.ReadFile("/etc/fuse.conf")
+		if err != nil {
+			t.Skipf("allow-other requires user_allow_other in /etc/fuse.conf: %v", err)
+		}
+		enabled := false
+		for line := range strings.SplitSeq(string(conf), "\n") {
+			setting, _, _ := strings.Cut(line, "#")
+			enabled = enabled || strings.TrimSpace(setting) == "user_allow_other"
+		}
+		if !enabled {
+			t.Skip("allow-other requires user_allow_other in /etc/fuse.conf")
+		}
+	}
+	m := mountLoopback(t, true, "--allow-other=true", "-o", "ro")
+	if err := os.WriteFile(filepath.Join(m.storage, "file"), []byte("data"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(m.dir, "file"))
+	if err != nil || string(data) != "data" {
+		t.Fatalf("read through allow-other mount: got %q, err %v", data, err)
+	}
+	cache := filepath.Join(filepath.Dir(m.dir), "cache")
+	info, err := os.Stat(cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0700 {
+		t.Fatalf("cache permissions: got %04o, want 0700", info.Mode().Perm())
+	}
+
+	t.Run("different UID", func(t *testing.T) {
+		if os.Geteuid() != 0 {
+			t.Skip("running a reader under a different UID requires root")
+		}
+		base := filepath.Dir(m.dir)
+		if err := os.Chmod(m.storage, 0700); err != nil {
+			t.Fatal(err)
+		}
+		// Make only the test's mount path reachable by the second account.
+		for _, dir := range []string{base, filepath.Dir(base)} {
+			if err := os.Chmod(dir, 0711); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := os.Chmod(dir, 0700); err != nil {
+					t.Error(err)
+				}
+			})
+		}
+
+		runAsOther := func(program, path string) ([]byte, error) {
+			cmd := exec.Command(program, "--", path)
+			cmd.Env = append(os.Environ(), "LC_ALL=C")
+			cmd.SysProcAttr = &syscall.SysProcAttr{
+				Credential: &syscall.Credential{Uid: 65534, Gid: 65534},
+			}
+			return cmd.CombinedOutput()
+		}
+		data, err := runAsOther("cat", filepath.Join(m.dir, "file"))
+		if err != nil || string(data) != "data" {
+			t.Fatalf("read mount as another user: got %q, err %v", data, err)
+		}
+		output, err := runAsOther("ls", cache)
+		if err == nil || !bytes.Contains(output, []byte("Permission denied")) {
+			t.Fatalf("expected direct cache access to be denied: got %q, err %v", output, err)
+		}
+	})
+}
+
 // TestFuseDeviceIsCloseOnExec checks that programs blobfuse2 starts, such as du, do not inherit the FUSE device. While
 // a program holds it, the mount hangs after blobfuse2 exits instead of failing.
 func TestFuseDeviceIsCloseOnExec(t *testing.T) {
@@ -453,10 +524,13 @@ func mountLoopbackWithCache(t *testing.T, directIO, prepopulateCache, cleanupOnS
 		exited:     make(chan struct{}),
 	}
 	cache := filepath.Join(base, "cache")
-	for _, dir := range []string{m.dir, cache, m.storage} {
+	for _, dir := range []string{m.dir, m.storage} {
 		if err := os.Mkdir(dir, 0755); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if err := os.Mkdir(cache, 0700); err != nil {
+		t.Fatal(err)
 	}
 	configPath := filepath.Join(base, "config.yaml")
 	config := fmt.Sprintf(configTemplate, m.log, directIO, cache, cleanupOnStart, m.storage)

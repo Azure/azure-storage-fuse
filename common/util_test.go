@@ -538,6 +538,30 @@ func (suite *utilTestSuite) TestOpenCacheRootPermissions() {
 	}
 }
 
+func (suite *utilTestSuite) TestOpenPrivateCacheRootPermissions() {
+	dir := suite.T().TempDir()
+	suite.Require().NoError(os.Chmod(dir, 0700))
+	cache := filepath.Join(dir, "cache")
+	root, err := OpenPrivateCacheRoot(cache, true)
+	suite.Require().NoError(err)
+	suite.Require().NoError(root.Close())
+	info, err := os.Stat(cache)
+	suite.Require().NoError(err)
+	suite.Equal(fs.FileMode(0700), info.Mode().Perm())
+
+	for _, mode := range []fs.FileMode{0710, 0704, 0755} {
+		suite.Require().NoError(os.Chmod(cache, mode))
+		root, err := OpenPrivateCacheRoot(cache, true)
+		if root != nil {
+			suite.Require().NoError(root.Close())
+		}
+		suite.ErrorIs(err, fs.ErrPermission)
+		info, err := os.Stat(cache)
+		suite.Require().NoError(err)
+		suite.Equal(mode, info.Mode().Perm())
+	}
+}
+
 func (suite *utilTestSuite) TestCacheCleanupRetainsOriginalRoot() {
 	base := suite.T().TempDir()
 	suite.Require().NoError(os.Chmod(base, 0700))

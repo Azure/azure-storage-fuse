@@ -790,7 +790,11 @@ func cleanupCachePath(componentName string, globalCleanupFlag bool) error {
 		if err != nil {
 			return fmt.Errorf("invalid cache path for %s: %w", componentName, err)
 		}
-		if err := common.TempCacheCleanup(path); err != nil {
+		cleanup := common.TempPrivateCacheCleanup
+		if componentName == "xload" {
+			cleanup = common.TempCacheCleanup
+		}
+		if err := cleanup(path); err != nil {
 			return fmt.Errorf("failed to cleanup temp cache path: %s for %s component: %w", cachePath, componentName, err)
 		}
 	}

@@ -113,10 +113,11 @@ RESULT_ROOT="${SCRATCH_ROOT}/results/${RUN_ID}"
 CONFIG="${SCRATCH_ROOT}/block-cache.yaml"
 sudo mkdir -p "$SCRATCH_ROOT"
 sudo chown "$(id -u):$(id -g)" "$SCRATCH_ROOT"
-mkdir -p "$CACHE_DIR" "$RESULT_ROOT"
+mkdir -p "$RESULT_ROOT"
+(umask 077; mkdir -p "$CACHE_DIR")
 ```
 
-The runner recursively clears `--cache-dir` between mounts. It rejects filesystem roots, shallow paths, paths without a dedicated `blobfuse-` component, and paths overlapping the mount, output, repository, current working directory, binary, or config. Never reuse a directory containing unrelated data.
+The runner recursively clears `--cache-dir` between mounts. It rejects filesystem roots, shallow paths, paths without a dedicated `blobfuse-` component, and paths overlapping the mount, output, repository, current working directory, binary, or config. Use a private cache directory owned by the account running the benchmark, with no group or other permissions. If an existing cache was shared, use a fresh directory; never reuse a directory containing unrelated data.
 
 Generate the normal-mount block-cache configuration. Mount-wide direct I/O must remain absent:
 
@@ -128,7 +129,7 @@ Generate the normal-mount block-cache configuration. Mount-wide direct I/O must 
 ! grep -q 'direct-io:' "$CONFIG"
 ```
 
-Before transferring data, append `--validate-only` to a runner command to check the binary, config, FIO jobs, network interface, and direct-I/O contract without mounting or performing Azure I/O. Use `--prepare-only` instead to create or validate persistent read fixtures without producing `summary.json`. A normal run automatically prepares missing fixtures, so both stages are optional.
+Before transferring data, append `--validate-only` to a runner command to check the binary, config, FIO jobs, network interface, direct-I/O contract, and cache path without mounting or performing Azure I/O. The cache path must not use symlinks or untrusted parent directories. Validation does not create or clear the cache. Use `--prepare-only` instead to create or validate persistent read fixtures without producing `summary.json`. A normal run automatically prepares missing fixtures, so both stages are optional.
 
 If you invoke the public read FIO files directly instead of using `run_benchmark.py`, prepare their immutable files once in the same directory that will be passed to the read jobs:
 
@@ -204,7 +205,7 @@ To exercise developer file-cache coverage, create a separate dedicated cache dir
 ```bash
 FILE_CACHE_DIR="${SCRATCH_ROOT}/file-cache"
 FILE_CONFIG="${SCRATCH_ROOT}/file-cache.yaml"
-mkdir -p "$FILE_CACHE_DIR"
+(umask 077; mkdir -p "$FILE_CACHE_DIR")
 ./blobfuse2 gen-test-config \
 	--config-file=azure_file_benchmark.yaml \
 	--container-name="$BENCH_CONTAINER" \

@@ -98,7 +98,7 @@ extends:
           - name: WORK_DIR
             value: '$(Build.SourcesDirectory)'
           - name: TEMP_DIR
-            value: '$(Agent.TempDirectory)'
+            value: '$(Pipeline.Workspace)/blobfuse2-cache'
           - name: MOUNT_DIR
             value: '$(Agent.TempDirectory)/blob_mnt'
           - name: GOPATH

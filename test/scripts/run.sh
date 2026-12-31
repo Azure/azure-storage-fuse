@@ -15,7 +15,7 @@ sudo fusermount3 -u $mntPath
 rm -rf $mntPath
 rm -rf $tmpPath
 mkdir -p $mntPath
-mkdir -p $tmpPath
+(umask 077; mkdir -p -- "$tmpPath") || exit 1
 
 echo "| Case |" >> $outputPath
 echo "| -- |" >> $outputPath

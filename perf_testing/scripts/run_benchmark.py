@@ -7,11 +7,13 @@ import json
 import os
 import platform
 import shutil
+import stat
 import statistics
 import subprocess
 import sys
 import time
 import urllib.request
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -339,12 +341,48 @@ def validate_cache_path(
         )
 
 
+@contextmanager
+def open_private_cache(cache_dir: Path, *, create: bool = False):
+    parts = cache_dir.absolute().parts[1:]
+    if not parts or ".." in parts:
+        raise ValueError(f"Unsafe cache directory {cache_dir}")
+    flags = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW
+    uid = os.geteuid()
+    fd = os.open("/", flags)
+    try:
+        for i, part in enumerate(parts):
+            try:
+                child = os.open(part, flags, dir_fd=fd)
+            except FileNotFoundError:
+                if not create:
+                    yield None
+                    return
+                os.mkdir(part, mode=0o700, dir_fd=fd)
+                child = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+            info = os.fstat(fd)
+            if i == len(parts) - 1:
+                if info.st_uid != uid or info.st_mode & 0o077:
+                    raise ValueError(
+                        f"Cache directory {cache_dir} is not private; use a fresh directory "
+                        "owned by the benchmark account with mode 0700"
+                    )
+            elif info.st_uid not in (0, uid) or (
+                info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX
+            ):
+                raise ValueError(f"Unsafe cache directory {cache_dir}: untrusted ancestor {part!r}")
+        yield fd
+    finally:
+        os.close(fd)
+
+
 class BenchmarkRunner:
     def __init__(self, args: argparse.Namespace) -> None:
         self.args = args
         self.binary = Path(args.binary).resolve()
         self.mount_dir = Path(args.mount_dir).resolve()
-        self.cache_dir = Path(args.cache_dir).resolve()
+        self.cache_dir = Path(args.cache_dir).absolute()
         self.config = Path(args.config).resolve()
         self.output_dir = Path(args.output_dir).resolve()
         self.raw_dir = self.output_dir / "raw"
@@ -371,6 +409,8 @@ class BenchmarkRunner:
             binary=self.binary,
             config=self.config,
         )
+        with open_private_cache(self.cache_dir):
+            pass
         if not self.binary.is_file():
             raise FileNotFoundError(f"Blobfuse2 binary not found: {self.binary}")
         if not self.config.is_file():
@@ -442,12 +482,16 @@ class BenchmarkRunner:
             binary=self.binary,
             config=self.config,
         )
-        self.cache_dir.mkdir(parents=True, exist_ok=True)
-        for child in self.cache_dir.iterdir():
-            if child.is_dir() and not child.is_symlink():
-                shutil.rmtree(child)
-            else:
-                child.unlink()
+        if not shutil.rmtree.avoids_symlink_attacks:
+            raise RuntimeError("Cache cleanup requires descriptor-based shutil.rmtree")
+        with open_private_cache(self.cache_dir, create=True) as cache_fd:
+            # Use procfs to anchor rmtree on Python 3.10, before it gained dir_fd.
+            cache = Path(f"/proc/self/fd/{cache_fd}")
+            for child in cache.iterdir():
+                if stat.S_ISDIR(child.lstat().st_mode):
+                    shutil.rmtree(child)
+                else:
+                    child.unlink()
         drop = run_command(
             ["sudo", "-n", "sh", "-c", "sync; echo 3 > /proc/sys/vm/drop_caches"],
             timeout=60,
