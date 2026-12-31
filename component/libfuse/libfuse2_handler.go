@@ -349,11 +349,6 @@ func libfuse2_getattr(path *C.char, stbuf *C.stat_t) C.int {
 		return -C.ENOENT
 	}
 
-	// Desktop environments look for these files in the root of every mount, report them missing without a lookup
-	if ignoreFiles[name] {
-		return -C.ENOENT
-	}
-
 	// Get attributes
 	attr, err := fuseFS.NextComponent().GetAttr(internal.GetAttrOptions{Name: name})
 	if err != nil {

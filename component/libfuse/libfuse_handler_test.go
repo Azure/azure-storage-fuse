@@ -415,6 +415,10 @@ func (suite *libfuseTestSuite) TestGetAttrInvalidArgument() {
 	testGetAttrInvalidArgument(suite)
 }
 
+func (suite *libfuseTestSuite) TestGetAttrDesktopProbedNames() {
+	testGetAttrDesktopProbedNames(suite)
+}
+
 func (suite *libfuseTestSuite) TestOpen() {
 	testOpen(suite)
 }
