@@ -100,6 +100,9 @@ spec:
             - --ignore-open-flags
             - --foreground=true
             - --disable-version-check=true
+          env:
+            - name: BLOBFUSE_DISABLE_TELEMETRY
+              value: "true"
           securityContext:
             # Required for SYS_ADMIN + /dev/fuse access.
             privileged: true

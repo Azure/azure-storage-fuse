@@ -9,6 +9,7 @@ This release includes all changes of [2.5.7-preview.1](https://github.com/Azure/
 
 **Features**
 - Add the `--max-fuse-threads` mount option, which sets `libfuse.max-fuse-threads` on the command line, for example in the mount options of the Azure Blob CSI driver. ([PR #2531](https://github.com/Azure/azure-storage-fuse/pull/2531))
+- Mounts can now send a startup result to Azure Application Insights, including the outcome, latency, and configured Storage account name when valid. Telemetry is enabled by default when a valid destination is configured. To opt out, use `--disable-telemetry`, `BLOBFUSE_DISABLE_TELEMETRY=true`, or `microsoft-telemetry.disabled: true` in YAML. See the [telemetry guide](doc/microsoft-telemetry.md). ([PR #2483](https://github.com/Azure/azure-storage-fuse/pull/2483))
 
 **Bug Fixes**
 - Apply reloaded `block-size-mb` and `max-concurrency` values to subsequent downloads without changing in-flight downloads. ([PR #2625](https://github.com/Azure/azure-storage-fuse/pull/2625))
