@@ -219,6 +219,10 @@ func (t *fileTable) chmodLocalCopy(name string, local *localStore, mode fs.FileM
 	if err != nil {
 		return false, nil
 	}
+	if info.IsDir() {
+		// Cache traversal rejects group- and world-writable directories.
+		mode &^= 0022
+	}
 	if info.Mode() != mode {
 		if err := local.chmod(name, mode); err != nil {
 			return true, err

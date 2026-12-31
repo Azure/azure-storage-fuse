@@ -57,7 +57,7 @@ func (suite *cachePolicyTestSuite) TestGetUsagePercentage() {
 	_, err := f.Write(data)
 	suite.assert.NoError(err)
 	recorded := make(map[string]any)
-	result := getUsagePercentage(suite.cachePath, 4, func(_ string, key string, val any) {
+	result := getUsagePercentage(func() (float64, error) { return common.GetUsage(suite.cachePath) }, 4, func(_ string, key string, val any) {
 		recorded[key] = val
 	})
 	// since the value might defer a little distro to distro
@@ -67,7 +67,7 @@ func (suite *cachePolicyTestSuite) TestGetUsagePercentage() {
 	suite.assert.Contains(recorded, usgPer)
 	f.Close()
 
-	result = getUsagePercentage("/", 0, nil)
+	result = getUsagePercentage(nil, 0, nil)
 	// since the value might defer a little distro to distro
 	suite.assert.GreaterOrEqual(result, float64(0))
 	suite.assert.LessOrEqual(result, float64(90))

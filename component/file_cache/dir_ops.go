@@ -18,9 +18,12 @@ import (
 
 // scheduleInvalidateDir runs directory cache invalidation in the background while tracking it for Stop.
 func (fc *FileCache) scheduleInvalidateDir(name string) {
-	fc.bgWG.Add(1)
+	if !fc.admitWork() {
+		log.Debug("FileCache::scheduleInvalidateDir : cache is stopping [%s]", name)
+		return
+	}
 	go func() {
-		defer fc.bgWG.Done()
+		defer fc.work.Done()
 		fc.invalidateDirectory(name)
 	}()
 }

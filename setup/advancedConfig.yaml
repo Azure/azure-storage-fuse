@@ -102,6 +102,11 @@ xload:
   cleanup-on-start: true|false <clear the cache directory at startup; also enabled by --cleanup-on-start=true. Default - false>
 
 # Block cache related configuration
+# Disk cache paths must be dedicated directories owned by the BlobFuse2 user,
+# not group/world writable, and not reached through symbolic links.
+# Parent directories must be trusted and protected against replacement.
+# Environment variable references must be well-formed and set. An empty value
+# must not remove the cache directory name or make a relative path absolute.
 block_cache:
   block-size-mb: <size of each block to be cached in memory (in MB). Default - 16 MB>
   mem-size-mb: <total amount of memory to be preallocated for block cache (in MB). Default - 60% of available memory>
@@ -114,6 +119,7 @@ block_cache:
 
 # Disk cache related configuration
 # Remount to apply changes to file_cache settings. Logging changes do not require a remount.
+# Use the same dedicated-directory requirements as for the block cache.
 file_cache:
   # Required
   path: <path to local disk cache>
