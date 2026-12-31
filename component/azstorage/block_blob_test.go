@@ -89,6 +89,34 @@ func TestReadToFileDuringDownloadOptionsReload(t *testing.T) {
 	assert.Nil(t, options.Progress, "request callbacks must not modify shared download options")
 }
 
+func TestBlockBlobWriteNegativeOffset(t *testing.T) {
+	_, bb, blob := newFakeBlobStorage(t, []byte("existing"))
+
+	for _, offset := range []int64{-1, -100} {
+		err := bb.Write(&internal.WriteFileOptions{
+			Handle: handlemap.NewHandle("f"),
+			Offset: offset,
+			Data:   []byte("abc"),
+		})
+		require.ErrorIs(t, err, syscall.EINVAL)
+		assert.Empty(t, blob.takeUploads())
+	}
+}
+
+func TestBlockBlobWriteZeroBytesAtNonZeroOffset(t *testing.T) {
+	_, bb, blob := newFakeBlobStorage(t, nil)
+
+	for _, data := range [][]byte{nil, {}} {
+		err := bb.Write(&internal.WriteFileOptions{
+			Handle: handlemap.NewHandle("f"),
+			Offset: 4,
+			Data:   data,
+		})
+		require.NoError(t, err)
+		assert.Empty(t, blob.takeUploads())
+	}
+}
+
 const MB = 1024 * 1024
 const GB = 1024 * MB
 

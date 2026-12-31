@@ -1715,6 +1715,13 @@ func (bb *BlockBlob) Write(options *internal.WriteFileOptions) error {
 	offset := options.Offset
 	defer log.TimeTrack(time.Now(), "BlockBlob::Write", options.Handle.Path)
 	log.Trace("BlockBlob::Write : name %s offset %v", name, offset)
+	if offset < 0 {
+		return syscall.EINVAL
+	}
+	length := int64(len(options.Data))
+	if length == 0 {
+		return nil
+	}
 	// tracks the case where our offset is great than our current file size (appending only - not modifying pre-existing data)
 	var dataBuffer *[]byte
 	// when the file offset mapping is cached we don't need to make a get block list call
@@ -1722,12 +1729,18 @@ func (bb *BlockBlob) Write(options *internal.WriteFileOptions) error {
 	if err != nil {
 		return err
 	}
-	length := int64(len(options.Data))
 	data := options.Data
 	// case 1: file consists of no blocks (small file)
 	if fileOffsets.HasNoBlocks() {
 		// get all the data
-		oldData, _ := bb.ReadBuffer(name, 0, 0)
+		oldData, err := bb.ReadBuffer(name, 0, 0)
+		if err != nil {
+			if !errors.Is(err, syscall.ENOENT) {
+				log.Err("BlockBlob::Write : Failed to read existing blob %s [%s]", name, err.Error())
+				return err
+			}
+			oldData = nil
+		}
 		// update the data with the new data
 		// if we're only overwriting existing data
 		if int64(len(oldData)) >= offset+length {
@@ -1735,13 +1748,13 @@ func (bb *BlockBlob) Write(options *internal.WriteFileOptions) error {
 			dataBuffer = &oldData
 			// else appending and/or overwriting
 		} else {
-			// if the file is not empty then we need to combine the data
-			if len(oldData) > 0 {
+			// if the file is not empty or writing at a non-zero offset then we need to combine/pad the data
+			if len(oldData) > 0 || offset > 0 {
 				// new data buffer with the size of old and new data
 				newDataBuffer := make([]byte, offset+length)
 				// copy the old data into it
 				// TODO: better way to do this?
-				if offset != 0 {
+				if offset != 0 && len(oldData) > 0 {
 					copy(newDataBuffer, oldData)
 					oldData = nil
 				}
