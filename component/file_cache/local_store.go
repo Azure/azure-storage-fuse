@@ -55,11 +55,16 @@ func (s *localStore) openFile(name string, flag int, perm fs.FileMode) (*os.File
 
 // createFile is openFile for a file whose parent directories may not exist yet: it creates them first.
 func (s *localStore) createFile(name string, flag int, perm fs.FileMode) (*os.File, error) {
-	path := s.path(name)
-	if err := os.MkdirAll(filepath.Dir(path), s.dirPerm); err != nil {
+	if err := s.makeParentDirs(name); err != nil {
 		return nil, err
 	}
-	return os.OpenFile(path, flag, perm)
+	return os.OpenFile(s.path(name), flag, perm)
+}
+
+// makeParentDirs creates the parent directories of the named file's local copy that the cache doesn't have yet:
+// file_cache creates a local directory only for the files in it.
+func (s *localStore) makeParentDirs(name string) error {
+	return os.MkdirAll(filepath.Dir(s.path(name)), s.dirPerm)
 }
 
 // openForUpload opens the named file's local copy for an upload to read. If the copy has no read permission, it adds
@@ -128,16 +133,16 @@ func (s *localStore) truncate(name string, size int64) error {
 }
 
 // rename renames the named file's local copy. Like createFile, it creates the parent directories of dst that the cache
-// doesn't have yet: file_cache creates a local directory only for the files in it.
+// doesn't have yet.
 func (s *localStore) rename(src, dst string) error {
-	srcPath, dstPath := s.path(src), s.path(dst)
+	srcPath := s.path(src)
 	if _, err := os.Lstat(srcPath); err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(dstPath), s.dirPerm); err != nil {
+	if err := s.makeParentDirs(dst); err != nil {
 		return err
 	}
-	return os.Rename(srcPath, dstPath)
+	return os.Rename(srcPath, s.path(dst))
 }
 
 // remove deletes the named file or empty directory.

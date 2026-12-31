@@ -2809,6 +2809,243 @@ func (suite *fileCacheTestSuite) TestRenameIntoUncachedDirectory() {
 	suite.Equal("before after rename", string(data))
 }
 
+// The files that are open in a directory move with it when it's renamed: closing them uploads what they wrote under
+// the new names, and doesn't bring the old directory back. Files in other directories stay where they are.
+func (suite *fileCacheTestSuite) TestWritesAfterDirRenameReachNewName() {
+	defer suite.cleanupTest()
+	fc := suite.fileCache
+	for _, dir := range []string{"dir", "dir/sub", "dir2"} {
+		suite.Require().NoError(fc.CreateDir(internal.CreateDirOptions{Name: dir, Mode: 0755}))
+	}
+
+	other, err := fc.CreateFile(internal.CreateFileOptions{Name: "dir2/log", Mode: 0644})
+	suite.Require().NoError(err)
+	h, err := fc.CreateFile(internal.CreateFileOptions{Name: "dir/sub/log", Mode: 0644})
+	suite.Require().NoError(err)
+	_, err = fc.WriteFile(&internal.WriteFileOptions{Handle: h, Data: []byte("before ")})
+	suite.Require().NoError(err)
+	suite.Require().NoError(fc.FlushFile(internal.FlushFileOptions{Handle: h}))
+	suite.Require().NoError(fc.RenameDir(internal.RenameDirOptions{Src: "dir", Dst: "renamed"}))
+	suite.Equal(1, openHandles(fc, "renamed/sub/log"))
+	suite.Equal(1, openHandles(fc, "dir2/log"))
+	suite.Require().NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: other}))
+
+	_, err = fc.WriteFile(&internal.WriteFileOptions{Handle: h, Offset: 7, Data: []byte("after rename")})
+	suite.Require().NoError(err)
+	suite.Require().NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: h}))
+
+	data, err := os.ReadFile(filepath.Join(suite.fake_storage_path, "renamed", "sub", "log"))
+	suite.Require().NoError(err)
+	suite.Equal("before after rename", string(data))
+	suite.NoDirExists(filepath.Join(suite.fake_storage_path, "dir"))
+}
+
+// When the local copy of an open file can't move with its renamed directory, its handles lose the file: what they write
+// can't reach it anymore, so closing them fails with EIO, and the old directory doesn't come back.
+func (suite *fileCacheTestSuite) TestOpenFileLosesFileWhenDirRenameCantMoveIt() {
+	defer suite.cleanupTest()
+	fc := suite.fileCache
+	suite.Require().NoError(fc.CreateDir(internal.CreateDirOptions{Name: "dir", Mode: 0755}))
+
+	h, err := fc.CreateFile(internal.CreateFileOptions{Name: "dir/log", Mode: 0644})
+	suite.Require().NoError(err)
+	_, err = fc.WriteFile(&internal.WriteFileOptions{Handle: h, Data: []byte("before ")})
+	suite.Require().NoError(err)
+	suite.Require().NoError(fc.FlushFile(internal.FlushFileOptions{Handle: h}))
+	// A file where the renamed directory goes keeps the local copy from moving there.
+	suite.Require().NoError(os.WriteFile(filepath.Join(suite.cache_path, "renamed"), nil, 0644))
+	suite.Require().NoError(fc.RenameDir(internal.RenameDirOptions{Src: "dir", Dst: "renamed"}))
+	suite.Zero(openHandles(fc, "dir/log"))
+	suite.Zero(openHandles(fc, "renamed/log"))
+
+	_, err = fc.WriteFile(&internal.WriteFileOptions{Handle: h, Offset: 7, Data: []byte("after rename")})
+	suite.Require().NoError(err)
+	suite.ErrorIs(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: h}), syscall.EIO)
+
+	data, err := os.ReadFile(filepath.Join(suite.fake_storage_path, "renamed", "log"))
+	suite.Require().NoError(err)
+	suite.Equal("before ", string(data))
+	suite.NoDirExists(filepath.Join(suite.fake_storage_path, "dir"))
+}
+
+// RenameFile creates the local directory for the copy of an open file before storage renames the file. When it can't,
+// the rename fails, and the file keeps its name and its handles.
+func (suite *fileCacheTestSuite) TestRenameOfOpenFileFailsWithoutLocalDirectory() {
+	defer suite.cleanupTest()
+	fc := suite.fileCache
+	suite.Require().NoError(os.MkdirAll(filepath.Join(suite.fake_storage_path, "dir"), 0755))
+	// A file where the destination's directory goes keeps the local copy from moving there.
+	suite.Require().NoError(os.WriteFile(filepath.Join(suite.cache_path, "dir"), nil, 0644))
+
+	h, err := fc.CreateFile(internal.CreateFileOptions{Name: "file", Mode: 0644})
+	suite.Require().NoError(err)
+	_, err = fc.WriteFile(&internal.WriteFileOptions{Handle: h, Data: []byte("data")})
+	suite.Require().NoError(err)
+	suite.Require().NoError(fc.FlushFile(internal.FlushFileOptions{Handle: h}))
+
+	suite.Error(fc.RenameFile(internal.RenameFileOptions{Src: "file", Dst: "dir/file"}))
+	suite.NoFileExists(filepath.Join(suite.fake_storage_path, "dir", "file"))
+	suite.Equal(1, openHandles(fc, "file"))
+
+	_, err = fc.WriteFile(&internal.WriteFileOptions{Handle: h, Offset: 4, Data: []byte(" more")})
+	suite.Require().NoError(err)
+	suite.Require().NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: h}))
+	data, err := os.ReadFile(filepath.Join(suite.fake_storage_path, "file"))
+	suite.Require().NoError(err)
+	suite.Equal("data more", string(data))
+}
+
+// After a rename that the local copy of an open file couldn't follow, a new file with the old name, as when a log is
+// rotated, gets a local copy of its own: the handles of the renamed file neither change it nor upload it.
+func (suite *fileCacheTestSuite) TestNewFileWithOldNameAfterRenameLostFile() {
+	defer suite.cleanupTest()
+	fc := suite.fileCache
+	rotated, err := fc.CreateFile(internal.CreateFileOptions{Name: "log", Mode: 0644})
+	suite.Require().NoError(err)
+	_, err = fc.WriteFile(&internal.WriteFileOptions{Handle: rotated, Data: []byte("first")})
+	suite.Require().NoError(err)
+	suite.Require().NoError(fc.FlushFile(internal.FlushFileOptions{Handle: rotated}))
+
+	// A directory where the renamed file goes keeps the local copy from moving there.
+	suite.Require().NoError(os.MkdirAll(filepath.Join(suite.cache_path, "log.1", "x"), 0755))
+	suite.Require().NoError(fc.RenameFile(internal.RenameFileOptions{Src: "log", Dst: "log.1"}))
+
+	h, err := fc.CreateFile(internal.CreateFileOptions{Name: "log", Mode: 0644})
+	suite.Require().NoError(err)
+	_, err = fc.WriteFile(&internal.WriteFileOptions{Handle: h, Data: []byte("second")})
+	suite.Require().NoError(err)
+	_, err = fc.WriteFile(&internal.WriteFileOptions{Handle: rotated, Offset: 5, Data: []byte(" lost")})
+	suite.Require().NoError(err)
+	suite.Require().NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: h}))
+	suite.ErrorIs(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: rotated}), syscall.EIO)
+
+	for name, want := range map[string]string{"log": "second", "log.1": "first"} {
+		data, err := os.ReadFile(filepath.Join(suite.fake_storage_path, name))
+		suite.Require().NoError(err)
+		suite.Equal(want, string(data), name)
+	}
+}
+
+// orphanCopy opens dir/log and renames it to log.1 while the local directory dir has no write permission, so that
+// the file's local copy can neither follow it nor be deleted. It returns the handle, which lost the file, and the
+// local directory, whose permission is restored when the test ends. It skips the test when the process can write to
+// the directory anyway. It stops the eviction worker, which would try to delete the copy only once, as RenameFile does.
+func (suite *fileCacheTestSuite) orphanCopy() (*handlemap.Handle, string) {
+	fc := suite.fileCache
+	suite.Require().NoError(fc.policy.ShutdownPolicy())
+	suite.Require().NoError(fc.CreateDir(internal.CreateDirOptions{Name: "dir", Mode: 0755}))
+	rotated, err := fc.CreateFile(internal.CreateFileOptions{Name: "dir/log", Mode: 0644})
+	suite.Require().NoError(err)
+	_, err = fc.WriteFile(&internal.WriteFileOptions{Handle: rotated, Data: []byte("first")})
+	suite.Require().NoError(err)
+	suite.Require().NoError(fc.FlushFile(internal.FlushFileOptions{Handle: rotated}))
+
+	// Files can't be renamed or deleted in a directory without write permission, unless the process overrides
+	// permissions.
+	dir := filepath.Join(suite.cache_path, "dir")
+	suite.Require().NoError(os.Chmod(dir, 0555))
+	suite.T().Cleanup(func() { _ = os.Chmod(dir, 0755) })
+	if probe, err := os.Create(filepath.Join(dir, "probe")); err == nil {
+		_ = probe.Close()
+		suite.T().Skip("the process can write to a directory without write permission")
+	}
+
+	suite.Require().NoError(fc.RenameFile(internal.RenameFileOptions{Src: "dir/log", Dst: "log.1"}))
+	return rotated, dir
+}
+
+// When the local copy of an open file can neither follow a rename nor be deleted, the old name has no local copy of
+// its own: it doesn't show the copy, and a new file with the name can't be created until the copy is gone.
+func (suite *fileCacheTestSuite) TestOrphanedCopyOfRenamedFile() {
+	defer suite.cleanupTest()
+	fc := suite.fileCache
+	rotated, dir := suite.orphanCopy()
+
+	_, err := fc.GetAttr(internal.GetAttrOptions{Name: "dir/log"})
+	suite.ErrorIs(err, fs.ErrNotExist)
+	_, err = fc.CreateFile(internal.CreateFileOptions{Name: "dir/log", Mode: 0644})
+	suite.ErrorIs(err, syscall.EIO)
+
+	suite.Require().NoError(os.Chmod(dir, 0755))
+	h, err := fc.CreateFile(internal.CreateFileOptions{Name: "dir/log", Mode: 0644})
+	suite.Require().NoError(err)
+	_, err = fc.WriteFile(&internal.WriteFileOptions{Handle: rotated, Offset: 5, Data: []byte(" lost")})
+	suite.Require().NoError(err)
+	suite.Require().NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: h}))
+	suite.ErrorIs(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: rotated}), syscall.EIO)
+	data, err := os.ReadFile(filepath.Join(suite.fake_storage_path, "dir", "log"))
+	suite.Require().NoError(err)
+	suite.Empty(data)
+}
+
+// A copy that a rename could neither move nor delete isn't the old name's file even when no handle has it open: the
+// name doesn't show it, so that a new file with the name doesn't start with the renamed file's data.
+func (suite *fileCacheTestSuite) TestOrphanedCopyWithoutHandles() {
+	defer suite.cleanupTest()
+	fc := suite.fileCache
+	suite.Require().NoError(fc.policy.ShutdownPolicy()) // see orphanCopy
+	suite.Require().NoError(fc.CreateDir(internal.CreateDirOptions{Name: "dir", Mode: 0755}))
+	h, err := fc.CreateFile(internal.CreateFileOptions{Name: "dir/log", Mode: 0644})
+	suite.Require().NoError(err)
+	_, err = fc.WriteFile(&internal.WriteFileOptions{Handle: h, Data: []byte("first")})
+	suite.Require().NoError(err)
+	suite.Require().NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: h}))
+
+	dir := filepath.Join(suite.cache_path, "dir")
+	suite.Require().NoError(os.Chmod(dir, 0555))
+	defer func() { suite.NoError(os.Chmod(dir, 0755)) }()
+	if probe, err := os.Create(filepath.Join(dir, "probe")); err == nil {
+		_ = probe.Close()
+		suite.T().Skip("the process can write to a directory without write permission")
+	}
+
+	suite.Require().NoError(fc.RenameFile(internal.RenameFileOptions{Src: "dir/log", Dst: "log.1"}))
+	_, err = fc.GetAttr(internal.GetAttrOptions{Name: "dir/log"})
+	suite.ErrorIs(err, fs.ErrNotExist)
+}
+
+// An orphaned copy doesn't keep its directory from being deleted once the copy can be deleted.
+func (suite *fileCacheTestSuite) TestOrphanedCopyDoesntKeepDirectory() {
+	defer suite.cleanupTest()
+	fc := suite.fileCache
+	rotated, dir := suite.orphanCopy()
+	defer func() { suite.NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: rotated})) }()
+
+	suite.Require().NoError(os.Chmod(dir, 0755))
+	suite.True(fc.IsDirEmpty(internal.IsDirEmptyOptions{Name: "dir"}))
+	suite.NoDirExists(dir)
+}
+
+// A directory rename that moves the copy of an open file to an orphaned name replaces the orphaned copy: the moved copy
+// is the file's, and opening the file again doesn't delete it.
+func (suite *fileCacheTestSuite) TestDirRenameReplacesOrphanedCopy() {
+	defer suite.cleanupTest()
+	fc := suite.fileCache
+	rotated, dir := suite.orphanCopy()
+	defer func() { suite.NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: rotated})) }()
+	suite.Require().NoError(os.Chmod(dir, 0755))
+	// The directory is gone from storage with its only file, as in a container without a hierarchical namespace.
+	suite.Require().NoError(os.Remove(filepath.Join(suite.fake_storage_path, "dir")))
+
+	suite.Require().NoError(fc.CreateDir(internal.CreateDirOptions{Name: "new", Mode: 0755}))
+	h, err := fc.CreateFile(internal.CreateFileOptions{Name: "new/log", Mode: 0644})
+	suite.Require().NoError(err)
+	_, err = fc.WriteFile(&internal.WriteFileOptions{Handle: h, Data: []byte("live")})
+	suite.Require().NoError(err)
+	suite.Require().NoError(fc.FlushFile(internal.FlushFileOptions{Handle: h}))
+	suite.Require().NoError(fc.RenameDir(internal.RenameDirOptions{Src: "new", Dst: "dir"}))
+
+	_, err = fc.WriteFile(&internal.WriteFileOptions{Handle: h, Offset: 4, Data: []byte(" more")})
+	suite.Require().NoError(err)
+	r, err := fc.OpenFile(internal.OpenFileOptions{Name: "dir/log", Flags: os.O_RDONLY, Mode: 0644})
+	suite.Require().NoError(err)
+	suite.NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: r}))
+	suite.Require().NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: h}))
+	data, err := os.ReadFile(filepath.Join(suite.fake_storage_path, "dir", "log"))
+	suite.Require().NoError(err)
+	suite.Equal("live more", string(data))
+}
+
 // libfuse doesn't delete a file that is open, or replace it with a rename: it renames the file to a hidden name in its
 // directory, and deletes that name after the last handle closed. The handles follow the copy to the hidden name, which
 // keeps it from eviction and lets GetAttr report its size, but what they write isn't uploaded under that name.
@@ -2838,6 +3075,33 @@ func (suite *fileCacheTestSuite) TestHandleOfHiddenCopyUploadsNothing() {
 	suite.Require().NoError(err)
 	suite.Equal("uploaded", string(data), "the hidden file must not get what the handle wrote after the deletion")
 	suite.NoError(fc.DeleteFile(internal.DeleteFileOptions{Name: hidden}))
+}
+
+// When libfuse hides a file that was deleted while open, and the file's local copy can't take the hidden name, the file
+// stays deleted: its handles keep the copy open without a name, and upload nothing.
+func (suite *fileCacheTestSuite) TestHandleOfDeletedFileUploadsNothingWhenHidingFails() {
+	defer suite.cleanupTest()
+	fc := suite.fileCache
+	const hidden = ".fuse_hidden0000000200000001"
+
+	h, err := fc.CreateFile(internal.CreateFileOptions{Name: "file", Mode: 0644})
+	suite.Require().NoError(err)
+	_, err = fc.WriteFile(&internal.WriteFileOptions{Handle: h, Data: []byte("uploaded")})
+	suite.Require().NoError(err)
+	suite.Require().NoError(fc.FlushFile(internal.FlushFileOptions{Handle: h}))
+
+	// A directory with the hidden name in the cache keeps the local copy from taking it.
+	suite.Require().NoError(os.MkdirAll(filepath.Join(suite.cache_path, hidden, "x"), 0755))
+	suite.Require().NoError(fc.RenameFile(internal.RenameFileOptions{Src: "file", Dst: hidden}))
+	_, err = fc.WriteFile(&internal.WriteFileOptions{Handle: h, Offset: 8, Data: []byte(" and more")})
+	suite.Require().NoError(err)
+	suite.Require().NoError(fc.ReleaseFile(internal.ReleaseFileOptions{Handle: h}))
+
+	_, err = os.Stat(filepath.Join(suite.fake_storage_path, "file"))
+	suite.ErrorIs(err, fs.ErrNotExist, "the deleted file must not come back")
+	data, err := os.ReadFile(filepath.Join(suite.fake_storage_path, hidden))
+	suite.Require().NoError(err)
+	suite.Equal("uploaded", string(data))
 }
 
 // Only libfuse's own hidden names count as hidden, so that files with similar names are uploaded as usual.
