@@ -205,6 +205,35 @@ func cloneReferenceDeployment(t *testing.T, refName, newName string) {
 		}
 	}
 	if tmpl, ok := spec["template"].(map[string]any); ok {
+		podSpec, ok := tmpl["spec"].(map[string]any)
+		if !ok {
+			t.Fatal("clone: reference deployment has no pod spec")
+		}
+		containers, ok := podSpec["containers"].([]any)
+		if !ok {
+			t.Fatal("clone: reference deployment has no containers")
+		}
+		found := false
+		for _, raw := range containers {
+			container, ok := raw.(map[string]any)
+			if !ok || container["name"] != "blobfuse2" {
+				continue
+			}
+			const optOut = "BLOBFUSE_DISABLE_TELEMETRY"
+			env, _ := container["env"].([]any)
+			kept := env[:0]
+			for _, entry := range env {
+				variable, _ := entry.(map[string]any)
+				if variable["name"] != optOut {
+					kept = append(kept, entry)
+				}
+			}
+			container["env"] = append(kept, map[string]any{"name": optOut, "value": "true"})
+			found = true
+		}
+		if !found {
+			t.Fatal("clone: reference deployment has no blobfuse2 container")
+		}
 		if tmeta, ok := tmpl["metadata"].(map[string]any); ok {
 			if tlabels, ok := tmeta["labels"].(map[string]any); ok {
 				tlabels["app"] = newName
