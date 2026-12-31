@@ -172,6 +172,34 @@ func (s *cacheMapTestSuite) TestCacheAttributesAllPositive() {
 	}
 }
 
+func (s *cacheMapTestSuite) TestFinishListingCachesEveryChunk() {
+	lru := newTestLRU()
+	attrs := make([]*internal.ObjAttr, 2*listingFillChunk+1)
+	for i := range attrs {
+		attrs[i] = makeAttr(fmt.Sprintf("dir/%d", i))
+	}
+
+	lru.finishListing("dir", lru.beginListing("dir"), attrs)
+
+	s.assert.Equal(len(attrs), lru.Len())
+	s.assert.Empty(lru.listings, "finished listings must not retain generation state")
+}
+
+func (s *cacheMapTestSuite) TestListingChunkAfterInvalidation() {
+	lru := newTestLRU()
+	generation := lru.beginListing("dir")
+	s.assert.True(lru.cacheListingChunk("dir", generation, []*internal.ObjAttr{makeAttr("dir/a")}))
+	lru.invalidatePath("dir/a")
+	s.assert.False(lru.cacheListingChunk("dir", generation, []*internal.ObjAttr{makeAttr("dir/b")}))
+	lru.finishListing("dir", generation, nil)
+
+	_, ok := lru.Peek("dir/a")
+	s.assert.False(ok, "the invalidation removes what an earlier chunk cached")
+	_, ok = lru.Peek("dir/b")
+	s.assert.False(ok, "chunks after the invalidation are not cached")
+	s.assert.Empty(lru.listings)
+}
+
 func (s *cacheMapTestSuite) TestDeletePath() {
 	lru := newTestLRU()
 	lru.cachePositiveEntry("file", makeAttr("file"))

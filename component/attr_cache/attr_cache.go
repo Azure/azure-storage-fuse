@@ -278,24 +278,42 @@ func (ac *AttrCache) DeleteDir(options internal.DeleteDirOptions) error {
 func (ac *AttrCache) ReadDir(options internal.ReadDirOptions) (pathList []*internal.ObjAttr, err error) {
 	log.Trace("AttrCache::ReadDir : %s", options.Name)
 
-	pathList, err = ac.NextComponent().ReadDir(options)
-	if err == nil && !ac.noCacheOnList {
-		ac.lru.cacheAttributes(pathList)
+	if ac.noCacheOnList {
+		return ac.NextComponent().ReadDir(options)
 	}
 
-	return pathList, err
+	// A change in the directory during the listing must also prevent its entries from being cached.
+	dir := internal.TruncateDirName(options.Name)
+	generation := ac.lru.beginListing(dir)
+	pathList, err = ac.NextComponent().ReadDir(options)
+	if err != nil {
+		ac.lru.finishListing(dir, generation, nil)
+		return pathList, err
+	}
+	ac.lru.finishListing(dir, generation, pathList)
+
+	return pathList, nil
 }
 
 // StreamDir caches attributes of all paths returned by the next component.
 func (ac *AttrCache) StreamDir(options internal.StreamDirOptions) ([]*internal.ObjAttr, string, error) {
 	log.Trace("AttrCache::StreamDir : %s", options.Name)
 
-	pathList, token, err := ac.NextComponent().StreamDir(options)
-	if err == nil && !ac.noCacheOnList {
-		ac.lru.cacheAttributes(pathList)
+	if ac.noCacheOnList {
+		return ac.NextComponent().StreamDir(options)
 	}
 
-	return pathList, token, err
+	// A change in the directory during the listing must also prevent its entries from being cached.
+	dir := internal.TruncateDirName(options.Name)
+	generation := ac.lru.beginListing(dir)
+	pathList, token, err := ac.NextComponent().StreamDir(options)
+	if err != nil {
+		ac.lru.finishListing(dir, generation, nil)
+		return pathList, token, err
+	}
+	ac.lru.finishListing(dir, generation, pathList)
+
+	return pathList, token, nil
 }
 
 // RenameDir marks the source directory deleted and invalidates the destination.

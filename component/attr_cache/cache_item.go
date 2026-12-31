@@ -84,7 +84,8 @@ type attrCacheLRU struct {
 	*cachepolicy.LRU[string, *attrCacheItem]
 	lastOp   atomic.Int64
 	fillMu   sync.Mutex
-	inFlight map[string]*pendingAttrLookup
+	inFlight map[string]*pendingAttrLookup // GetAttr lookups by path
+	listings map[string]*pendingAttrLookup // ReadDir and StreamDir calls by directory
 }
 
 type pendingAttrLookup struct {
@@ -92,10 +93,15 @@ type pendingAttrLookup struct {
 	count      uint64
 }
 
+// listingFillChunk is how many entries of a listing finishListing caches each time it takes fillMu, which lookups and
+// invalidations wait for.
+const listingFillChunk = 1024
+
 func newAttrCacheLRU(maxSizeBytes int64) *attrCacheLRU {
 	return &attrCacheLRU{
 		LRU:      cachepolicy.NewLRU(maxSizeBytes, estimateAttrCacheEntrySize),
 		inFlight: make(map[string]*pendingAttrLookup),
+		listings: make(map[string]*pendingAttrLookup),
 	}
 }
 
@@ -128,10 +134,60 @@ func (l *attrCacheLRU) finishLookup(path string, generation uint64, item *attrCa
 	}
 }
 
-// The caller holds fillMu, as for invalidateDirectoryLookups.
-func (l *attrCacheLRU) invalidateLookup(path string) {
+func (l *attrCacheLRU) beginListing(dir string) uint64 {
+	l.fillMu.Lock()
+	defer l.fillMu.Unlock()
+	pending := l.listings[dir]
+	if pending == nil {
+		pending = &pendingAttrLookup{}
+		l.listings[dir] = pending
+	}
+	pending.count++
+	return pending.generation
+}
+
+// finishListing caches the entries of a listing of dir unless an invalidation since beginListing could have made them
+// stale.
+func (l *attrCacheLRU) finishListing(dir string, generation uint64, pathList []*internal.ObjAttr) {
+	for start := 0; start < len(pathList); start += listingFillChunk {
+		if !l.cacheListingChunk(dir, generation, pathList[start:min(start+listingFillChunk, len(pathList))]) {
+			log.Debug("attrCacheLRU::finishListing : skipping listing of %s invalidated while it was fetched", dir)
+			break
+		}
+	}
+
+	l.fillMu.Lock()
+	defer l.fillMu.Unlock()
+	pending := l.listings[dir]
+	pending.count--
+	if pending.count == 0 {
+		delete(l.listings, dir)
+	}
+}
+
+// cacheListingChunk caches part of a listing if it is still valid. An invalidation between two chunks removes what the
+// earlier chunks cached for its paths, and the later chunks see the new generation.
+func (l *attrCacheLRU) cacheListingChunk(dir string, generation uint64, chunk []*internal.ObjAttr) bool {
+	l.fillMu.Lock()
+	defer l.fillMu.Unlock()
+	if l.listings[dir].generation != generation {
+		return false
+	}
+	l.cacheAttributes(chunk)
+	return true
+}
+
+// invalidateFills stops the lookups of path, and the listings that can return it, from caching what they fetched
+// before the change. A listing can return anything in its directory, as attr_cache caches every entry it returns. The
+// caller holds fillMu, as for invalidateDirectoryFills.
+func (l *attrCacheLRU) invalidateFills(path string) {
 	if pending := l.inFlight[path]; pending != nil {
 		pending.generation++
+	}
+	for dir, pending := range l.listings {
+		if directoryContains(dir, path) {
+			pending.generation++
+		}
 	}
 }
 
@@ -144,9 +200,16 @@ func directoryContains(path, key string) bool {
 	return ok && strings.HasPrefix(suffix, "/")
 }
 
-func (l *attrCacheLRU) invalidateDirectoryLookups(path string) {
+// invalidateDirectoryFills does what invalidateFills does for path and everything in it.
+func (l *attrCacheLRU) invalidateDirectoryFills(path string) {
 	for key, pending := range l.inFlight {
 		if directoryContains(path, key) {
+			pending.generation++
+		}
+	}
+	for dir, pending := range l.listings {
+		// A listing of an ancestor can return the directory, and a listing inside it returns what the directory holds.
+		if directoryContains(dir, path) || directoryContains(path, dir) {
 			pending.generation++
 		}
 	}
@@ -221,7 +284,7 @@ func (l *attrCacheLRU) deletePath(path string, t time.Time) {
 	l.fillMu.Lock()
 	defer l.fillMu.Unlock()
 	path = internal.TruncateDirName(path)
-	l.invalidateLookup(path)
+	l.invalidateFills(path)
 	if !l.Put(path, &attrCacheItem{cachedAt: t}) {
 		log.Err("attrCacheLRU::deletePath : tombstone too large for cache, skipping path %s", path)
 	}
@@ -232,7 +295,7 @@ func (l *attrCacheLRU) invalidatePath(path string) {
 	l.fillMu.Lock()
 	defer l.fillMu.Unlock()
 	path = internal.TruncateDirName(path)
-	l.invalidateLookup(path)
+	l.invalidateFills(path)
 	l.Delete(path)
 }
 
@@ -240,7 +303,7 @@ func (l *attrCacheLRU) deleteDirectory(path string, t time.Time) {
 	l.fillMu.Lock()
 	defer l.fillMu.Unlock()
 	path = internal.TruncateDirName(path)
-	l.invalidateDirectoryLookups(path)
+	l.invalidateDirectoryFills(path)
 
 	// Mark all affected cached entries as negative entries.
 	l.ReplaceIf(func(key string, _ *attrCacheItem) bool {
@@ -259,7 +322,7 @@ func (l *attrCacheLRU) invalidateDirectory(path string) {
 	l.fillMu.Lock()
 	defer l.fillMu.Unlock()
 	path = internal.TruncateDirName(path)
-	l.invalidateDirectoryLookups(path)
+	l.invalidateDirectoryFills(path)
 
 	// Invalidate the directory and all cached descendants.
 	l.touch()
@@ -272,7 +335,7 @@ func (l *attrCacheLRU) refreshEntry(path string, attr *internal.ObjAttr) {
 	l.fillMu.Lock()
 	defer l.fillMu.Unlock()
 	path = internal.TruncateDirName(path)
-	l.invalidateLookup(path)
+	l.invalidateFills(path)
 	if attr == nil {
 		// Src attributes unavailable — invalidate Dst so the next GetAttr refetches
 		// from the next component rather than poisoning it with a negative entry.
@@ -293,7 +356,7 @@ func (l *attrCacheLRU) updateMode(path string, mode os.FileMode) {
 	l.fillMu.Lock()
 	defer l.fillMu.Unlock()
 	path = internal.TruncateDirName(path)
-	l.invalidateLookup(path)
+	l.invalidateFills(path)
 	if item, ok := l.Peek(path); ok && item.exists && item.attr != nil {
 		newAttr := *item.attr
 		newAttr.Mode = mode
