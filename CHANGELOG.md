@@ -11,6 +11,7 @@ This release includes all changes of [2.5.7-preview.1](https://github.com/Azure/
 - Add the `--max-fuse-threads` mount option, which sets `libfuse.max-fuse-threads` on the command line, for example in the mount options of the Azure Blob CSI driver. ([PR #2531](https://github.com/Azure/azure-storage-fuse/pull/2531))
 
 **Bug Fixes**
+- Look up `.Trash`, `.Trash-1000`, `.xdg-volume-info` and `autorun.inf` in the root of a mount like any other name. Previously, `stat` and `open` of these files or directories failed with `ENOENT`, even when they were in the container and `ls` listed them. Creating one also failed with `ENOENT`, after it had been created in the container. As a result, moving a file to the trash in a desktop file manager failed and left an empty `.Trash-1000` directory. Moving a file to the trash now works, and keeps the file in the `.Trash-<uid>` directory in the container until the trash is emptied.
 - Apply reloaded `block-size-mb` and `max-concurrency` values to subsequent downloads without changing in-flight downloads. ([PR #2625](https://github.com/Azure/azure-storage-fuse/pull/2625))
 - Rotate SAS on reload when the mode is inferred. Reject authentication mode changes on reload and tell users to remount. ([PR #2624](https://github.com/Azure/azure-storage-fuse/pull/2624))
 - Preserve `user-assertion` in YAML written during configuration conversion. ([PR #2628](https://github.com/Azure/azure-storage-fuse/pull/2628))
