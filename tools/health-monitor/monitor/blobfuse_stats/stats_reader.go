@@ -6,13 +6,14 @@ package blobfuse_stats
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
-	"syscall"
+	"strconv"
 	"time"
 
-	"github.com/Azure/azure-storage-fuse/v2/common"
 	"github.com/Azure/azure-storage-fuse/v2/common/log"
+	"github.com/Azure/azure-storage-fuse/v2/internal/monitoripc"
 	"github.com/Azure/azure-storage-fuse/v2/internal/stats_manager"
 	hmcommon "github.com/Azure/azure-storage-fuse/v2/tools/health-monitor/common"
 	hminternal "github.com/Azure/azure-storage-fuse/v2/tools/health-monitor/internal"
@@ -21,8 +22,6 @@ import (
 type BlobfuseStats struct {
 	name         string
 	pollInterval int
-	transferPipe string
-	pollingPipe  string
 }
 
 func (bfs *BlobfuseStats) GetName() string {
@@ -41,9 +40,26 @@ func (bfs *BlobfuseStats) Monitor() error {
 	}
 	log.Debug("StatsReader::Monitor : started")
 
-	go bfs.statsPoll()
-
-	return bfs.statsReader()
+	pid, err := strconv.Atoi(hmcommon.Pid)
+	if err != nil {
+		return fmt.Errorf("invalid blobfuse2 PID: %w", err)
+	}
+	transfer, poll, err := monitoripc.Connect(pid)
+	if err != nil {
+		log.Err("StatsReader::Monitor : unable to connect to blobfuse2 IPC [%v]", err)
+		return err
+	}
+	done, stopped := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(stopped)
+		defer transfer.Close()
+		defer poll.Close()
+		bfs.statsPoll(poll, done)
+	}()
+	err = bfs.statsReader(transfer)
+	close(done)
+	<-stopped
+	return err
 }
 
 func (bfs *BlobfuseStats) ExportStats(timestamp string, st any) {
@@ -57,8 +73,8 @@ func (bfs *BlobfuseStats) ExportStats(timestamp string, st any) {
 }
 
 func (bfs *BlobfuseStats) Validate() error {
-	if bfs.pollInterval == 0 {
-		return fmt.Errorf("blobfuse-poll-interval should be non-zero")
+	if bfs.pollInterval <= 0 {
+		return fmt.Errorf("blobfuse-poll-interval must be positive")
 	}
 
 	err := hmcommon.CheckProcessStatus(hmcommon.Pid)
@@ -69,29 +85,16 @@ func (bfs *BlobfuseStats) Validate() error {
 	return nil
 }
 
-func (bfs *BlobfuseStats) statsReader() error {
-	err := createPipe(bfs.transferPipe)
-	if err != nil {
-		log.Err("StatsReader::statsReader : [%v]", err)
-		return err
-	}
-
-	f, err := os.OpenFile(bfs.transferPipe, os.O_RDONLY, os.ModeNamedPipe)
-	if err != nil {
-		log.Err("StatsReader::statsReader : unable to open pipe file [%v]", err)
-		return err
-	}
-	defer f.Close()
-
+func (bfs *BlobfuseStats) statsReader(f *os.File) error {
 	reader := bufio.NewReader(f)
-	var e error = nil
-
 	for {
 		line, err := reader.ReadBytes('\n')
 		if err != nil {
+			if errors.Is(err, os.ErrClosed) {
+				return nil
+			}
 			log.Err("StatsReader::statsReader : [%v]", err)
-			e = err
-			break
+			return err
 		}
 
 		// log.Debug("StatsReader::statsReader : Line: %v", string(line))
@@ -105,55 +108,32 @@ func (bfs *BlobfuseStats) statsReader() error {
 		bfs.ExportStats(st.Timestamp, st)
 	}
 
-	return e
 }
 
-func (bfs *BlobfuseStats) statsPoll() {
-	err := createPipe(bfs.pollingPipe)
-	if err != nil {
-		log.Err("StatsReader::statsPoll : [%v]", err)
-		return
-	}
-
-	pf, err := os.OpenFile(bfs.pollingPipe, os.O_CREATE|os.O_WRONLY, 0777)
-	if err != nil {
-		log.Err("StatsReader::statsPoll : unable to open pipe file [%v]", err)
-		return
-	}
-	defer pf.Close()
-
+func (bfs *BlobfuseStats) statsPoll(pf *os.File, done <-chan struct{}) {
 	ticker := time.NewTicker(time.Duration(bfs.pollInterval) * time.Second)
 	defer ticker.Stop()
 
-	for t := range ticker.C {
-		_, err = fmt.Fprintf(pf, "Poll at %v\n", t.Format(time.RFC3339))
-		if err != nil {
-			log.Err("StatsReader::statsPoll : [%v]", err)
-			break
+	for {
+		select {
+		case <-done:
+			return
+		case t := <-ticker.C:
+			if err := pf.SetWriteDeadline(time.Now().Add(time.Second)); err != nil {
+				log.Err("StatsReader::statsPoll : unable to set pipe deadline [%v]", err)
+				return
+			}
+			if _, err := fmt.Fprintf(pf, "Poll at %v\n", t.Format(time.RFC3339)); err != nil {
+				log.Err("StatsReader::statsPoll : [%v]", err)
+				return
+			}
 		}
 	}
-}
-
-func createPipe(pipe string) error {
-	_, err := os.Stat(pipe)
-	if os.IsNotExist(err) {
-		err = syscall.Mkfifo(pipe, 0666)
-		if err != nil {
-			log.Err("StatsReader::createPipe : unable to create pipe [%v]", err)
-			return err
-		}
-	} else if err != nil {
-		log.Err("StatsReader::createPipe : [%v]", err)
-		return err
-	}
-	return nil
 }
 
 func NewBlobfuseStatsMonitor() hminternal.Monitor {
 	bfs := &BlobfuseStats{
 		pollInterval: hmcommon.BfsPollInterval,
-		transferPipe: common.TransferPipe,
-		pollingPipe:  common.PollingPipe,
 	}
 
 	bfs.SetName(hmcommon.BlobfuseStats)

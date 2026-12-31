@@ -92,8 +92,8 @@ test-race: ## Run unit tests with the race detector (PKG=./component/file_cache 
 	go test -race -p $(TEST_PARALLEL) -count=1 -timeout=30m -tags=unittest,$(FUSE) -skip '$(AZURE_SUITES)' $(TEST_FLAGS) $(PKG)
 
 .PHONY: test-loopback
-test-loopback: build ## Mount blobfuse2 over a local directory with FUSE and run the loopback E2E test
-	go test -count=1 -timeout=15m ./test/loopback_e2e -args -blobfuse2=$(CURDIR)/blobfuse2
+test-loopback: build build-health ## Mount blobfuse2 over a local directory with FUSE and run the loopback E2E tests
+	go test -count=1 -timeout=15m ./test/loopback_e2e -args -blobfuse2=$(CURDIR)/blobfuse2 -bfusemon=$(CURDIR)/bfusemon
 
 .PHONY: test-integration
 test-integration: ## Run the libfuse tests that mount FUSE in-process over a Go backend

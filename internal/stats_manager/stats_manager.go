@@ -6,22 +6,25 @@ package stats_manager
 import (
 	"bufio"
 	"encoding/json"
-	"fmt"
+	"errors"
 	"maps"
 	"os"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/Azure/azure-storage-fuse/v2/common"
 	"github.com/Azure/azure-storage-fuse/v2/common/log"
+	"github.com/Azure/azure-storage-fuse/v2/internal/monitoripc"
+	"golang.org/x/sys/unix"
 )
 
 type StatsCollector struct {
 	channel    chan ChannelMsg
 	workerDone sync.WaitGroup
 	compIdx    int
+	name       string
+	send       func([]byte) error
 }
 
 type PipeMsg struct {
@@ -55,20 +58,51 @@ type statsManagerOpt struct {
 	statsList []*PipeMsg
 	// map to store the last updated timestamp of component's stats
 	// This way a component's stat which was not updated is not pushed to the transfer pipe
-	cmpTimeMap  map[string]string
-	pollStarted bool
-	transferMtx sync.Mutex
-	pollMtx     sync.Mutex
-	statsMtx    sync.Mutex
+	cmpTimeMap map[string]string
+	statsMtx   sync.Mutex
+	send       func([]byte) error
 }
 
 var stMgrOpt statsManagerOpt
+
+func StartMonitoring(pid int) (func() error, error) {
+	server, err := monitoripc.Create(pid)
+	if err != nil {
+		return nil, err
+	}
+	var transferMtx sync.Mutex
+	closed := false
+	send := func(msg []byte) error {
+		transferMtx.Lock()
+		defer transferMtx.Unlock()
+		if closed {
+			return os.ErrClosed
+		}
+		return server.Send(msg)
+	}
+	stMgrOpt.send = send
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		statsPolling(server.Poll, send)
+	}()
+	return func() error {
+		transferMtx.Lock()
+		closed = true
+		err := server.Close()
+		transferMtx.Unlock()
+		<-done
+		return err
+	}, nil
+}
 
 func NewStatsCollector(componentName string) *StatsCollector {
 	sc := &StatsCollector{}
 
 	if common.MonitorBfs() {
 		sc.channel = make(chan ChannelMsg, 10000)
+		sc.name = componentName
+		sc.send = stMgrOpt.send
 
 		stMgrOpt.statsMtx.Lock()
 
@@ -95,24 +129,17 @@ func NewStatsCollector(componentName string) *StatsCollector {
 func (sc *StatsCollector) Init() {
 	sc.workerDone.Add(1)
 	go sc.statsDumper()
-
-	stMgrOpt.pollMtx.Lock()
-	defer stMgrOpt.pollMtx.Unlock()
-	if !stMgrOpt.pollStarted {
-		stMgrOpt.pollStarted = true
-		go statsPolling()
-	}
 }
 
 func (sc *StatsCollector) Destroy() {
-	if common.MonitorBfs() {
+	if sc != nil && sc.channel != nil {
 		close(sc.channel)
 		sc.workerDone.Wait()
 	}
 }
 
 func (sc *StatsCollector) PushEvents(op string, path string, mp map[string]any) {
-	if common.MonitorBfs() {
+	if sc != nil && sc.channel != nil {
 		event := Events{
 			Timestamp: time.Now().Format(time.RFC3339),
 			Operation: op,
@@ -124,21 +151,15 @@ func (sc *StatsCollector) PushEvents(op string, path string, mp map[string]any) 
 			maps.Copy(event.Value, mp)
 		}
 
-		// check if the channel is full
-		if len(sc.channel) == cap(sc.channel) {
-			// remove the first element from the channel
-			<-sc.channel
-		}
-
-		sc.channel <- ChannelMsg{
+		sc.enqueue(ChannelMsg{
 			IsEvent: true,
 			CompMsg: event,
-		}
+		})
 	}
 }
 
 func (sc *StatsCollector) UpdateStats(op string, key string, val any) {
-	if common.MonitorBfs() {
+	if sc != nil && sc.channel != nil {
 		st := Stats{
 			Timestamp: time.Now().Format(time.RFC3339),
 			Operation: op,
@@ -146,48 +167,44 @@ func (sc *StatsCollector) UpdateStats(op string, key string, val any) {
 			Value:     val,
 		}
 
-		// check if the channel is full
-		if len(sc.channel) == cap(sc.channel) {
-			// remove the first element from the channel
-			<-sc.channel
-		}
-
-		sc.channel <- ChannelMsg{
+		sc.enqueue(ChannelMsg{
 			IsEvent: false,
 			CompMsg: st,
-		}
+		})
+	}
+}
+
+func (sc *StatsCollector) enqueue(msg ChannelMsg) {
+	select {
+	case sc.channel <- msg:
+		return
+	default:
+	}
+	select {
+	case <-sc.channel:
+	default:
+	}
+	select {
+	case sc.channel <- msg:
+	default:
 	}
 }
 
 func (sc *StatsCollector) statsDumper() {
 	defer sc.workerDone.Done()
 
-	err := createPipe(common.TransferPipe)
-	if err != nil {
-		log.Err("stats_manager::statsDumper : [%v]", err)
-		disableMonitoring()
-		return
-	}
-
-	f, err := os.OpenFile(common.TransferPipe, os.O_CREATE|os.O_WRONLY, 0777)
-	if err != nil {
-		log.Err("stats_manager::statsDumper : unable to open pipe file [%v]", err)
-		disableMonitoring()
-		return
-	}
-	defer f.Close()
-
-	log.Info("stats_manager::statsDumper : opened transfer pipe file")
-
 	for st := range sc.channel {
 		// log.Debug("stats_manager::statsDumper : stats: %v", st)
 
 		idx := sc.compIdx
 		if st.IsEvent {
+			if sc.send == nil {
+				continue
+			}
 			event := st.CompMsg.(Events)
 			pipeMsg := PipeMsg{
 				Timestamp:     event.Timestamp,
-				ComponentName: stMgrOpt.statsList[idx].ComponentName,
+				ComponentName: sc.name,
 				Operation:     event.Operation,
 				Path:          event.Path,
 				Value:         event.Value,
@@ -199,15 +216,8 @@ func (sc *StatsCollector) statsDumper() {
 				continue
 			}
 
-			// log.Debug("stats_manager::statsDumper : stats: %v", string(msg))
-
-			stMgrOpt.transferMtx.Lock()
-			_, err = fmt.Fprintf(f, "%v\n", string(msg))
-			stMgrOpt.transferMtx.Unlock()
-			if err != nil {
+			if err := sc.send(append(msg, '\n')); err != nil && !peerUnavailable(err) {
 				log.Err("stats_manager::statsDumper : Unable to write to pipe [%v]", err)
-				disableMonitoring()
-				break
 			}
 
 		} else {
@@ -248,53 +258,16 @@ func (sc *StatsCollector) statsDumper() {
 	}
 }
 
-func statsPolling() {
-	// create polling pipe
-	err := createPipe(common.PollingPipe)
-	if err != nil {
-		log.Err("stats_manager::statsPolling : [%v]", err)
-		disableMonitoring()
-		return
-	}
-
-	// open polling pipe
-	pf, err := os.OpenFile(common.PollingPipe, os.O_RDONLY, os.ModeNamedPipe)
-	if err != nil {
-		fmt.Printf("stats_manager::statsPolling : unable to open pipe file [%v]", err)
-		return
-	}
-	defer pf.Close()
-
-	log.Info("stats_manager::statsPolling : opened polling pipe file")
-
+func statsPolling(pf *os.File, send func([]byte) error) {
 	reader := bufio.NewReader(pf)
-
-	// create transfer pipe
-	err = createPipe(common.TransferPipe)
-	if err != nil {
-		log.Err("stats_manager::statsPolling : [%v]", err)
-		disableMonitoring()
-		return
-	}
-
-	// open transfer pipe
-	tf, err := os.OpenFile(common.TransferPipe, os.O_CREATE|os.O_WRONLY, 0777)
-	if err != nil {
-		log.Err("stats_manager::statsPolling : unable to open pipe file [%v]", err)
-		disableMonitoring()
-		return
-	}
-	defer tf.Close()
-
-	log.Info("stats_manager::statsPolling : opened transfer pipe file")
-
 	for {
 		// read the polling message sent by stats monitor
 		line, err := reader.ReadBytes('\n')
 		if err != nil {
-			log.Err("stats_manager::statsPolling : Unable to read from pipe [%v]", err)
-			disableMonitoring()
-			break
+			if !errors.Is(err, os.ErrClosed) {
+				log.Err("stats_manager::statsPolling : Unable to read from pipe [%v]", err)
+			}
+			return
 		}
 
 		// validating poll message
@@ -302,7 +275,11 @@ func statsPolling() {
 			continue
 		}
 
-		// TODO: check if this lock can be removed
+		type pendingStat struct {
+			component, timestamp string
+			data                 []byte
+		}
+		var pending []pendingStat
 		stMgrOpt.statsMtx.Lock()
 		for _, cmpSt := range stMgrOpt.statsList {
 			if len(cmpSt.Value) == 0 {
@@ -320,49 +297,29 @@ func statsPolling() {
 				continue
 			}
 
-			// log.Debug("stats_manager::statsPolling : stats: %v", string(msg))
-
-			// send the stats collected so far to transfer pipe
-			stMgrOpt.transferMtx.Lock()
-			_, err = fmt.Fprintf(tf, "%v\n", string(msg))
-			stMgrOpt.transferMtx.Unlock()
-			if err != nil {
-				log.Err("stats_manager::statsDumper : Unable to write to pipe [%v]", err)
-				disableMonitoring()
-				break
-			}
-
-			stMgrOpt.cmpTimeMap[cmpSt.ComponentName] = cmpSt.Timestamp
+			pending = append(pending, pendingStat{cmpSt.ComponentName, cmpSt.Timestamp, append(msg, '\n')})
 		}
 		stMgrOpt.statsMtx.Unlock()
-	}
-}
 
-func createPipe(pipe string) error {
-	stMgrOpt.pollMtx.Lock()
-	defer stMgrOpt.pollMtx.Unlock()
-
-	_, err := os.Stat(pipe)
-	if os.IsNotExist(err) {
-		err = syscall.Mkfifo(pipe, 0666)
-		if err != nil {
-			log.Err("stats_manager::createPipe : unable to create pipe %v [%v]", pipe, err)
-			return err
+		for _, stat := range pending {
+			if err := send(stat.data); err != nil {
+				if !peerUnavailable(err) {
+					log.Err("stats_manager::statsPolling : Unable to write to pipe [%v]", err)
+				}
+				break
+			}
+			stMgrOpt.statsMtx.Lock()
+			stMgrOpt.cmpTimeMap[stat.component] = stat.timestamp
+			stMgrOpt.statsMtx.Unlock()
 		}
-	} else if err != nil {
-		log.Err("stats_manager::createPipe : [%v]", err)
-		return err
 	}
-	return nil
 }
 
-func disableMonitoring() {
-	common.EnableMonitoring = false
-	log.Debug("stats_manager::disableMonitoring : disabling monitoring flag")
+func peerUnavailable(err error) bool {
+	return errors.Is(err, unix.ENXIO) || errors.Is(err, unix.EPIPE) || errors.Is(err, os.ErrClosed)
 }
 
 func init() {
 	stMgrOpt = statsManagerOpt{}
-	stMgrOpt.pollStarted = false
 	stMgrOpt.cmpTimeMap = make(map[string]string)
 }

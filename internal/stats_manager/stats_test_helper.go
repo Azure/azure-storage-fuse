@@ -24,22 +24,18 @@ func EnableForTest(t testing.TB) {
 	if err != nil {
 		t.Fatalf("stats_manager::EnableForTest : unable to create transfer file [%v]", err)
 	}
-	_ = f.Close()
-
-	stMgrOpt.pollMtx.Lock()
-	pollStarted := stMgrOpt.pollStarted
-	stMgrOpt.pollStarted = true
-	stMgrOpt.pollMtx.Unlock()
-
-	enableMonitoring, bfsDisabled, transferPipe := common.EnableMonitoring, common.BfsDisabled, common.TransferPipe
-	common.EnableMonitoring, common.BfsDisabled, common.TransferPipe = true, false, transferFile
+	enableMonitoring, bfsDisabled, send := common.EnableMonitoring, common.BfsDisabled, stMgrOpt.send
+	common.EnableMonitoring, common.BfsDisabled = true, false
+	stMgrOpt.send = func(message []byte) error {
+		_, err := f.Write(message)
+		return err
+	}
 
 	t.Cleanup(func() {
-		common.EnableMonitoring, common.BfsDisabled, common.TransferPipe = enableMonitoring, bfsDisabled, transferPipe
-
-		stMgrOpt.pollMtx.Lock()
-		stMgrOpt.pollStarted = pollStarted
-		stMgrOpt.pollMtx.Unlock()
+		common.EnableMonitoring, common.BfsDisabled, stMgrOpt.send = enableMonitoring, bfsDisabled, send
+		if err := f.Close(); err != nil {
+			t.Error(err)
+		}
 	})
 }
 

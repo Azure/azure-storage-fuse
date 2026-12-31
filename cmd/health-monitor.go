@@ -12,6 +12,7 @@ import (
 	"github.com/Azure/azure-storage-fuse/v2/common/config"
 	"github.com/Azure/azure-storage-fuse/v2/common/log"
 	"github.com/Azure/azure-storage-fuse/v2/component/file_cache"
+	"github.com/Azure/azure-storage-fuse/v2/internal/monitoripc"
 	hmcommon "github.com/Azure/azure-storage-fuse/v2/tools/health-monitor/common"
 	"github.com/spf13/cobra"
 )
@@ -68,7 +69,7 @@ var healthMonCmd = &cobra.Command{
 			return fmt.Errorf("invalid health_monitor config [%s]", err.Error())
 		}
 
-		cliParams := buildCliParamForMonitor()
+		cliParams := options.MonitorOpt.cliArgs(pid, cacheMonitorOptions)
 		log.Debug("health-monitor : Options = %v", cliParams)
 		log.Debug("health-monitor : Starting health-monitor for blobfuse2 pid = %s", pid)
 
@@ -79,7 +80,6 @@ var healthMonCmd = &cobra.Command{
 		}
 
 		if err != nil {
-			common.EnableMonitoring = false
 			log.Err("health-monitor : failed to start health monitor [%s]", err.Error())
 			return fmt.Errorf("failed to start health monitor [%s]", err.Error())
 		}
@@ -108,25 +108,24 @@ func validateHMonOptions() error {
 	return nil
 }
 
-func buildCliParamForMonitor() []string {
-	var cliParams []string
-
-	cliParams = append(cliParams, "--pid="+pid)
-	if options.MonitorOpt.BfsPollInterval != 0 {
-		cliParams = append(cliParams, fmt.Sprintf("--stats-poll-interval-sec=%v", options.MonitorOpt.BfsPollInterval))
+func (opt monitorOptions) cliArgs(pid string, cache file_cache.FileCacheOptions) []string {
+	// Older monitors reject this argument before attempting to use legacy endpoints.
+	cliParams := []string{"--pid=" + pid, "--ipc-version=" + monitoripc.Version}
+	if opt.BfsPollInterval != 0 {
+		cliParams = append(cliParams, fmt.Sprintf("--stats-poll-interval-sec=%v", opt.BfsPollInterval))
 	}
-	if options.MonitorOpt.ProcMonInterval != 0 {
-		cliParams = append(cliParams, fmt.Sprintf("--process-monitor-interval-sec=%v", options.MonitorOpt.ProcMonInterval))
-	}
-
-	if options.MonitorOpt.OutputPath != "" {
-		cliParams = append(cliParams, fmt.Sprintf("--output-path=%v", options.MonitorOpt.OutputPath))
+	if opt.ProcMonInterval != 0 {
+		cliParams = append(cliParams, fmt.Sprintf("--process-monitor-interval-sec=%v", opt.ProcMonInterval))
 	}
 
-	cliParams = append(cliParams, "--cache-path="+common.ExpandPath(cacheMonitorOptions.TmpPath))
-	cliParams = append(cliParams, fmt.Sprintf("--max-size-mb=%v", cacheMonitorOptions.MaxSizeMB))
+	if opt.OutputPath != "" {
+		cliParams = append(cliParams, fmt.Sprintf("--output-path=%v", opt.OutputPath))
+	}
 
-	for _, v := range options.MonitorOpt.DisableList {
+	cliParams = append(cliParams, "--cache-path="+common.ExpandPath(cache.TmpPath))
+	cliParams = append(cliParams, fmt.Sprintf("--max-size-mb=%v", cache.MaxSizeMB))
+
+	for _, v := range opt.DisableList {
 		switch v {
 		case hmcommon.BlobfuseStats:
 			cliParams = append(cliParams, "--no-blobfuse2-stats")
@@ -139,7 +138,7 @@ func buildCliParamForMonitor() []string {
 		case hmcommon.FileCacheMon:
 			cliParams = append(cliParams, "--no-file-cache-monitor")
 		default:
-			log.Debug("health-monitor::buildCliParamForMonitor: Invalid health monitor option %v", v)
+			log.Debug("health-monitor::cliArgs : Invalid health monitor option %v", v)
 		}
 	}
 
