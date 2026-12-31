@@ -488,8 +488,7 @@ func (fc *FileCache) ReadInBuffer(options *internal.ReadInBufferOptions) (int, e
 
 	// Read and write operations are very frequent so updating cache policy for every read is a costly operation
 	// Update cache policy every 100 operations (includes both read and write) instead
-	options.Handle.OptCnt++
-	if (options.Handle.OptCnt % defaultCacheUpdateCount) == 0 {
+	if openFileOf(options.Handle).ops.Add(1)%defaultCacheUpdateCount == 0 {
 		fc.cacheValid(options.Handle)
 	}
 
@@ -521,8 +520,7 @@ func (fc *FileCache) WriteFile(options *internal.WriteFileOptions) (int, error) 
 
 	// Read and write operations are very frequent so updating cache policy for every read is a costly operation
 	// Update cache policy every 100 operations (includes both read and write) instead
-	options.Handle.OptCnt++
-	if (options.Handle.OptCnt % defaultCacheUpdateCount) == 0 {
+	if openFileOf(options.Handle).ops.Add(1)%defaultCacheUpdateCount == 0 {
 		fc.cacheValid(options.Handle)
 	}
 
