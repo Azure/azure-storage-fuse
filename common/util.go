@@ -11,9 +11,11 @@ import (
 	"crypto/md5"
 	"crypto/rand"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"hash/crc64"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"os/user"
@@ -122,21 +124,14 @@ func IsDirectoryEmpty(path string) bool {
 }
 
 func TempCacheCleanup(path string) error {
-	if !IsDirectoryEmpty(path) {
-		// List the first level children of the directory
-		dirents, err := os.ReadDir(path)
-		if err != nil {
-			// Failed to list, return back error
-			return fmt.Errorf("failed to list directory contents : %s", err.Error())
-		}
-
-		// Delete all first level children with their hierarchy
-		for _, entry := range dirents {
-			os.RemoveAll(filepath.Join(path, entry.Name()))
-		}
+	root, err := OpenCacheRoot(path, false)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
 	}
-
-	return nil
+	if err != nil {
+		return err
+	}
+	return errors.Join(CleanCacheRoot(root), root.Close())
 }
 
 // DirectoryExists is a utility function that returns true if the directory at that path exists and returns false if it does not exist.

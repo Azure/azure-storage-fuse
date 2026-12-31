@@ -441,6 +441,9 @@ func mountLoopbackWithCache(t *testing.T, directIO, prepopulateCache, cleanupOnS
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := os.Chmod(base, 0700); err != nil {
+		t.Fatal(err)
+	}
 	m := &loopbackMount{
 		dir:        filepath.Join(base, "mnt"),
 		storage:    filepath.Join(base, "storage"),
