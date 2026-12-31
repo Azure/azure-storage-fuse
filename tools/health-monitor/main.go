@@ -7,15 +7,18 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
-	"time"
 
 	"github.com/Azure/azure-storage-fuse/v2/common"
 	"github.com/Azure/azure-storage-fuse/v2/common/log"
+	"github.com/Azure/azure-storage-fuse/v2/internal/monitoripc"
 	hmcommon "github.com/Azure/azure-storage-fuse/v2/tools/health-monitor/common"
 	hminternal "github.com/Azure/azure-storage-fuse/v2/tools/health-monitor/internal"
 	_ "github.com/Azure/azure-storage-fuse/v2/tools/health-monitor/monitor"
 )
+
+var ipcVersion string
 
 func getMonitors() []hminternal.Monitor {
 	compMap := map[string]bool{
@@ -44,6 +47,11 @@ func getMonitors() []hminternal.Monitor {
 func main() {
 	flag.Parse()
 
+	if ipcVersion != monitoripc.Version {
+		fmt.Fprintf(os.Stderr, "health-monitor: unsupported IPC version %q\n", ipcVersion)
+		os.Exit(1)
+	}
+
 	if hmcommon.CheckVersion {
 		fmt.Printf("health-monitor version %s\n", hmcommon.BfuseMonitorVersion)
 		return
@@ -63,12 +71,13 @@ func main() {
 		os.Exit(1)
 	}
 
-	if len(strings.TrimSpace(hmcommon.Pid)) == 0 {
-		fmt.Printf("pid of blobfuse2 process not provided\n")
-		log.Err("main::main : pid of blobfuse2 process not provided")
-		time.Sleep(1 * time.Second) // adding 1 second wait for adding to log(base type) before exiting
+	pid, err := strconv.Atoi(strings.TrimSpace(hmcommon.Pid))
+	if err != nil || pid <= 0 {
+		fmt.Fprintln(os.Stderr, "health-monitor: expected a positive numeric blobfuse2 PID")
+		log.Err("main::main : expected a positive numeric blobfuse2 PID")
 		os.Exit(1)
 	}
+	hmcommon.Pid = strconv.Itoa(pid)
 
 	if hmcommon.OutputPath == "" {
 		currDir, err := os.Getwd()
@@ -110,18 +119,13 @@ func main() {
 		log.Warn("main::main : output directory %v is accessible by other users (mode %#o); report files may contain sensitive path information", hmcommon.OutputPath, info.Mode().Perm())
 	}
 
-	common.TransferPipe += "_" + hmcommon.Pid
-	common.PollingPipe += "_" + hmcommon.Pid
-
 	log.Debug("Blobfuse2 Pid: %v \n"+
-		"Transfer Pipe: %v \n"+
-		"Polling Pipe: %v \n"+
 		"Blobfuse2 Stats poll interval: %v \n"+
 		"Health Stats poll interval: %v \n"+
 		"Cache Path: %v \n"+
 		"Max cache size in MB: %v \n"+
 		"Output path: %v",
-		hmcommon.Pid, common.TransferPipe, common.PollingPipe, hmcommon.BfsPollInterval,
+		hmcommon.Pid, hmcommon.BfsPollInterval,
 		hmcommon.ProcMonInterval, hmcommon.TempCachePath, hmcommon.MaxCacheSize, hmcommon.OutputPath)
 
 	comps := getMonitors()
@@ -144,6 +148,7 @@ func main() {
 }
 
 func init() {
+	flag.StringVar(&ipcVersion, "ipc-version", monitoripc.Version, "Blobfuse2 statistics IPC protocol version")
 	flag.StringVar(&hmcommon.Pid, "pid", "", "Pid of blobfuse2 process")
 	flag.IntVar(&hmcommon.BfsPollInterval, "stats-poll-interval-sec", 10, "Blobfuse2 stats polling interval in seconds")
 	flag.IntVar(&hmcommon.ProcMonInterval, "process-monitor-interval-sec", 30, "CPU, memory and network usage polling interval in seconds")

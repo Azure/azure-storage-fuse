@@ -90,8 +90,6 @@ var SyslogFilePath = "/var/log/blobfuse2.log"
 
 var EnableMonitoring = false
 var BfsDisabled = false
-var TransferPipe = "/tmp/transferPipe"
-var PollingPipe = "/tmp/pollPipe"
 
 var MountPath string
 

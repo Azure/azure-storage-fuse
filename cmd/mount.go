@@ -4,7 +4,6 @@
 package cmd
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -12,6 +11,7 @@ import (
 	"net/http"
 	_ "net/http/pprof"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"runtime"
@@ -26,7 +26,10 @@ import (
 	"github.com/Azure/azure-storage-fuse/v2/common"
 	"github.com/Azure/azure-storage-fuse/v2/common/config"
 	"github.com/Azure/azure-storage-fuse/v2/common/log"
+	"github.com/Azure/azure-storage-fuse/v2/component/file_cache"
 	"github.com/Azure/azure-storage-fuse/v2/internal"
+	"github.com/Azure/azure-storage-fuse/v2/internal/stats_manager"
+	hmcommon "github.com/Azure/azure-storage-fuse/v2/tools/health-monitor/common"
 
 	"github.com/sevlyar/go-daemon"
 	"github.com/spf13/cobra"
@@ -479,9 +482,7 @@ var mountCmd = &cobra.Command{
 		common.EnableMonitoring = options.MonitorOpt.EnableMon
 
 		// check if blobfuse stats monitor is added in the disable list
-		if slices.Contains(options.MonitorOpt.DisableList, common.BfuseStats) {
-			common.BfsDisabled = true
-		}
+		common.BfsDisabled = slices.Contains(options.MonitorOpt.DisableList, common.BfuseStats)
 
 		config.Set("mount-path", options.MountPath)
 
@@ -710,14 +711,17 @@ func ignoreFuseOptions(opt string) bool {
 }
 
 func runPipeline(pipeline *internal.Pipeline, ctx context.Context) error {
-	pid := fmt.Sprintf("%v", os.Getpid())
-	common.TransferPipe += "_" + pid
-	common.PollingPipe += "_" + pid
-	log.Debug("Mount::runPipeline : blobfuse2 pid = %v, transfer pipe = %v, polling pipe = %v", pid, common.TransferPipe, common.PollingPipe)
-
-	go startMonitor(os.Getpid())
-
-	err := pipeline.Start(ctx)
+	err := func() error {
+		stop := startMonitor(os.Getpid())
+		if stop != nil {
+			defer func() {
+				if err := stop(); err != nil {
+					log.Err("Mount::runPipeline : unable to clean up health monitor IPC [%v]", err)
+				}
+			}()
+		}
+		return pipeline.Start(ctx)
+	}()
 	if err != nil {
 		log.Err("mount: error unable to start pipeline [%s]", err.Error())
 		return fmt.Errorf("unable to start pipeline [%s]", err.Error())
@@ -732,19 +736,47 @@ func runPipeline(pipeline *internal.Pipeline, ctx context.Context) error {
 	return nil
 }
 
-func startMonitor(pid int) {
-	if common.EnableMonitoring {
-		log.Debug("Mount::startMonitor : pid = %v, config-file = %v", pid, options.ConfigFile)
-		buf := new(bytes.Buffer)
-		rootCmd.SetOut(buf)
-		rootCmd.SetErr(buf)
-		rootCmd.SetArgs([]string{"health-monitor", fmt.Sprintf("--pid=%v", pid), fmt.Sprintf("--config-file=%s", options.ConfigFile)})
-		err := rootCmd.Execute()
+func startMonitor(pid int) func() error {
+	if !common.EnableMonitoring {
+		return nil
+	}
+	var cache file_cache.FileCacheOptions
+	if err := config.UnmarshalKey("file_cache", &cache); err != nil {
+		common.EnableMonitoring = false
+		log.Err("Mount::startMonitor : invalid file cache configuration for health monitor [%v]", err)
+		return nil
+	}
+
+	opt := options.MonitorOpt
+	var stop func() error
+	if common.MonitorBfs() {
+		var err error
+		stop, err = stats_manager.StartMonitoring(pid)
 		if err != nil {
-			common.EnableMonitoring = false
-			log.Err("Mount::startMonitor : [%s]", err.Error())
+			common.BfsDisabled = true
+			opt.DisableList = append(slices.Clone(opt.DisableList), hmcommon.BlobfuseStats)
+			log.Err("Mount::startMonitor : disabling BlobFuse2 stats; unable to initialize health monitor IPC [%v]", err)
 		}
 	}
+
+	cmd := exec.Command(hmcommon.BfuseMon, opt.cliArgs(strconv.Itoa(pid), cache)...)
+	cmd.Stderr = os.Stderr
+	if err := cmd.Start(); err != nil {
+		common.EnableMonitoring = false
+		log.Err("Mount::startMonitor : unable to start health monitor [%v]", err)
+		if stop != nil {
+			if err := stop(); err != nil {
+				log.Err("Mount::startMonitor : unable to clean up health monitor IPC [%v]", err)
+			}
+		}
+		return nil
+	}
+	go func() {
+		if err := cmd.Wait(); err != nil {
+			log.Err("Mount::startMonitor : health monitor exited [%v]", err)
+		}
+	}()
+	return stop
 }
 
 // cleanupCachePath is a helper function to clean up cache directory for a component that is present in the pipeline.

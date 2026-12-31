@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Azure/azure-storage-fuse/v2/common"
+	"github.com/Azure/azure-storage-fuse/v2/common/config"
 	"github.com/Azure/azure-storage-fuse/v2/common/log"
 	"github.com/Azure/azure-storage-fuse/v2/component/file_cache"
 	hmcommon "github.com/Azure/azure-storage-fuse/v2/tools/health-monitor/common"
@@ -101,8 +102,9 @@ func (suite *hmonTestSuite) TestBuildHmonCliParams() {
 		MaxSizeMB: 200,
 	}
 
-	cliParams := buildCliParamForMonitor()
-	suite.assert.Len(cliParams, 11)
+	cliParams := options.MonitorOpt.cliArgs(pid, cacheMonitorOptions)
+	suite.assert.Len(cliParams, 12)
+	suite.assert.Contains(cliParams, "--ipc-version=1")
 }
 
 func (suite *hmonTestSuite) TestHmonInvalidOptions() {
@@ -141,6 +143,23 @@ func (suite *hmonTestSuite) TestHmonWithConfigFailure() {
 	op, err := executeCommandC(rootCmd, "health-monitor", fmt.Sprintf("--pid=%s", generateRandomPID()), fmt.Sprintf("--config-file=%s", cfgFileHmonTest))
 	suite.assert.Error(err)
 	suite.assert.Contains(op, "failed to start health monitor")
+}
+
+func (suite *hmonTestSuite) TestMountDisablesMonitoringWhenBinaryIsMissing() {
+	t := suite.T()
+	t.Setenv("PATH", t.TempDir())
+	config.ResetConfig()
+	t.Cleanup(config.ResetConfig)
+
+	enabled, disabled := common.EnableMonitoring, common.BfsDisabled
+	t.Cleanup(func() {
+		common.EnableMonitoring, common.BfsDisabled = enabled, disabled
+	})
+	// No pipes are needed to check that a monitor launch failure clears the mount's flag.
+	common.EnableMonitoring, common.BfsDisabled = true, true
+
+	suite.assert.Nil(startMonitor(os.Getpid()))
+	suite.assert.False(common.EnableMonitoring)
 }
 
 func (suite *hmonTestSuite) TestHmonStopAllFailure() {

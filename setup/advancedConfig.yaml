@@ -208,7 +208,9 @@ mountall:
   container-denylist:
     - <list of containers not to be mounted>
 
-# Health Monitor configuration
+# Health Monitor configuration. Run bfusemon as the same Linux user as the mount,
+# and upgrade it together with blobfuse2.
+# The stats pipes live in an owner-only directory under /tmp, independent of login sessions.
 health_monitor:
   enable-monitoring: true|false <enable health monitor>
   stats-poll-interval-sec: <Blobfuse2 stats polling interval (in sec). Default - 10 sec>

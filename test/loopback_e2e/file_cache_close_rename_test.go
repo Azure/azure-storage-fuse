@@ -420,6 +420,11 @@ func mountLoopback(t *testing.T, directIO bool, mountArgs ...string) *loopbackMo
 
 func mountLoopbackWithCache(t *testing.T, directIO, prepopulateCache, cleanupOnStart bool, mountArgs ...string) *loopbackMount {
 	t.Helper()
+	return mountLoopbackWithConfig(t, directIO, prepopulateCache, cleanupOnStart, "", mountArgs...)
+}
+
+func mountLoopbackWithConfig(t *testing.T, directIO, prepopulateCache, cleanupOnStart bool, extraConfig string, mountArgs ...string) *loopbackMount {
+	t.Helper()
 	if _, err := os.Stat("/dev/fuse"); err != nil {
 		t.Skipf("FUSE is not available: %v", err)
 	}
@@ -456,7 +461,7 @@ func mountLoopbackWithCache(t *testing.T, directIO, prepopulateCache, cleanupOnS
 		}
 	}
 	configPath := filepath.Join(base, "config.yaml")
-	config := fmt.Sprintf(configTemplate, m.log, directIO, cache, cleanupOnStart, m.storage)
+	config := fmt.Sprintf(configTemplate, m.log, directIO, cache, cleanupOnStart, m.storage) + extraConfig
 	if err := os.WriteFile(configPath, []byte(config), 0644); err != nil {
 		t.Fatal(err)
 	}

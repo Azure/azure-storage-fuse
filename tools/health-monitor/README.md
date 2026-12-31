@@ -20,6 +20,11 @@ Blobfuse2 Health Monitor is a tool which will help in monitoring Blobfuse2 mount
 
 > **Note:** Health Monitor runs as a separate process where one health monitor process is associated with monitoring one blobfuse2 mounted directory.
 
+The official BlobFuse2 `.deb` and `.rpm` packages include `bfusemon`. If you build
+from source, run `make build-health` and put `bfusemon` on `PATH` for the mount
+process. Use `blobfuse2` and `bfusemon` from the same release, and run them as the
+same Linux user.
+
 ## Enable Health Monitor
 
 The different configuration options for the health monitor are,
@@ -50,6 +55,13 @@ health_monitor:
 ## Output Reports
 
 Health monitor will store its output reports in the path specified in the `output-path` config option. If this option is not specified, it takes the current directory as default. It stores the last 100MB of monitor data in 10 different files named as `monitor_<pid>_<index>.json` where `monitor_<pid>.json`(Zeroth index) is latest and `monitor_<pid>_9.json` is the oldest output file.
+
+Put `output-path` in a private directory outside the mount so reports remain
+accessible after unmount. Reports can contain file paths. BlobFuse2 stats reach
+the monitor through named pipes in an owner-only directory under `/tmp`. On
+clean unmount, BlobFuse2 removes the pipes and the per-mount IPC directory, not
+the reports. If `bfusemon` cannot start, BlobFuse2 logs the error and the mount
+continues without monitoring.
 
 ### Sample Output
 
