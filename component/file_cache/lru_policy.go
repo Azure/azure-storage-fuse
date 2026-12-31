@@ -116,16 +116,6 @@ func (p *lruPolicy) ShutdownPolicy() error {
 	return nil
 }
 
-func (p *lruPolicy) UpdateConfig(c cachePolicyConfig) error {
-	log.Trace("lruPolicy::UpdateConfig")
-	p.maxSizeMB = c.maxSizeMB
-	p.highThreshold = c.highThreshold
-	p.lowThreshold = c.lowThreshold
-	p.maxEviction = c.maxEviction
-	p.policyTrace = c.policyTrace
-	return nil
-}
-
 func (p *lruPolicy) CacheValid(name string) {
 	p.files.used(name)
 }

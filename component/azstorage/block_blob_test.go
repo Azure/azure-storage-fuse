@@ -47,7 +47,7 @@ import (
 
 var ctx = context.Background()
 
-func TestReadToFileKeepsSharedDownloadOptions(t *testing.T) {
+func TestReadToFileDuringDownloadOptionsReload(t *testing.T) {
 	require.NoError(t, log.SetDefaultLogger("silent", common.LogConfig{}))
 	monitoring, disabled := common.EnableMonitoring, common.BfsDisabled
 	common.EnableMonitoring, common.BfsDisabled = true, false
@@ -63,18 +63,28 @@ func TestReadToFileKeepsSharedDownloadOptions(t *testing.T) {
 	client, err := container.NewClientWithNoCredential(server.URL+"/container", nil)
 	require.NoError(t, err)
 	options := &blob.DownloadFileOptions{}
-	backend := &BlockBlob{Container: client, downloadOptions: options}
+	backend := &BlockBlob{Container: client}
+	backend.downloadOptions.Store(options)
+	start := make(chan struct{})
 	var group sync.WaitGroup
 	for index := range 16 {
 		file, err := os.CreateTemp(t.TempDir(), "download-")
 		require.NoError(t, err)
 		group.Go(func() {
 			defer file.Close()
+			<-start
 			if err := backend.ReadToFile(fmt.Sprintf("file-%d", index), 0, 1, file); err != syscall.ENOENT {
 				t.Errorf("download error = %v, want ENOENT", err)
 			}
 		})
 	}
+	group.Go(func() {
+		<-start
+		for range 16 {
+			assert.NoError(t, backend.UpdateConfig(AzStorageConfig{blockSize: 1, maxConcurrency: 2}))
+		}
+	})
+	close(start)
 	group.Wait()
 	assert.Nil(t, options.Progress, "request callbacks must not modify shared download options")
 }

@@ -78,28 +78,6 @@ func (suite *lruPolicyTestSuite) TestDefault() {
 	suite.assert.Equal(defaultMinThreshold, int(suite.policy.lowThreshold))
 }
 
-func (suite *lruPolicyTestSuite) TestUpdateConfig() {
-	defer suite.cleanupTest()
-	config := cachePolicyConfig{
-		local:         &localStore{dir: suite.cachePath},
-		cacheTimeout:  120,
-		maxEviction:   100,
-		maxSizeMB:     10,
-		highThreshold: 70,
-		lowThreshold:  20,
-		files:         newFileTable(),
-	}
-	err := suite.policy.UpdateConfig(config)
-	suite.assert.NoError(err)
-
-	suite.assert.NotEqualValues(120, suite.policy.cacheTimeout) // cacheTimeout does not change
-	suite.assert.EqualValues(0, suite.policy.cacheTimeout)      // cacheTimeout does not change
-	suite.assert.EqualValues(100, suite.policy.maxEviction)
-	suite.assert.Equal(10, int(suite.policy.maxSizeMB))
-	suite.assert.Equal(70, int(suite.policy.highThreshold))
-	suite.assert.Equal(20, int(suite.policy.lowThreshold))
-}
-
 // A hit adds a file to the cached files, or moves it to the front of them.
 func (suite *lruPolicyTestSuite) TestCacheValid() {
 	defer suite.cleanupTest()

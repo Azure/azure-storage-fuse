@@ -185,6 +185,10 @@ func (fc *FileCache) StreamDir(options internal.StreamDirOptions) ([]*internal.O
 	}
 
 	attrs, token, err := fc.NextComponent().StreamDir(options)
+	if err != nil {
+		log.Err("FileCache::StreamDir : error fetching storage list of %s [%s]", options.Name, err.Error())
+		return attrs, token, err
+	}
 
 	if token == "" {
 		// This is the last set of objects retrieved from container so we need to add local files here
@@ -225,7 +229,7 @@ func (fc *FileCache) StreamDir(options internal.StreamDirOptions) ([]*internal.O
 		}
 	}
 
-	return attrs, token, err
+	return attrs, token, nil
 }
 
 // IsDirEmpty: Whether or not the directory is empty

@@ -770,6 +770,20 @@ func testGetAttrInvalidArgument(suite *libfuseTestSuite) {
 	suite.assert.Equal(C.int(-C.EINVAL), result)
 }
 
+// testGetAttrDesktopProbedNames : the names that desktop environments look up in the root of a mount are looked up in
+// the next component like any other name
+func testGetAttrDesktopProbedNames(suite *libfuseTestSuite) {
+	defer suite.cleanupTest()
+	for _, name := range []string{".Trash", ".Trash-1000", ".xdg-volume-info", "autorun.inf"} {
+		path := C.CString("/" + name)
+		suite.mock.EXPECT().GetAttr(internal.GetAttrOptions{Name: name}).Return(&internal.ObjAttr{Path: name, Name: name, Size: 5}, nil)
+		var stat C.stat_t
+		suite.assert.Equal(C.int(0), libfuse2_getattr(path, &stat), name)
+		suite.assert.EqualValues(5, stat.st_size, name)
+		C.free(unsafe.Pointer(path))
+	}
+}
+
 func testOpen(suite *libfuseTestSuite) {
 	defer suite.cleanupTest()
 	name := "path"

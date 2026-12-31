@@ -4,6 +4,7 @@
 package azstorage
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -17,6 +18,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
+	"gopkg.in/yaml.v3"
 )
 
 type configTestSuite struct {
@@ -98,16 +100,63 @@ func (s *configTestSuite) TestBlockSize() {
 	az := &AzStorage{}
 	opt := AzStorageOptions{}
 	opt.AccountName = "abcd"
+	opt.Container = "abcd"
+	opt.SaSKey = "sv=test"
 	opt.BlockSize = 10
 
 	err := ParseAndValidateConfig(az, opt)
-	assert.Error(err)
-	assert.Equal(az.stConfig.blockSize, opt.BlockSize*1024*1024)
+	s.Require().NoError(err)
+	assert.Equal(opt.BlockSize*1024*1024, az.stConfig.blockSize)
 
-	opt.BlockSize = blockblob.MaxStageBlockBytes + 1
+	// block-size-mb is in MiB, and a block can have at most 4000 MiB
+	opt.BlockSize = 4000
 	err = ParseAndValidateConfig(az, opt)
-	assert.Error(err)
-	assert.Contains(err.Error(), "block size is too large")
+	s.Require().NoError(err)
+	assert.Equal(int64(blockblob.MaxStageBlockBytes), az.stConfig.blockSize)
+
+	opt.BlockSize = 4001
+	err = ParseAndValidateConfig(az, opt)
+	assert.ErrorContains(err, "block size is too large")
+
+	opt.BlockSize = -1
+	err = ParseAndValidateConfig(az, opt)
+	assert.ErrorContains(err, "block size can not be negative")
+
+	// A config reload validates the block size as well
+	err = ParseAndReadDynamicConfig(az, AzStorageOptions{BlockSize: 4001}, true)
+	assert.ErrorContains(err, "block size is too large")
+}
+
+func TestUpdateConfigRefreshesDownloadOptions(t *testing.T) {
+	bb := &BlockBlob{}
+	require.NoError(t, bb.Configure(AzStorageConfig{
+		blockSize: 1, maxConcurrency: 2, cpkEnabled: true,
+		cpkEncryptionKey: "test-key", cpkEncryptionKeySha256: "test-key-hash",
+	}))
+	options := bb.downloadOptions.Load()
+
+	require.NoError(t, bb.UpdateConfig(AzStorageConfig{blockSize: 3, maxConcurrency: 4}))
+	updated := bb.downloadOptions.Load()
+	assert.EqualValues(t, 3, updated.BlockSize)
+	assert.EqualValues(t, 4, updated.Concurrency)
+	require.NotNil(t, updated.CPKInfo)
+	require.NotNil(t, updated.CPKInfo.EncryptionKey)
+	require.NotNil(t, updated.CPKInfo.EncryptionKeySHA256)
+	assert.Equal(t, "test-key", *updated.CPKInfo.EncryptionKey)
+	assert.Equal(t, "test-key-hash", *updated.CPKInfo.EncryptionKeySHA256)
+	// Downloads in flight keep the options that they copied
+	assert.EqualValues(t, 1, options.BlockSize)
+}
+
+func (s *configTestSuite) TestUserAssertionYAMLRoundTrip() {
+	defer config.ResetConfig()
+	data, err := yaml.Marshal(map[string]AzStorageOptions{compName: {UserAssertion: "test-assertion"}})
+	s.Require().NoError(err)
+	s.Require().NoError(config.ReadConfigFromReader(strings.NewReader(string(data))))
+
+	var opt AzStorageOptions
+	s.Require().NoError(config.UnmarshalKey(compName, &opt))
+	s.Equal("test-assertion", opt.UserAssertion)
 }
 
 func (s *configTestSuite) TestProtoType() {
@@ -458,6 +507,7 @@ func (s *configTestSuite) TestSASRefresh() {
 	config.SetBool(compName+".ca-cert-file", true)
 	config.SetBool(compName+".debug-libcurl", true)
 
+	az.stConfig.authConfig.AuthMode = EAuthType.SAS()
 	az.storage = &BlockBlob{Auth: &azAuthBlobSAS{azAuthSAS: azAuthSAS{azAuthBase: azAuthBase{config: azAuthConfig{Endpoint: "abcd:://qreq!@#$%^&*()_)(*&^%$#"}}}}}
 	err := ParseAndReadDynamicConfig(az, opt, true)
 	assert.NoError(err)
@@ -572,4 +622,96 @@ azstorage:
 
 func TestConfigTestSuite(t *testing.T) {
 	suite.Run(t, new(configTestSuite))
+}
+
+// fakeServiceClientConn records the options that UpdateServiceClient gets.
+type fakeServiceClientConn struct {
+	AzConnection
+	updates   []string
+	rejectSAS string
+}
+
+func (f *fakeServiceClientConn) UpdateServiceClient(key, value string) error {
+	f.updates = append(f.updates, key+"="+value)
+	if value == f.rejectSAS {
+		return errors.New("test client rejected SAS")
+	}
+	return nil
+}
+
+func (s *configTestSuite) TestReloadSASWithoutAuthMode() {
+	defer config.ResetConfig()
+	conn := &fakeServiceClientConn{}
+	az := &AzStorage{storage: conn}
+	az.stConfig.authConfig.AuthMode = EAuthType.SAS()
+	az.stConfig.authConfig.SASKey = "?sv=old"
+
+	// The auth mode of a config with only a SAS is SAS, so a reload updates the SAS
+	err := ParseAndReadDynamicConfig(az, AzStorageOptions{SaSKey: "sv=new"}, true)
+	s.Require().NoError(err)
+	s.Equal([]string{"saskey=?sv=new"}, conn.updates)
+	s.Equal(EAuthType.SAS(), az.stConfig.authConfig.AuthMode)
+	s.Equal("?sv=new", az.stConfig.authConfig.SASKey)
+
+	s.Require().NoError(ParseAndReadDynamicConfig(az, AzStorageOptions{SaSKey: "?sv=new"}, true))
+	s.Len(conn.updates, 1)
+}
+
+func (s *configTestSuite) TestReloadRejectsAuthModeChanges() {
+	for _, tc := range []struct {
+		name string
+		mode AuthType
+		sas  string
+		opt  AzStorageOptions
+	}{
+		{"key to explicit SAS", EAuthType.KEY(), "", AzStorageOptions{AuthMode: "sas", SaSKey: "sv=new"}},
+		{"key to inferred SAS", EAuthType.KEY(), "", AzStorageOptions{SaSKey: "sv=new"}},
+		{"SAS to explicit key", EAuthType.SAS(), "?sv=old", AzStorageOptions{AuthMode: "key", AccountKey: "test-key"}},
+		{"SAS to inferred key", EAuthType.SAS(), "?sv=old", AzStorageOptions{AccountKey: "test-key"}},
+		{"key to MSI", EAuthType.KEY(), "", AzStorageOptions{AuthMode: "msi"}},
+	} {
+		s.Run(tc.name, func() {
+			conn := &fakeServiceClientConn{}
+			az := &AzStorage{storage: conn}
+			az.stConfig.authConfig.AuthMode = tc.mode
+			az.stConfig.authConfig.SASKey = tc.sas
+
+			err := ParseAndReadDynamicConfig(az, tc.opt, true)
+			s.Require().ErrorContains(err, "requires a remount")
+			s.Equal(tc.mode, az.stConfig.authConfig.AuthMode)
+			s.Equal(tc.sas, az.stConfig.authConfig.SASKey)
+			s.Empty(conn.updates)
+		})
+	}
+}
+
+func (s *configTestSuite) TestFailedSASReloadDoesNotApplySettings() {
+	conn := &fakeServiceClientConn{rejectSAS: "?sv=bad"}
+	az := &AzStorage{storage: conn}
+	az.stConfig.authConfig.AuthMode = EAuthType.SAS()
+	az.stConfig.authConfig.SASKey = "?sv=old"
+	az.stConfig.blockSize = 16 * 1024 * 1024
+	az.stConfig.maxConcurrency = 4
+
+	err := ParseAndReadDynamicConfig(az, AzStorageOptions{SaSKey: "sv=bad", BlockSize: 64, MaxConcurrency: 8}, true)
+	s.Require().ErrorContains(err, "SAS key update failure")
+	s.Equal([]string{"saskey=?sv=bad", "saskey=?sv=old"}, conn.updates)
+	s.Equal("?sv=old", az.stConfig.authConfig.SASKey)
+
+	s.Require().NoError(ParseAndReadDynamicConfig(az, AzStorageOptions{SaSKey: "sv=new"}, true))
+	s.Equal("?sv=new", az.stConfig.authConfig.SASKey)
+	s.EqualValues(16*1024*1024, az.stConfig.blockSize)
+	s.EqualValues(4, az.stConfig.maxConcurrency)
+}
+
+func (s *configTestSuite) TestInvalidBlockSizeDoesNotRotateSAS() {
+	conn := &fakeServiceClientConn{}
+	az := &AzStorage{storage: conn}
+	az.stConfig.authConfig.AuthMode = EAuthType.SAS()
+	az.stConfig.authConfig.SASKey = "?sv=old"
+
+	err := ParseAndReadDynamicConfig(az, AzStorageOptions{SaSKey: "sv=new", BlockSize: 4001}, true)
+	s.Require().ErrorContains(err, "block size is too large")
+	s.Empty(conn.updates)
+	s.Equal("?sv=old", az.stConfig.authConfig.SASKey)
 }

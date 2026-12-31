@@ -47,6 +47,8 @@ type FileCache struct {
 	hardLimit         bool
 	diskHighWaterMark float64
 
+	options fileCacheConfigSnapshot // mount-time settings for comparison on reload
+
 	lazyWrite    bool
 	fileCloseOpt sync.WaitGroup
 	bgWG         sync.WaitGroup

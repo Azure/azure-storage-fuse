@@ -39,12 +39,12 @@ blobfuse2 mount list
       --entry-timeout uint32         The entry timeout in seconds.
       --file-cache-timeout uint32    file cache timeout (default 120)
       --foreground                   Mount the system in foreground mode. Default value false.
-      --high-disk-threshold uint32   percentage of cache utilization which kicks in early eviction (default 90)
+      --high-disk-threshold uint32   percentage of cache utilization which kicks in early eviction (default 80)
       --ignore-open-flags            Ignore unsupported open flags (APPEND, WRONLY) by blobfuse when writeback caching is enabled. (default true)
       --log-file-path string         Configures the path for log files. Default is $HOME/.blobfuse2/blobfuse2.log (default "$HOME/.blobfuse2/blobfuse2.log")
       --log-level string             Enables logs written to syslog. Set to LOG_WARNING by default. Allowed values are LOG_OFF|LOG_CRIT|LOG_ERR|LOG_WARNING|LOG_INFO|LOG_DEBUG (default "LOG_WARNING")
       --log-type string              Type of logger to be used by the system. Set to syslog by default. Allowed values are silent|syslog|base. (default "syslog")
-      --low-disk-threshold uint32    percentage of cache utilization which stops early eviction started by high-disk-threshold (default 80)
+      --low-disk-threshold uint32    percentage of cache utilization which stops early eviction started by high-disk-threshold (default 60)
       --negative-timeout uint32      The negative entry timeout in seconds.
       --no-symlinks                  whether or not symlinks should be supported
       --passphrase string            Key to decrypt config file. Can also be specified by env-variable BLOBFUSE2_SECURE_CONFIG_PASSPHRASE.

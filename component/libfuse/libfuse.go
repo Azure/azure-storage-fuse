@@ -126,13 +126,6 @@ var libfuseStatsCollector *stats_manager.StatsCollector
 // getCurrentUser looks up the user that runs blobfuse2. A variable, so that tests can make the lookup fail.
 var getCurrentUser = common.GetCurrentUser
 
-var ignoreFiles = map[string]bool{
-	".Trash":           true,
-	".Trash-1000":      true,
-	".xdg-volume-info": true,
-	"autorun.inf":      true,
-}
-
 // Verification to check satisfaction criteria with Component Interface
 var _ internal.Component = &Libfuse{}
 
