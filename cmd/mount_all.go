@@ -240,8 +240,33 @@ func mountAllContainers(containerList []string, configFile string, mountPath str
 	fileCachePath := ""
 	_ = config.UnmarshalKey("file_cache.path", &fileCachePath)
 
+	usesFileCache := common.ComponentInPipeline(options.Components, "file_cache")
+	if !configFileExists || len(options.Components) == 0 {
+		usesFileCache = options.defaultMountCache() == "file_cache"
+	}
+	strictCachePath := false
+	if usesFileCache && !options.BlockCache && !options.Preload {
+		var cleanupOnStart, fileCacheCleanupOnStart bool
+		if err := config.UnmarshalKey("cleanup-on-start", &cleanupOnStart); err != nil {
+			return fmt.Errorf("read cleanup-on-start: %w", err)
+		}
+		if err := config.UnmarshalKey("file_cache.cleanup-on-start", &fileCacheCleanupOnStart); err != nil {
+			return fmt.Errorf("read file_cache.cleanup-on-start: %w", err)
+		}
+		strictCachePath = (cleanupOnStart || fileCacheCleanupOnStart) && fileCachePath != ""
+		if strictCachePath {
+			if err := validateMountAllCleanupPath(fileCachePath); err != nil {
+				return fmt.Errorf("invalid file-cache path for startup cleanup: %w", err)
+			}
+		}
+	}
+
 	// Generate slice containing all the argument which we need to pass to each mount command
 	cliParams := buildCliParamForMount()
+	cachePathArg := len(cliParams)
+	if !configFileExists {
+		cliParams = append(cliParams, "")
+	}
 
 	// Change the config file name per container
 	ext := filepath.Ext(configFile)
@@ -265,6 +290,11 @@ func mountAllContainers(containerList []string, configFile string, mountPath str
 	for _, container := range containerList {
 		contMountPath := filepath.Join(mountPath, container)
 		contConfigFile := configFileName + "_" + container + ext
+		contCachePath := filepath.Join(fileCachePath, container)
+		if strictCachePath {
+			// Keep the original references for the child to expand once, before cleaning the path.
+			contCachePath = fileCachePath + string(filepath.Separator) + container
+		}
 
 		if options.SecureConfig {
 			contConfigFile = contConfigFile + SecureConfigExtension
@@ -285,7 +315,7 @@ func mountAllContainers(containerList []string, configFile string, mountPath str
 			viper.Set("mount-path", contMountPath)
 			viper.Set("foreground", false)
 			viper.Set("azstorage.container", container)
-			viper.Set("file_cache.path", filepath.Join(fileCachePath, container))
+			viper.Set("file_cache.path", contCachePath)
 
 			// Create config file with container specific configs
 			err := writeConfigFile(contConfigFile)
@@ -296,7 +326,7 @@ func mountAllContainers(containerList []string, configFile string, mountPath str
 		} else {
 			cliParams[2] = "--foreground=false"
 			updateCliParams(&cliParams, "container-name", container)
-			updateCliParams(&cliParams, "tmp-path", filepath.Join(fileCachePath, container))
+			cliParams[cachePathArg] = "--tmp-path=" + contCachePath
 		}
 
 		// Now that we have mount path and config file for this container fire a mount command for this one
@@ -315,6 +345,28 @@ func mountAllContainers(containerList []string, configFile string, mountPath str
 	}
 
 	fmt.Printf("%d of %d containers were successfully mounted\n", (len(containerList) - failCount), len(containerList))
+	return nil
+}
+
+func validateMountAllCleanupPath(path string) error {
+	expanded, err := common.ExpandPathForCleanup(path)
+	if err != nil {
+		return err
+	}
+	// Joining the container used to clean the base path before expansion.
+	if cleaned := filepath.Clean(path); cleaned != path {
+		if cleaned == "~" {
+			// Appending a container would make this a home-relative path.
+			cleaned = "~/"
+		}
+		expandedAfterClean, err := common.ExpandPathForCleanup(cleaned)
+		if err != nil {
+			return err
+		}
+		if expanded != expandedAfterClean {
+			return fmt.Errorf("ambiguous cache path: expanding environment variables before simplifying the path selects a different directory; use an explicit cache path")
+		}
+	}
 	return nil
 }
 
@@ -369,7 +421,18 @@ func buildCliParamForMount() []string {
 	cliParam = append(cliParam, "mount")
 	cliParam = append(cliParam, "<mount-path>")
 	cliParam = append(cliParam, "--config-file=<conf_file>")
-	for _, opt := range os.Args[4:] {
+	args := os.Args[4:]
+	for i := 0; i < len(args); i++ {
+		opt := args[i]
+		// The parent has already read the base path. Forwarding it would override
+		// the per-container path in the generated config or child flags.
+		switch {
+		case opt == "--tmp-path":
+			i++
+			continue
+		case strings.HasPrefix(opt, "--tmp-path="):
+			continue
+		}
 		if !ignoreCliParam(opt) {
 			cliParam = append(cliParam, opt)
 		}
