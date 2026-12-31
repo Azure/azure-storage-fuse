@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -64,7 +65,7 @@ func randomString(length int) string {
 
 func getFakeStoragePath(base string) string {
 	tmp_path := filepath.Join(home_dir, base+randomString(8))
-	_ = os.Mkdir(tmp_path, 0777)
+	_ = os.Mkdir(tmp_path, 0700)
 	return tmp_path
 }
 
@@ -74,6 +75,10 @@ func getTestFileName(name string) string {
 }
 
 func setupPipeline(cfg string) (*testObj, error) {
+	return setupPipelineWithBackend(cfg, nil)
+}
+
+func setupPipelineWithBackend(cfg string, wrap func(internal.Component) internal.Component) (*testObj, error) {
 	tobj := &testObj{
 		fake_storage_path: getFakeStoragePath("block_cache"),
 		disk_cache_path:   getFakeStoragePath("fake_storage"),
@@ -94,7 +99,11 @@ func setupPipeline(cfg string) (*testObj, error) {
 	}
 
 	tobj.blockCache = NewBlockCacheComponent().(*BlockCache)
-	tobj.blockCache.SetNextComponent(tobj.loopback)
+	backend := tobj.loopback
+	if wrap != nil {
+		backend = wrap(backend)
+	}
+	tobj.blockCache.SetNextComponent(backend)
 	err = tobj.blockCache.Configure(true)
 	if err != nil {
 		return nil, fmt.Errorf("Unable to configure blockcache [%s]", err.Error())
@@ -271,7 +280,9 @@ func (suite *blockCacheTestSuite) TestInvalidPrefetchCount() {
 }
 
 func (suite *blockCacheTestSuite) TestInvalidMemoryLimitPrefetchCount() {
-	cfg := "read-only: true\n\nblock_cache:\n  block-size-mb: 16\n  mem-size-mb: 320\n  prefetch: 50\n  parallelism: 10\n  path: abcd\n  disk-size-mb: 100\n  disk-timeout-sec: 5"
+	dir := suite.T().TempDir()
+	suite.Require().NoError(os.Chmod(dir, 0700))
+	cfg := fmt.Sprintf("read-only: true\n\nblock_cache:\n  block-size-mb: 16\n  mem-size-mb: 320\n  prefetch: 50\n  parallelism: 10\n  path: %s\n  disk-size-mb: 100\n  disk-timeout-sec: 5", dir)
 	tobj, err := setupPipeline(cfg)
 	defer tobj.cleanupPipeline()
 
@@ -293,7 +304,9 @@ func (suite *blockCacheTestSuite) TestConfigureBlockSize() {
 		suite.Run(tc.name, func() {
 			config.ResetConfig()
 			suite.T().Cleanup(config.ResetConfig)
-			cfg := fmt.Sprintf("block_cache:\n  %s\n  mem-size-mb: 1\n  prefetch: 0\n  path: %s\n  disk-size-mb: 64\n", tc.setting, suite.T().TempDir())
+			cache := suite.T().TempDir()
+			suite.Require().NoError(os.Chmod(cache, 0700))
+			cfg := fmt.Sprintf("block_cache:\n  %s\n  mem-size-mb: 1\n  prefetch: 0\n  path: %s\n  disk-size-mb: 64\n", tc.setting, cache)
 			suite.Require().NoError(config.ReadConfigFromReader(strings.NewReader(cfg)))
 			bc := NewBlockCacheComponent().(*BlockCache)
 			err := bc.Configure(true)
@@ -301,6 +314,7 @@ func (suite *blockCacheTestSuite) TestConfigureBlockSize() {
 				suite.assert.ErrorContains(err, "block size must be at least one byte")
 			} else {
 				suite.Require().NoError(err)
+				suite.T().Cleanup(func() { suite.NoError(bc.diskRoot.Close()) })
 				suite.assert.Equal(tc.wantBytes, bc.blockSize)
 			}
 		})
@@ -308,7 +322,9 @@ func (suite *blockCacheTestSuite) TestConfigureBlockSize() {
 }
 
 func (suite *blockCacheTestSuite) TestNoPrefetchConfig() {
-	cfg := "read-only: true\n\nblock_cache:\n  block-size-mb: 1\n  mem-size-mb: 500\n  prefetch: 0\n  parallelism: 10\n  path: abcd\n  disk-size-mb: 100\n  disk-timeout-sec: 5"
+	dir := suite.T().TempDir()
+	suite.Require().NoError(os.Chmod(dir, 0700))
+	cfg := fmt.Sprintf("read-only: true\n\nblock_cache:\n  block-size-mb: 1\n  mem-size-mb: 500\n  prefetch: 0\n  parallelism: 10\n  path: %s\n  disk-size-mb: 100\n  disk-timeout-sec: 5", dir)
 	tobj, err := setupPipeline(cfg)
 	defer tobj.cleanupPipeline()
 
@@ -326,6 +342,135 @@ func (suite *blockCacheTestSuite) TestInvalidDiskPath() {
 	suite.assert.Contains(err.Error(), "permission denied")
 }
 
+func (suite *blockCacheTestSuite) TestDiskCacheConfinement() {
+	base := suite.T().TempDir()
+	suite.Require().NoError(os.Chmod(base, 0700))
+	cache, outside := filepath.Join(base, "cache"), filepath.Join(base, "outside")
+	suite.Require().NoError(os.Mkdir(outside, 0700))
+	alias := filepath.Join(base, "alias")
+	suite.Require().NoError(os.Symlink(outside, alias))
+
+	cfg := "block_cache:\n  block-size-mb: 1\n  mem-size-mb: 20\n  prefetch: 12\n  disk-size-mb: 50\n  disk-timeout-sec: 20\n  path: "
+	suite.Require().NoError(config.ReadConfigFromReader(strings.NewReader(cfg + alias)))
+	suite.Error(NewBlockCacheComponent().Configure(true))
+
+	suite.Require().NoError(config.ReadConfigFromReader(strings.NewReader(cfg + cache)))
+	bc := NewBlockCacheComponent().(*BlockCache)
+	suite.Require().NoError(bc.Configure(true))
+	defer bc.diskRoot.Close()
+	suite.NoError(bc.writeDiskBlock("normal::0", []byte("block")))
+
+	protected := filepath.Join(outside, "file::0")
+	suite.Require().NoError(os.WriteFile(protected, []byte("keep"), 0600))
+	suite.Require().NoError(os.Symlink(protected, filepath.Join(cache, "leaf::0")))
+	suite.Require().NoError(os.Symlink(outside, filepath.Join(cache, "nested")))
+	suite.Error(bc.writeDiskBlock("leaf::0", []byte("changed")))
+	suite.Error(bc.writeDiskBlock("nested/file::0", []byte("changed")))
+	bc.removeDiskBlock("nested/file::0")
+	data, err := os.ReadFile(protected)
+	suite.Require().NoError(err)
+	suite.Equal("keep", string(data))
+}
+
+type blockedStageComponent struct {
+	internal.Component
+	entered chan struct{}
+	permit  <-chan struct{}
+}
+
+func (c blockedStageComponent) StageData(options internal.StageDataOptions) error {
+	close(c.entered)
+	<-c.permit
+	return c.Component.StageData(options)
+}
+
+func (suite *blockCacheTestSuite) TestStopDrainsReleaseUpload() {
+	suite.Run("synchronous release", func() { suite.checkStopDrainsReleaseUpload(false) })
+	suite.Run("lazy write", func() { suite.checkStopDrainsReleaseUpload(true) })
+}
+
+func (suite *blockCacheTestSuite) checkStopDrainsReleaseUpload(lazyWrite bool) {
+	suite.T().Helper()
+	entered, permit := make(chan struct{}), make(chan struct{})
+	tobj, err := setupPipelineWithBackend("", func(backend internal.Component) internal.Component {
+		return blockedStageComponent{Component: backend, entered: entered, permit: permit}
+	})
+	suite.Require().NoError(err)
+	defer tobj.cleanupPipeline()
+	bc := tobj.blockCache
+	bc.lazyWrite = lazyWrite
+	unblock := sync.OnceFunc(func() { close(permit) })
+	defer unblock()
+	h, err := bc.CreateFile(internal.CreateFileOptions{Name: "upload", Mode: 0600})
+	suite.Require().NoError(err)
+	_, err = bc.WriteFile(&internal.WriteFileOptions{Handle: h, Data: []byte("block")})
+	suite.Require().NoError(err)
+	late, err := bc.CreateFile(internal.CreateFileOptions{Name: "late", Mode: 0600})
+	suite.Require().NoError(err)
+	_, err = bc.WriteFile(&internal.WriteFileOptions{Handle: late, Data: []byte("pending")})
+	suite.Require().NoError(err)
+	lateBlock := late.Buffers.Cooking.Front().Value.(*Block)
+	afterStop, err := bc.CreateFile(internal.CreateFileOptions{Name: "after-stop", Mode: 0600})
+	suite.Require().NoError(err)
+	_, err = bc.WriteFile(&internal.WriteFileOptions{Handle: afterStop, Data: []byte("pending")})
+	suite.Require().NoError(err)
+	afterStopBlock := afterStop.Buffers.Cooking.Front().Value.(*Block)
+
+	released := make(chan error, 1)
+	go func() { released <- bc.ReleaseFile(internal.ReleaseFileOptions{Handle: h}) }()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		suite.FailNow("release did not start uploading")
+	}
+	if lazyWrite {
+		select {
+		case err := <-released:
+			suite.Require().NoError(err)
+		case <-time.After(5 * time.Second):
+			suite.FailNow("lazy release waited for the blocked upload")
+		}
+	}
+
+	stopped := make(chan error, 1)
+	tobj.blockCache = nil
+	go func() { stopped <- bc.Stop() }()
+	suite.Require().Eventually(func() bool {
+		bc.releaseMu.Lock()
+		defer bc.releaseMu.Unlock()
+		return bc.stopping
+	}, 5*time.Second, time.Millisecond)
+	_, err = bc.diskRoot.Stat(".")
+	suite.NoError(err, "the admitted upload still needs the cache root")
+	suite.ErrorIs(bc.ReleaseFile(internal.ReleaseFileOptions{Handle: late}), syscall.EIO)
+	suite.NotEmpty(lateBlock.data, "late buffers remain allocated until workers stop")
+	unblock()
+	if !lazyWrite {
+		select {
+		case err := <-released:
+			suite.NoError(err)
+		case <-time.After(5 * time.Second):
+			suite.FailNow("release did not finish")
+		}
+	}
+	select {
+	case err := <-stopped:
+		suite.NoError(err)
+	case <-time.After(5 * time.Second):
+		suite.FailNow("shutdown did not finish")
+	}
+	data, err := os.ReadFile(filepath.Join(tobj.fake_storage_path, h.Path))
+	suite.Require().NoError(err)
+	suite.Equal("block", string(data), "the admitted upload must be committed before shutdown returns")
+	_, err = bc.diskRoot.Stat(".")
+	suite.ErrorIs(err, os.ErrClosed)
+	suite.Nil(late.Buffers)
+	suite.Nil(lateBlock.data)
+	suite.ErrorIs(bc.ReleaseFile(internal.ReleaseFileOptions{Handle: afterStop}), syscall.EIO)
+	suite.Nil(afterStop.Buffers)
+	suite.Nil(afterStopBlock.data)
+}
+
 func (suite *blockCacheTestSuite) TestSomeInvalidConfigs() {
 	cfg := "read-only: true\n\nblock_cache:\n  block-size-mb: 8\n  mem-size-mb: 800\n  prefetch: 12\n  parallelism: 0\n"
 	_, err := setupPipeline(cfg)
@@ -337,12 +482,14 @@ func (suite *blockCacheTestSuite) TestSomeInvalidConfigs() {
 	suite.assert.Error(err)
 	suite.assert.Contains(err.Error(), "failed to init block pool")
 
-	cfg = "read-only: true\n\nblock_cache:\n  block-size-mb: 8\n  mem-size-mb: 800\n  prefetch: 12\n  parallelism: 5\n  path: ./bctemp \n  disk-size-mb: 100\n  disk-timeout-sec: 0"
+	dir := suite.T().TempDir()
+	suite.Require().NoError(os.Chmod(dir, 0700))
+	cfg = fmt.Sprintf("read-only: true\n\nblock_cache:\n  block-size-mb: 8\n  mem-size-mb: 800\n  prefetch: 12\n  parallelism: 5\n  path: %s\n  disk-size-mb: 100\n  disk-timeout-sec: 0", dir)
 	_, err = setupPipeline(cfg)
 	suite.assert.Error(err)
 	suite.assert.Contains(err.Error(), "timeout can not be zero")
 
-	cfg = "read-only: true\n\nblock_cache:\n  block-size-mb: 8\n  mem-size-mb: 800\n  prefetch: 12\n  parallelism: 5\n  path: ./ \n  disk-size-mb: 100\n  disk-timeout-sec: 0"
+	suite.Require().NoError(os.WriteFile(filepath.Join(dir, "existing"), nil, 0600))
 	_, err = setupPipeline(cfg)
 	suite.assert.Error(err)
 	suite.assert.Contains(err.Error(), "temp directory not empty")
@@ -353,8 +500,42 @@ func (suite *blockCacheTestSuite) TestSomeInvalidConfigs() {
 	suite.assert.Contains(err.Error(), "tmp-path is same as mount path")
 }
 
+func (suite *blockCacheTestSuite) TestStartFailureClosesDiskRootWithoutCleaning() {
+	for _, tc := range []struct {
+		name     string
+		memSize  uint64
+		workers  uint32
+		startErr string
+	}{
+		{"block pool", 0, 1, "failed to init block pool"},
+		{"thread pool", 2 * _1MB, 0, "failed to init thread pool"},
+	} {
+		suite.Run(tc.name, func() {
+			dir := suite.T().TempDir()
+			suite.Require().NoError(os.Chmod(dir, 0700))
+			root, err := common.OpenCacheRoot(dir, false)
+			suite.Require().NoError(err)
+			defer root.Close()
+			entry := filepath.Join(dir, "existing")
+			suite.Require().NoError(os.WriteFile(entry, []byte("keep"), 0600))
+
+			bc := NewBlockCacheComponent().(*BlockCache)
+			bc.diskRoot, bc.tmpPath = root, dir
+			bc.blockSize, bc.memSize, bc.workers = _1MB, tc.memSize, tc.workers
+			suite.Require().ErrorContains(bc.Start(context.Background()), tc.startErr)
+			_, err = root.Stat(".")
+			suite.ErrorIs(err, os.ErrClosed)
+			data, err := os.ReadFile(entry)
+			suite.Require().NoError(err)
+			suite.Equal("keep", string(data))
+		})
+	}
+}
+
 func (suite *blockCacheTestSuite) TestManualConfig() {
-	cfg := "read-only: true\n\nblock_cache:\n  block-size-mb: 16\n  mem-size-mb: 500\n  prefetch: 12\n  parallelism: 10\n  path: abcd\n  disk-size-mb: 100\n  disk-timeout-sec: 5"
+	dir := suite.T().TempDir()
+	suite.Require().NoError(os.Chmod(dir, 0700))
+	cfg := fmt.Sprintf("read-only: true\n\nblock_cache:\n  block-size-mb: 16\n  mem-size-mb: 500\n  prefetch: 12\n  parallelism: 10\n  path: %s\n  disk-size-mb: 100\n  disk-timeout-sec: 5", dir)
 	tobj, err := setupPipeline(cfg)
 	defer tobj.cleanupPipeline()
 
@@ -1141,6 +1322,56 @@ func (suite *blockCacheTestSuite) TestWriteBlockOutOfRange() {
 	suite.assert.NoError(err)
 }
 
+func (suite *blockCacheTestSuite) TestDeleteFilePreservesStorageResultOnCacheFailure() {
+	tobj, err := setupPipeline("")
+	suite.Require().NoError(err)
+	defer tobj.cleanupPipeline()
+
+	const name = "report"
+	stored := filepath.Join(tobj.fake_storage_path, name)
+	suite.Require().NoError(os.WriteFile(stored, nil, 0600))
+	// A nonempty directory cannot be removed as a single cached block, even as root.
+	block := filepath.Join(tobj.blockCache.tmpPath, name+"::0")
+	suite.Require().NoError(os.Mkdir(block, 0700))
+	child := filepath.Join(block, "child")
+	suite.Require().NoError(os.WriteFile(child, nil, 0600))
+
+	opts := internal.DeleteFileOptions{Name: name}
+	suite.NoError(tobj.blockCache.DeleteFile(opts))
+	suite.NoFileExists(stored)
+	suite.FileExists(child)
+	suite.ErrorIs(tobj.blockCache.DeleteFile(opts), os.ErrNotExist)
+}
+
+func (suite *blockCacheTestSuite) TestRenameFilePreservesStorageResultOnCacheFailure() {
+	tobj, err := setupPipeline("")
+	suite.Require().NoError(err)
+	defer tobj.cleanupPipeline()
+
+	bc := tobj.blockCache
+	opts := internal.RenameFileOptions{Src: "report", Dst: "archive"}
+	src := filepath.Join(tobj.fake_storage_path, opts.Src)
+	dst := filepath.Join(tobj.fake_storage_path, opts.Dst)
+	suite.Require().NoError(os.WriteFile(src, []byte("new"), 0600))
+	srcBlock := filepath.Join(bc.tmpPath, opts.Src+"::0")
+	staleBlock := filepath.Join(bc.tmpPath, opts.Dst+"::1")
+	suite.Require().NoError(os.WriteFile(srcBlock, []byte("new"), 0600))
+	suite.Require().NoError(os.WriteFile(staleBlock, []byte("old"), 0600))
+	blocked := filepath.Join(bc.tmpPath, opts.Dst+"::0")
+	suite.Require().NoError(os.Mkdir(blocked, 0700))
+	suite.Require().NoError(os.WriteFile(filepath.Join(blocked, "child"), nil, 0600))
+
+	suite.Require().NoError(bc.RenameFile(opts))
+	data, err := os.ReadFile(dst)
+	suite.Require().NoError(err)
+	suite.Equal("new", string(data))
+	for _, path := range []string{src, srcBlock, staleBlock} {
+		_, err := os.Lstat(path)
+		suite.ErrorIs(err, os.ErrNotExist)
+	}
+	suite.FileExists(filepath.Join(blocked, "child"))
+}
+
 func (suite *blockCacheTestSuite) TestDeleteAndRenameDirAndFile() {
 	tobj, err := setupPipeline("")
 	defer tobj.cleanupPipeline()
@@ -1175,7 +1406,7 @@ func (suite *blockCacheTestSuite) TestDeleteAndRenameDirAndFile() {
 	err = tobj.blockCache.DeleteDir(internal.DeleteDirOptions{Name: "testCreateDirNew"})
 	suite.assert.Error(err)
 
-	err = os.MkdirAll(filepath.Join(filepath.Join(tobj.blockCache.tmpPath, "testCreateDirNew")), 0777)
+	err = os.MkdirAll(filepath.Join(tobj.blockCache.tmpPath, "testCreateDirNew"), 0700)
 	suite.assert.NoError(err)
 	err = os.WriteFile(filepath.Join(tobj.blockCache.tmpPath, "testCreateDirNew/a.txt::0"), []byte("Hello"), 0777)
 	suite.assert.NoError(err)
@@ -1186,6 +1417,9 @@ func (suite *blockCacheTestSuite) TestDeleteAndRenameDirAndFile() {
 
 	err = tobj.blockCache.RenameFile(internal.RenameFileOptions{Src: "testCreateDirNew/a.txt", Dst: "testCreateDirNew/b.txt"})
 	suite.assert.NoError(err)
+	data, err := os.ReadFile(filepath.Join(tobj.blockCache.tmpPath, "testCreateDirNew/b.txt::0"))
+	suite.Require().NoError(err)
+	suite.Equal("Hello", string(data))
 
 	err = tobj.blockCache.DeleteFile(internal.DeleteFileOptions{Name: "testCreateDirNew/b.txt"})
 	suite.assert.NoError(err)

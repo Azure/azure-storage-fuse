@@ -11,6 +11,7 @@ This release includes all changes of [2.5.7-preview.1](https://github.com/Azure/
 - Add the `--max-fuse-threads` mount option, which sets `libfuse.max-fuse-threads` on the command line, for example in the mount options of the Azure Blob CSI driver. ([PR #2531](https://github.com/Azure/azure-storage-fuse/pull/2531))
 
 **Bug Fixes**
+- With disk-backed `block_cache`, a successful storage rename no longer reports failure solely because local cache blocks could not be updated. ([PR #2569](https://github.com/Azure/azure-storage-fuse/pull/2569))
 - Apply reloaded `block-size-mb` and `max-concurrency` values to subsequent downloads without changing in-flight downloads. ([PR #2625](https://github.com/Azure/azure-storage-fuse/pull/2625))
 - Rotate SAS on reload when the mode is inferred. Reject authentication mode changes on reload and tell users to remount. ([PR #2624](https://github.com/Azure/azure-storage-fuse/pull/2624))
 - Preserve `user-assertion` in YAML written during configuration conversion. ([PR #2628](https://github.com/Azure/azure-storage-fuse/pull/2628))
