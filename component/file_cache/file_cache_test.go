@@ -4668,7 +4668,8 @@ func (suite *fileCacheTestSuite) TestAttributesWhileUploading() {
 	suite.Equal(map[string]int64{"dir/old": 8, "dir/new": 8}, sizes, "ReadDir must report the local copies being uploaded")
 }
 
-// While OpenFile downloads a file, GetAttr and ReadDir must report storage's size instead of the part downloaded so far.
+// While OpenFile downloads a file, GetAttr, ReadDir and StreamDir must report storage's size instead of the part
+// downloaded so far.
 func (suite *fileCacheTestSuite) TestAttributesWhileDownloading() {
 	mockCtrl := gomock.NewController(suite.T())
 	defer mockCtrl.Finish()
@@ -4681,6 +4682,8 @@ func (suite *fileCacheTestSuite) TestAttributesWhileDownloading() {
 		Return(&internal.ObjAttr{Path: name, Name: name, Size: 8, Mode: 0644}, nil).AnyTimes()
 	mockComponent.EXPECT().ReadDir(internal.ReadDirOptions{Name: ""}).
 		Return([]*internal.ObjAttr{{Path: name, Name: name, Size: 8, Mode: 0644}}, nil)
+	mockComponent.EXPECT().StreamDir(internal.StreamDirOptions{Name: ""}).
+		Return([]*internal.ObjAttr{{Path: name, Name: name, Size: 8, Mode: 0644}}, "", nil)
 	downloading := make(chan struct{})
 	finish := make(chan struct{})
 	mockComponent.EXPECT().CopyToFile(gomock.Any()).DoAndReturn(func(o internal.CopyToFileOptions) error {
@@ -4720,6 +4723,11 @@ func (suite *fileCacheTestSuite) TestAttributesWhileDownloading() {
 	suite.Require().NoError(err)
 	suite.Require().Len(attrs, 1)
 	suite.EqualValues(8, attrs[0].Size, "ReadDir must not report the part downloaded so far")
+
+	attrs, _, err = fc.StreamDir(internal.StreamDirOptions{Name: ""})
+	suite.Require().NoError(err)
+	suite.Require().Len(attrs, 1)
+	suite.EqualValues(8, attrs[0].Size, "StreamDir must not report the part downloaded so far")
 }
 
 // While OpenFile asks storage about an expired local copy, which it may replace, GetAttr must report storage's size.
@@ -4773,8 +4781,8 @@ func (suite *fileCacheTestSuite) TestAttributesWhileRevalidating() {
 	suite.EqualValues(8, attr.Size, "GetAttr must not report the expired local copy")
 }
 
-// GetAttr and ReadDir report the local copy's size and time on a copy of storage's attributes. The next component
-// can keep the attributes that it returns, as attr_cache does, and OpenFile relies on them being storage's.
+// GetAttr, ReadDir and StreamDir report the local copy's size and time on a copy of storage's attributes. The next
+// component can keep the attributes that it returns, as attr_cache does, and OpenFile relies on them being storage's.
 func (suite *fileCacheTestSuite) TestLocalAttributesDontChangeStorageAttributes() {
 	mockCtrl := gomock.NewController(suite.T())
 	defer mockCtrl.Finish()
@@ -4784,14 +4792,20 @@ func (suite *fileCacheTestSuite) TestLocalAttributesDontChangeStorageAttributes(
 
 	suite.Require().NoError(os.MkdirAll(filepath.Join(cachePath, "dir"), 0755))
 	suite.Require().NoError(os.WriteFile(filepath.Join(cachePath, "dir", "file"), []byte("new data"), 0644))
+	addOpenHandle(fc, "dir/file") // the local copy has changes that aren't uploaded yet
 	stored := &internal.ObjAttr{Path: "dir/file", Name: "file", Size: 3}
 	mockComponent.EXPECT().GetAttr(internal.GetAttrOptions{Name: "dir/file"}).Return(stored, nil)
 	mockComponent.EXPECT().ReadDir(internal.ReadDirOptions{Name: "dir"}).Return([]*internal.ObjAttr{stored}, nil)
+	mockComponent.EXPECT().StreamDir(internal.StreamDirOptions{Name: "dir"}).Return([]*internal.ObjAttr{stored}, "", nil)
 
 	attr, err := fc.GetAttr(internal.GetAttrOptions{Name: "dir/file"})
 	suite.Require().NoError(err)
 	suite.EqualValues(8, attr.Size)
 	attrs, err := fc.ReadDir(internal.ReadDirOptions{Name: "dir"})
+	suite.Require().NoError(err)
+	suite.Require().Len(attrs, 1)
+	suite.EqualValues(8, attrs[0].Size)
+	attrs, _, err = fc.StreamDir(internal.StreamDirOptions{Name: "dir"})
 	suite.Require().NoError(err)
 	suite.Require().Len(attrs, 1)
 	suite.EqualValues(8, attrs[0].Size)
