@@ -570,6 +570,36 @@ func (suite *attrCacheTestSuite) TestCreateFile() {
 	assertInvalid(suite, path)
 }
 
+// Tests Open File
+func (suite *attrCacheTestSuite) TestOpenFile() {
+	defer suite.cleanupTest()
+	path := "a"
+	addPathToCache(suite.assert, suite.attrCache, path, false)
+	truncate := internal.OpenFileOptions{Name: path, Flags: os.O_WRONLY | os.O_TRUNC}
+
+	// Error
+	suite.mock.EXPECT().OpenFile(truncate).Return(nil, errors.New("Failed to open a file"))
+
+	_, err := suite.attrCache.OpenFile(truncate)
+	suite.assert.Error(err)
+	assertUntouched(suite, path)
+
+	// Success without O_TRUNC
+	options := internal.OpenFileOptions{Name: path, Flags: os.O_RDWR}
+	suite.mock.EXPECT().OpenFile(options).Return(handlemap.NewHandle(path), nil)
+
+	_, err = suite.attrCache.OpenFile(options)
+	suite.assert.NoError(err)
+	assertUntouched(suite, path)
+
+	// Success with O_TRUNC
+	suite.mock.EXPECT().OpenFile(truncate).Return(handlemap.NewHandle(path), nil)
+
+	_, err = suite.attrCache.OpenFile(truncate)
+	suite.assert.NoError(err)
+	assertInvalid(suite, path)
+}
+
 // Tests Delete File
 func (suite *attrCacheTestSuite) TestDeleteFile() {
 	defer suite.cleanupTest()
@@ -1096,6 +1126,12 @@ func (suite *attrCacheTestSuite) TestGetAttrInvalidatedDuringFetch() {
 			options := internal.TruncateFileOptions{Name: path, NewSize: 3}
 			suite.mock.EXPECT().TruncateFile(options).Return(nil)
 			return suite.attrCache.TruncateFile(options)
+		}},
+		{name: "open-truncate", invalidate: func(path string) error {
+			options := internal.OpenFileOptions{Name: path, Flags: os.O_WRONLY | os.O_TRUNC}
+			suite.mock.EXPECT().OpenFile(options).Return(handlemap.NewHandle(path), nil)
+			_, err := suite.attrCache.OpenFile(options)
+			return err
 		}},
 		{name: "create-after-enoent", lookupErr: syscall.ENOENT, invalidate: func(path string) error {
 			options := internal.CreateFileOptions{Name: path}

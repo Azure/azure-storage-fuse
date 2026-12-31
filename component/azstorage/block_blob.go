@@ -15,6 +15,7 @@ import (
 	"reflect"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -45,7 +46,7 @@ type BlockBlob struct {
 	Service         *service.Client
 	Container       *container.Client
 	blobCPKOpt      *blob.CPKInfo
-	downloadOptions *blob.DownloadFileOptions
+	downloadOptions atomic.Pointer[blob.DownloadFileOptions]
 	listDetails     container.ListBlobsInclude
 	blockLocks      common.KeyedMutex
 }
@@ -68,11 +69,7 @@ func (bb *BlockBlob) Configure(cfg AzStorageConfig) error {
 		}
 	}
 
-	bb.downloadOptions = &blob.DownloadFileOptions{
-		BlockSize:   bb.Config.blockSize,
-		Concurrency: bb.Config.maxConcurrency,
-		CPKInfo:     bb.blobCPKOpt,
-	}
+	bb.setDownloadOptions(cfg)
 
 	bb.listDetails = container.ListBlobsInclude{
 		Metadata: true,
@@ -95,7 +92,17 @@ func (bb *BlockBlob) UpdateConfig(cfg AzStorageConfig) error {
 	bb.Config.maxConcurrency = cfg.maxConcurrency
 	bb.Config.defaultTier = cfg.defaultTier
 	bb.Config.ignoreAccessModifiers = cfg.ignoreAccessModifiers
+
+	bb.setDownloadOptions(cfg)
 	return nil
+}
+
+func (bb *BlockBlob) setDownloadOptions(cfg AzStorageConfig) {
+	bb.downloadOptions.Store(&blob.DownloadFileOptions{
+		BlockSize:   cfg.blockSize,
+		Concurrency: cfg.maxConcurrency,
+		CPKInfo:     bb.blobCPKOpt,
+	})
 }
 
 // UpdateServiceClient : Update the SAS specified by the user and create new service client
@@ -924,7 +931,7 @@ func (bb *BlockBlob) ReadToFile(name string, offset int64, count int64, fi *os.F
 
 	defer log.TimeTrack(time.Now(), "BlockBlob::ReadToFile", name)
 
-	dlOpts := *bb.downloadOptions
+	dlOpts := *bb.downloadOptions.Load()
 	if common.MonitorBfs() {
 		dlOpts.Progress = func(bytesTransferred int64) {
 			trackDownload(name, bytesTransferred, count, downloadPtr)
@@ -1006,7 +1013,7 @@ func (bb *BlockBlob) ReadBuffer(name string, offset int64, length int64) ([]byte
 	buff := make([]byte, length)
 	blobClient := bb.Container.NewBlobClient(filepath.Join(bb.Config.prefixPath, name))
 
-	dlOpts := (blob.DownloadBufferOptions)(*bb.downloadOptions)
+	dlOpts := (blob.DownloadBufferOptions)(*bb.downloadOptions.Load())
 	dlOpts.Range = blob.HTTPRange{
 		Offset: offset,
 		Count:  length,
